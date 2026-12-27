@@ -1,0 +1,52 @@
+package opendivdb
+
+import "github.com/google/uuid"
+
+// Collection is a named group of documents. It is safe for concurrent use.
+type Collection struct {
+	repository *repository
+	name       string
+}
+
+// Add stores value as a new document with a random ID.
+func (c *Collection) Add(value any) (Document, error) {
+	return c.Write(uuid.NewString(), value)
+}
+
+// Write stores value as the document called id and replaces what was there before. The value must be convertible to JSON.
+func (c *Collection) Write(id string, value any) (Document, error) {
+	document, err := newDocument(c.name, id, value)
+	if err != nil {
+		return Document{}, err
+	}
+	if err := c.repository.write(document); err != nil {
+		return Document{}, err
+	}
+	return document, nil
+}
+
+// Document returns the document called id, or ErrNotFound if it does not exist.
+func (c *Collection) Document(id string) (Document, error) {
+	return c.repository.read(c.name, id)
+}
+
+// Documents returns all documents. A collection that does not exist has none.
+func (c *Collection) Documents() ([]Document, error) {
+	return c.all().Documents()
+}
+
+// Delete removes the document called id. Deleting a document that does not exist is not an error.
+func (c *Collection) Delete(id string) error {
+	return c.repository.delete(c.name, id)
+}
+
+// Where returns a query for the documents whose field compares to value as operator says. Only fields at the top level
+// can be used. Numbers, strings and times can be compared with every operator, bools with Equal and NotEqual. A time
+// value is compared to fields that contain a time in RFC 3339 format.
+func (c *Collection) Where(field string, operator Operator, value any) *Query {
+	return &Query{repository: c.repository, collection: c.name, matcher: newFilter(field, operator, value)}
+}
+
+func (c *Collection) all() *Query {
+	return &Query{repository: c.repository, collection: c.name, matcher: everything{}}
+}

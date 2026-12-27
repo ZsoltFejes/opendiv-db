@@ -1,151 +1,43 @@
-package opendivdb
+package opendivdb_test
 
 import (
-	"os"
 	"strconv"
+	"sync"
 	"testing"
-
-	"golang.org/x/sync/errgroup"
 )
 
-func Benchmark_NonEncrypted_Serial(b *testing.B) {
-	var DB *Driver
-	number_of_documents := b.N
-
-	config, err := LoadConfig("db_config.yml")
-	//Set cache timeout for short for testing
-	if err != nil {
-		b.Fatal(err.Error())
-	}
-
-	// Delete DB Directory for testing
-	err = os.RemoveAll(config.Path)
-	if err != nil {
-		b.Fatal("unable to delete DB directory - " + err.Error())
-	}
-
-	config.Encryption_key = ""
-	config.Salt = ""
-	// Create database driver
-	DB, err = NewDB(config)
-	if err != nil {
-		b.Fatal("Unable to create DB! " + err.Error())
-	}
-
-	// Test sequential write
-	for id := range number_of_documents {
-		test := TestObject{String: "test" + strconv.Itoa(id), Number: float64(id)}
-		_, err := DB.Collection("Test").Add(test)
-		if err != nil {
-			b.Fatal(err.Error())
-		}
-	}
-
-	ClearTestDatabase(DB)
-}
-
-func Benchmark_NonEncrypted_Parallel(b *testing.B) {
-	var DB *Driver
-	//fmt.Println(b.N)
-	number_of_documents := b.N
-	//number_of_documents := 1000
-
-	config, err := LoadConfig("db_config.yml")
-	//Set cache timeout for short for testing
-	if err != nil {
-		b.Fatal(err.Error())
-	}
-
-	config.Encryption_key = ""
-	config.Salt = ""
-	// Create database driver
-	DB, err = NewDB(config)
-	if err != nil {
-		b.Fatal("Unable to create DB! " + err.Error())
-	}
-
-	// Test parallel write
-	eg := errgroup.Group{}
-	eg.SetLimit(2000)
-	for id := range number_of_documents {
-		test := TestObject{String: "test" + strconv.Itoa(id), Number: float64(id)}
-		eg.Go(func() error {
-			//fmt.Println("Adding " + test.String)
-			_, err := DB.Collection("Test").Add(test)
-			if err != nil {
-				return err
+func BenchmarkWriteSerial(b *testing.B) {
+	for name, config := range configurations {
+		b.Run(name, func(b *testing.B) {
+			collection := open(b, config).Collection("Fruits")
+			b.ReportAllocs()
+			for number := 0; b.Loop(); number++ {
+				if _, err := collection.Add(fruit{Name: "test" + strconv.Itoa(number), Count: number}); err != nil {
+					b.Fatal(err)
+				}
 			}
-			return nil
 		})
 	}
-	eg.Wait()
-
-	ClearTestDatabase(DB)
 }
 
-func Benchmark_Encrypted_Serial(b *testing.B) {
-	var DB *Driver
-	number_of_documents := b.N
-
-	config, err := LoadConfig("db_config.yml")
-	//Set cache timeout for short for testing
-	if err != nil {
-		b.Fatal(err.Error())
-	}
-
-	config.Salt = "xvq-Gn2L4TvwrFQzTCUZzGNbQ.wKbuKB-KmDXLv8iJ.2syPbheC!KkCfhwip@@Mn_X2RdfAsdE6o9-hwwErc**UwVtaxZvBLWHTd"
-	// Create database driver
-	DB, err = NewDB(config)
-	if err != nil {
-		b.Fatal("Unable to create DB! " + err.Error())
-	}
-
-	// Test sequential write
-	for id := range number_of_documents {
-		test := TestObject{String: "test" + strconv.Itoa(id), Number: float64(id)}
-		_, err := DB.Collection("Test").Add(test)
-		if err != nil {
-			b.Fatal(err.Error())
-		}
-	}
-
-	ClearTestDatabase(DB)
-}
-
-func Benchmark_Encrypted_Parallel(b *testing.B) {
-	var DB *Driver
-	//fmt.Println(b.N)
-	number_of_documents := b.N
-	//number_of_documents := 1000
-
-	config, err := LoadConfig("db_config.yml")
-	//Set cache timeout for short for testing
-	if err != nil {
-		b.Fatal(err.Error())
-	}
-
-	config.Salt = "xvq-Gn2L4TvwrFQzTCUZzGNbQ.wKbuKB-KmDXLv8iJ.2syPbheC!KkCfhwip@@Mn_X2RdfAsdE6o9-hwwErc**UwVtaxZvBLWHTd"
-	// Create database driver
-	DB, err = NewDB(config)
-
-	if err != nil {
-		b.Fatal("Unable to create DB! " + err.Error())
-	}
-
-	// Test parallel write
-	eg := errgroup.Group{}
-	eg.SetLimit(2000)
-	for id := range number_of_documents {
-		test := TestObject{String: "test" + strconv.Itoa(id), Number: float64(id)}
-		eg.Go(func() error {
-			_, err := DB.Collection("Test").Add(test)
-			if err != nil {
-				return err
+func BenchmarkWriteParallel(b *testing.B) {
+	const maximumWriters = 2000
+	for name, config := range configurations {
+		b.Run(name, func(b *testing.B) {
+			collection := open(b, config).Collection("Fruits")
+			b.ReportAllocs()
+			var writers sync.WaitGroup
+			slots := make(chan struct{}, maximumWriters)
+			for number := 0; b.Loop(); number++ {
+				slots <- struct{}{}
+				writers.Go(func() {
+					defer func() { <-slots }()
+					if _, err := collection.Add(fruit{Name: "test" + strconv.Itoa(number), Count: number}); err != nil {
+						b.Error(err)
+					}
+				})
 			}
-			return nil
+			writers.Wait()
 		})
 	}
-	eg.Wait()
-
-	ClearTestDatabase(DB)
 }

@@ -1,0 +1,43 @@
+package opendivdb
+
+// matcher decides which documents belong to the result of a query.
+type matcher interface {
+	validate() error
+	matches(document Document) (bool, error)
+}
+
+// everything matches all documents.
+type everything struct{}
+
+func (everything) validate() error                { return nil }
+func (everything) matches(Document) (bool, error) { return true, nil }
+
+// Query selects documents of one collection. It is safe for concurrent use.
+type Query struct {
+	repository *repository
+	collection string
+	matcher    matcher
+}
+
+// Documents returns the documents that match. It returns ErrInvalidFilter if the filter cannot be applied, for example
+// because a document has a string where the filter has a number.
+func (q *Query) Documents() ([]Document, error) {
+	if err := q.matcher.validate(); err != nil {
+		return nil, err
+	}
+	documents, err := q.repository.list(q.collection)
+	if err != nil {
+		return nil, err
+	}
+	matching := make([]Document, 0, len(documents))
+	for _, document := range documents {
+		matches, err := q.matcher.matches(document)
+		if err != nil {
+			return nil, err
+		}
+		if matches {
+			matching = append(matching, document)
+		}
+	}
+	return matching, nil
+}
