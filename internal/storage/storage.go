@@ -9,11 +9,15 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 const (
 	folderPermissions = 0o755
 	filePermissions   = 0o644
+	// unfinishedWriteAge is the age from which a temporary file is seen as left behind. A younger one can belong to a
+	// program that is still running, for example while its next version starts.
+	unfinishedWriteAge = time.Hour
 )
 
 var (
@@ -36,8 +40,8 @@ type Store struct {
 	cipher    Cipher
 }
 
-// New returns a Store for directory and creates the folder if it does not exist. It removes what interrupted writes
-// left behind, so no other Store may be writing to the same folder.
+// New returns a Store for directory and creates the folder if it does not exist. It also removes what interrupted writes
+// left behind.
 func New(directory string, cipher Cipher) (*Store, error) {
 	// A relative path would lead to another folder after the program changes its working directory.
 	absolute, err := filepath.Abs(directory)
@@ -60,8 +64,14 @@ func (s *Store) removeUnfinishedWrites() error {
 		return err
 	}
 	for _, collection := range collections {
-		// Files that cannot be removed only take up space, which is no reason to refuse the database.
-		_ = os.RemoveAll(filepath.Join(s.directory, collection, temporaryFolderName))
+		temporaryFolder := filepath.Join(s.directory, collection, temporaryFolderName)
+		// Files that cannot be listed or removed only take up space, which is no reason to refuse the database.
+		entries, _ := os.ReadDir(temporaryFolder)
+		for _, entry := range entries {
+			if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > unfinishedWriteAge {
+				_ = os.Remove(filepath.Join(temporaryFolder, entry.Name()))
+			}
+		}
 	}
 	return nil
 }
@@ -72,8 +82,8 @@ func (s *Store) Read(collection, id string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	stored, err := os.ReadFile(path)
-	if isMissing(err) || (err != nil && isFolder(path)) {
+	stored, err := readFile(path)
+	if isMissing(err) {
 		return nil, fmt.Errorf("%w: %s/%s", ErrNotFound, collection, id)
 	}
 	if err != nil {
@@ -84,6 +94,18 @@ func (s *Store) Read(collection, id string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s/%s: %w", ErrUnreadable, collection, id, err)
 	}
 	return content, nil
+}
+
+// readFile treats everything that is not a file with content as missing. Reading a named pipe would wait forever.
+func readFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fs.ErrNotExist
+	}
+	return os.ReadFile(path)
 }
 
 // Write stores the content of a document and replaces what was there before.
@@ -127,8 +149,8 @@ func (s *Store) Delete(collection, id string) error {
 	if err != nil {
 		return err
 	}
-	if isFolder(path) {
-		return nil
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return nil // This is not a document, so the document does not exist.
 	}
 	if err := removeFile(path); err != nil {
 		return describe("deleting document", collection+"/"+id, err)
@@ -181,8 +203,9 @@ func (s *Store) documentPath(collection, id string) (string, error) {
 
 // describe adds to an error of the file system what was done and to which document or collection.
 func describe(action, name string, err error) error {
-	if errors.Is(err, syscall.ENAMETOOLONG) {
-		return fmt.Errorf("%w: %s is too long", ErrInvalidName, name)
+	// The disk refuses names that are too long for it or, on some systems, not valid UTF-8.
+	if errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EILSEQ) {
+		return fmt.Errorf("%w: %q: %w", ErrInvalidName, name, err)
 	}
 	return fmt.Errorf("%s %s: %w", action, name, err)
 }

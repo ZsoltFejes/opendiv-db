@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
@@ -248,13 +249,60 @@ func TestLinkedCollection(t *testing.T) {
 func TestNewRemovesUnfinishedWrites(t *testing.T) {
 	directory := t.TempDir()
 	write(t, newStore(t, directory, encryption.None{}), "Fruits", "apple", "content")
-	leftover := filepath.Join(directory, "Fruits", ".opendivdb", "unfinished")
-	if err := os.WriteFile(leftover, []byte("half a docu"), 0o644); err != nil {
+	for name, age := range map[string]time.Duration{"old": 2 * time.Hour, "recent": time.Minute} {
+		leftover := filepath.Join(directory, "Fruits", ".opendivdb", name)
+		changed := time.Now().Add(-age)
+		if err := errors.Join(os.WriteFile(leftover, []byte("half a docu"), 0o644), os.Chtimes(leftover, changed, changed)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newStore(t, directory, encryption.None{})
+	// The recent one can belong to a program that is still running.
+	if got, want := files(t, directory), []string{"Fruits/.opendivdb/recent", "Fruits/apple"}; !slices.Equal(got, want) {
+		t.Errorf("files after opening again: %v, want %v", got, want)
+	}
+}
+
+func TestNewKeepsFileWithReservedName(t *testing.T) {
+	directory := t.TempDir()
+	document := filepath.Join(directory, "Fruits", ".opendivdb")
+	old := time.Now().Add(-24 * time.Hour)
+	if err := errors.Join(os.Mkdir(filepath.Dir(document), 0o755), os.WriteFile(document, []byte("content"), 0o644), os.Chtimes(document, old, old)); err != nil {
 		t.Fatal(err)
 	}
 	newStore(t, directory, encryption.None{})
-	if got, want := files(t, directory), []string{"Fruits/apple"}; !slices.Equal(got, want) {
-		t.Errorf("files after opening again: %v, want %v", got, want)
+	if got, want := files(t, directory), []string{"Fruits/.opendivdb"}; !slices.Equal(got, want) {
+		t.Errorf("files after opening: %v, want %v", got, want)
+	}
+}
+
+func TestNewDoesNotDisturbRunningWrites(t *testing.T) {
+	directory := t.TempDir()
+	store := newStore(t, directory, encryption.None{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for range 500 {
+			if _, err := storage.New(directory, encryption.None{}); err != nil {
+				t.Errorf("New: %v", err)
+			}
+		}
+	}()
+	for running := true; running; {
+		write(t, store, "Fruits", "apple", "content")
+		select {
+		case <-finished:
+			running = false
+		default:
+		}
+	}
+}
+
+// A disk may refuse such names, and then the error must say what is wrong.
+func TestNameWithInvalidUTF8(t *testing.T) {
+	store := newStore(t, t.TempDir(), encryption.None{})
+	if err := store.Write("Fruits", "a\xffb", nil); err != nil && !errors.Is(err, storage.ErrInvalidName) {
+		t.Errorf("Write returned %v, want nil or ErrInvalidName", err)
 	}
 }
 

@@ -38,44 +38,43 @@ func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Durat
 	}
 }
 
-// checkKey returns ErrWrongKey if there are documents but none of the first few in each collection can be read. Names that
-// may belong to other files say nothing about the key, and neither do folders and files without permission to read them.
+// checkKey returns ErrWrongKey if there are documents but none of the first few in each collection can be read. Files that
+// may not be documents cannot show that the key is wrong, but one that is a readable document shows that it is right.
 func (r *repository) checkKey() error {
 	collections, err := r.store.Collections()
 	if err != nil {
 		return err
 	}
-	var wrongKey error
-	for _, collection := range collections {
-		if mayBeOtherFile(collection) {
-			continue
-		}
-		readable, unreadable := r.tryDocuments(collection)
-		if readable {
-			return nil
-		}
-		if wrongKey == nil && unreadable != nil {
-			wrongKey = fmt.Errorf("%w: %w", ErrWrongKey, unreadable)
-		}
+	readable, unreadable := r.tryDocuments(collections, false)
+	if readable || unreadable == nil {
+		return nil
 	}
-	return wrongKey
+	if readable, _ := r.tryDocuments(collections, true); readable {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrWrongKey, unreadable)
 }
 
-// tryDocuments reports whether one of the first documents of a collection is readable. If not, it returns the error of
-// one whose content could not be read, if there is any.
-func (r *repository) tryDocuments(collection string) (readable bool, unreadable error) {
-	ids, err := r.store.IDs(collection)
-	if err != nil {
-		return false, nil
-	}
-	ids = slices.DeleteFunc(ids, mayBeOtherFile)
-	for _, id := range ids[:min(len(ids), keyCheckLimit)] {
-		_, err := r.read(collection, id)
-		if err == nil {
-			return true, nil
+// tryDocuments reports whether one of the first documents of any collection is readable. If not, it returns the error of
+// one whose content could not be read, if there is any. It looks only at names that may belong to other files, or only
+// at the rest. Folders and files without permission to read them are ignored, because they say nothing about the key.
+func (r *repository) tryDocuments(collections []string, otherFiles bool) (readable bool, unreadable error) {
+	for _, collection := range collections {
+		ids, err := r.store.IDs(collection)
+		if err != nil {
+			continue
 		}
-		if errors.Is(err, ErrUnreadable) {
-			unreadable = err
+		ids = slices.DeleteFunc(ids, func(id string) bool {
+			return (mayBeOtherFile(collection) || mayBeOtherFile(id)) != otherFiles
+		})
+		for _, id := range ids[:min(len(ids), keyCheckLimit)] {
+			_, err := r.read(collection, id)
+			if err == nil {
+				return true, nil
+			}
+			if errors.Is(err, ErrUnreadable) {
+				unreadable = err
+			}
 		}
 	}
 	return false, unreadable

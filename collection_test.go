@@ -215,6 +215,7 @@ var similarNames = [][2]string{
 	{"\u00b5", "\u03bc"},
 	{"\u017f", "s"},
 	{"\ufb01", "fi"},
+	{"\u13a0", "\uab70"}, // the same Cherokee letter in both cases
 }
 
 func TestSimilarIDs(t *testing.T) {

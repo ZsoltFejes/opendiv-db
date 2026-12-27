@@ -137,6 +137,19 @@ func TestOpenIgnoresFilesThatAreNotDocuments(t *testing.T) {
 	open(t, opendivdb.Config{Path: directory})
 }
 
+func TestOpenTrustsReadableHiddenDocument(t *testing.T) {
+	for _, names := range [][2]string{{".settings", "main"}, {"Settings", ".main"}, {"Settings", "main.tmp"}} {
+		config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
+		write(t, open(t, config).Collection(names[0]), names[1], 1)
+		writeFile(t, "damaged", config.Path, "Fruits", "apple")
+		open(t, config)
+		config.EncryptionKey = "another key"
+		if _, err := opendivdb.Open(config); !errors.Is(err, opendivdb.ErrWrongKey) {
+			t.Errorf("Open with a wrong key and document %v returned %v, want ErrWrongKey", names, err)
+		}
+	}
+}
+
 func TestOpenFindsDocumentBehindOtherFiles(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
 	write(t, open(t, config).Collection("Fruits"), "apple", 1)

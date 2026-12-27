@@ -54,7 +54,7 @@ func TestWhere(t *testing.T) {
 	}
 }
 
-func TestWhereComparesNumbersExactly(t *testing.T) {
+func TestWhereWithNumbers(t *testing.T) {
 	const large = int64(1) << 53 // From here on, float64 cannot hold every integer.
 	numbers := open(t, opendivdb.Config{}).Collection("Numbers")
 	write(t, numbers, "large", map[string]any{"Number": large})
@@ -63,6 +63,8 @@ func TestWhereComparesNumbersExactly(t *testing.T) {
 	write(t, numbers, "tenth", map[string]any{"Number": float32(0.1)})
 	write(t, numbers, "tenth in other digits", map[string]any{"Number": json.RawMessage("10e-2")})
 	write(t, numbers, "smallest", map[string]any{"Number": -math.MaxFloat64})
+	write(t, numbers, "huge", map[string]any{"Number": json.RawMessage("1e9999999999")})
+	write(t, numbers, "tiny", map[string]any{"Number": json.RawMessage("1e-9999999999")})
 	for _, test := range []struct {
 		operator opendivdb.Operator
 		value    any
@@ -70,14 +72,17 @@ func TestWhereComparesNumbersExactly(t *testing.T) {
 	}{
 		{"==", large, []string{"large"}},
 		{"==", large + 1, []string{"large+1"}},
-		{"==", float64(large), []string{"large"}},
-		{">", large, []string{"large+1", "maximum"}},
+		{"==", float64(large), []string{"large", "large+1"}}, // A float cannot tell them apart.
+		{">=", float64(large), []string{"huge", "large", "large+1", "maximum"}},
+		{"==", float64(math.MaxUint64), []string{"maximum"}},
+		{">", large, []string{"huge", "large+1", "maximum"}},
 		{"==", uint64(math.MaxUint64), []string{"maximum"}},
 		{"==", uint64(math.MaxUint64 - 1), []string{}},
 		{"==", float32(0.1), []string{"tenth", "tenth in other digits"}},
 		{"==", 0.1, []string{"tenth", "tenth in other digits"}},
 		{"<", 0, []string{"smallest"}},
-		{">", math.Inf(-1), []string{"large", "large+1", "maximum", "smallest", "tenth", "tenth in other digits"}},
+		{"<=", 0.0, []string{"smallest", "tiny"}},
+		{">", math.Inf(-1), []string{"huge", "large", "large+1", "maximum", "smallest", "tenth", "tenth in other digits", "tiny"}},
 		{">", math.Inf(1), []string{}},
 	} {
 		documents, err := numbers.Where("Number", test.operator, test.value).Documents()

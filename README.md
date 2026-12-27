@@ -50,7 +50,7 @@ documents, err := fruits.Where("Count", ">", 2).Documents()
 | `time.Time` | string in RFC 3339 format | `==` `!=` `<` `<=` `>` `>=` |
 | `bool` | bool | `==` `!=` |
 
-A filter looks at one field at the top level of the document. Documents without the field, or with `null` in it, never match, not even with `!=`. Numbers are compared exactly, including integers too large for a `float64`. If a document has another type in the field, the query returns `ErrInvalidFilter`.
+A filter looks at one field at the top level of the document. Documents without the field, or with `null` in it, never match, not even with `!=`. An integer in the filter is compared exactly, even if it is too large for a `float64`. With a float in the filter, both numbers are compared as `float64`. If a document has another type in the field, the query returns `ErrInvalidFilter`.
 
 Every query reads all documents of the collection.
 
@@ -105,7 +105,7 @@ database, err := opendivdb.Open(config)
 
 Documents are encrypted with AES-256-GCM. The key is the SHA-256 hash of the encryption key followed by the salt, so use a long random encryption key: a short password can be guessed. Names of collections and documents are not encrypted.
 
-`Open` returns `ErrWrongKey` if the folder has documents and the key does not fit them. It does not check documents and collections whose names start with `.` or end in `.tmp`.
+`Open` returns `ErrWrongKey` if the folder has documents and the key does not fit them. It does not notice a wrong key if all names of documents or their collections start with `.` or end in `.tmp`.
 
 Changed files are detected and reported as `ErrUnreadable`, and so are files that hold the document of another ID. Not detected: a file that was replaced by an older version of itself, or by the document with the same ID from another collection.
 
