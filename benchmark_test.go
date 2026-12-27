@@ -26,9 +26,11 @@ func BenchmarkWriteParallel(b *testing.B) {
 		b.Run(name, func(b *testing.B) {
 			collection := open(b, config).Collection("Fruits")
 			b.ReportAllocs()
+			b.ResetTimer()
 			var writers sync.WaitGroup
 			slots := make(chan struct{}, maximumWriters)
-			for number := 0; b.Loop(); number++ {
+			// Not b.Loop, because it stops the clock before the last writers have finished.
+			for number := range b.N {
 				slots <- struct{}{}
 				writers.Go(func() {
 					defer func() { <-slots }()
