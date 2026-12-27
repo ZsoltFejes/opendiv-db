@@ -47,6 +47,11 @@ func (c *Collection) Where(field string, operator Operator, value any) *Query {
 	return &Query{repository: c.repository, collection: c.name, matcher: newFilter(field, operator, value)}
 }
 
+// Subscribe returns a Subscription to all documents.
+func (c *Collection) Subscribe() (*Subscription, error) {
+	return c.all().Subscribe()
+}
+
 func (c *Collection) all() *Query {
 	return &Query{repository: c.repository, collection: c.name, matcher: everything{}}
 }

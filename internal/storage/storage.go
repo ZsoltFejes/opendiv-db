@@ -113,7 +113,7 @@ func (s *Store) Delete(collection, id string) error {
 
 // IDs returns the names of all files in a collection in alphabetical order. A missing collection has none.
 func (s *Store) IDs(collection string) ([]string, error) {
-	if err := checkCollectionName(collection); err != nil {
+	if err := CheckCollectionName(collection); err != nil {
 		return nil, err
 	}
 	entries, err := readFolder(filepath.Join(s.directory, collection))
@@ -137,7 +137,7 @@ func (s *Store) Collections() ([]string, error) {
 	}
 	collections := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() && checkCollectionName(entry.Name()) == nil {
+		if entry.IsDir() && CheckCollectionName(entry.Name()) == nil {
 			collections = append(collections, entry.Name())
 		}
 	}
@@ -145,7 +145,7 @@ func (s *Store) Collections() ([]string, error) {
 }
 
 func (s *Store) documentPath(collection, id string) (string, error) {
-	if err := checkCollectionName(collection); err != nil {
+	if err := CheckCollectionName(collection); err != nil {
 		return "", err
 	}
 	if err := checkName(id); err != nil {

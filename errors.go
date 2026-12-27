@@ -18,4 +18,6 @@ var (
 	ErrWrongKey = errors.New("documents cannot be read with this key")
 	// ErrInvalidFilter reports a filter that cannot be applied to a document or at all.
 	ErrInvalidFilter = errors.New("invalid filter")
+	// ErrSubscriptionClosed reports that Unsubscribe was called.
+	ErrSubscriptionClosed = errors.New("subscription is closed")
 )

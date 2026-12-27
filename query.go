@@ -1,5 +1,7 @@
 package opendivdb
 
+import "github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
+
 // matcher decides which documents belong to the result of a query.
 type matcher interface {
 	validate() error
@@ -40,4 +42,15 @@ func (q *Query) Documents() ([]Document, error) {
 		}
 	}
 	return matching, nil
+}
+
+// Subscribe returns a Subscription to the documents that match.
+func (q *Query) Subscribe() (*Subscription, error) {
+	if err := q.matcher.validate(); err != nil {
+		return nil, err
+	}
+	if err := storage.CheckCollectionName(q.collection); err != nil {
+		return nil, err
+	}
+	return newSubscription(q), nil
 }

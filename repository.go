@@ -19,16 +19,22 @@ const (
 	keyCheckLimit = 10
 )
 
-// repository keeps the stored documents and the ones in memory consistent.
+// repository coordinates the files, the documents in memory and the change notices, so that they always agree.
 type repository struct {
 	store     *storage.Store
 	documents *cache.Cache[Document]
+	changes   *changeNotices
 	locks     [lockCount]sync.Mutex
 	lockSeed  maphash.Seed
 }
 
 func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Duration) *repository {
-	return &repository{store: store, documents: cache.New[Document](cacheLimit, cacheTimeout), lockSeed: maphash.MakeSeed()}
+	return &repository{
+		store:     store,
+		documents: cache.New[Document](cacheLimit, cacheTimeout),
+		changes:   newChangeNotices(),
+		lockSeed:  maphash.MakeSeed(),
+	}
 }
 
 // checkKey returns ErrWrongKey if there are documents but none of the first few can be read.
@@ -93,6 +99,14 @@ func (r *repository) write(document Document) error {
 	if err != nil {
 		return err
 	}
+	if err := r.replace(document, content); err != nil {
+		return err
+	}
+	r.changes.announce(document.Collection)
+	return nil
+}
+
+func (r *repository) replace(document Document, content []byte) error {
 	key := documentKey(document.Collection, document.ID)
 	lock := r.lockFor(key)
 	lock.Lock()
@@ -105,6 +119,14 @@ func (r *repository) write(document Document) error {
 }
 
 func (r *repository) delete(collection, id string) error {
+	if err := r.remove(collection, id); err != nil {
+		return err
+	}
+	r.changes.announce(collection)
+	return nil
+}
+
+func (r *repository) remove(collection, id string) error {
 	key := documentKey(collection, id)
 	lock := r.lockFor(key)
 	lock.Lock()
@@ -128,7 +150,7 @@ func (r *repository) list(collection string) ([]Document, error) {
 		if errors.Is(err, ErrNotFound) {
 			continue // deleted since the folder was read
 		}
-		if mayBeOtherFile(id) && (errors.Is(err, ErrUnreadable) || err == nil && document.ID != id) {
+		if mayBeOtherFile(id) && (errors.Is(err, ErrUnreadable) || err == nil && !strings.EqualFold(document.ID, id)) {
 			continue
 		}
 		if err != nil {
@@ -158,7 +180,7 @@ func documentKey(collection, id string) string {
 }
 
 // mayBeOtherFile reports whether id looks like a file of the operating system or an unfinished write of a version
-// before v3. Such a file is a document only if it contains one with this ID.
+// before v3. Such a file is a document only if it contains one with this ID, in any letter case.
 func mayBeOtherFile(id string) bool {
 	return strings.HasPrefix(id, ".") || strings.HasSuffix(id, ".tmp")
 }

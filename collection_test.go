@@ -212,6 +212,22 @@ func TestNamesThatDifferInCase(t *testing.T) {
 	}
 }
 
+// On a disk that ignores case the file keeps its first name, while the document gets the ID of the last write.
+func TestDocumentsAfterWriteWithOtherCase(t *testing.T) {
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	for _, id := range []string{".Hidden", ".hidden", "Report.tmp", "report.tmp"} {
+		write(t, fruits, id, 1)
+	}
+	documents, err := fruits.Documents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := ids(documents)
+	if !slices.Contains(found, ".hidden") || !slices.Contains(found, "report.tmp") {
+		t.Errorf("Documents returned %v, want .hidden and report.tmp in it", found)
+	}
+}
+
 func TestConcurrentUse(t *testing.T) {
 	for name, config := range configurations {
 		t.Run(name, func(t *testing.T) {

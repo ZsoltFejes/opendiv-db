@@ -1,0 +1,104 @@
+package opendivdb
+
+import (
+	"bytes"
+	"context"
+	"slices"
+	"sync"
+)
+
+// Subscription returns the result of a query each time it changes. It is safe for concurrent use.
+type Subscription struct {
+	query *Query
+	// changed holds a value if the collection changed since the query last ran.
+	changed   chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+	stop      func()
+
+	// turn holds a value while a call of Next is active. It guards previous, and unlike a mutex it can be waited for
+	// together with a context.
+	turn chan struct{}
+	// previous is the last result returned. It is nil before the first result and after an error, so that the next
+	// result is returned whatever it is.
+	previous []Document
+}
+
+func newSubscription(query *Query) *Subscription {
+	changed, stop := query.repository.changes.listen(query.collection)
+	changed <- struct{}{} // The first call of Next returns the current result.
+	return &Subscription{query: query, changed: changed, closed: make(chan struct{}), stop: stop, turn: make(chan struct{}, 1)}
+}
+
+// Next returns the current result of the query on the first call. Later calls wait until the result differs from the one
+// returned last, and skip results that were replaced in the meantime. A result differs if a document was added, removed
+// or written again.
+//
+// Next returns the error of ctx when ctx ends, and ErrSubscriptionClosed after Unsubscribe. If the query fails, Next
+// returns that error, and the next call waits for another change.
+func (s *Subscription) Next(ctx context.Context) ([]Document, error) {
+	select {
+	case s.turn <- struct{}{}:
+		defer func() { <-s.turn }()
+	case <-s.closed:
+		return nil, ErrSubscriptionClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	for {
+		if err := s.waitForChange(ctx); err != nil {
+			return nil, err
+		}
+		documents, err := s.query.Documents()
+		if err != nil {
+			s.previous = nil
+			return nil, err
+		}
+		if s.previous != nil && slices.EqualFunc(documents, s.previous, sameVersion) {
+			continue
+		}
+		s.previous = cloneDocuments(documents)
+		return documents, nil
+	}
+}
+
+func (s *Subscription) waitForChange(ctx context.Context) error {
+	// A select with several ready cases picks one at random, but a closed subscription or an ended context must win.
+	select {
+	case <-s.closed:
+		return ErrSubscriptionClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-s.changed:
+		return nil
+	case <-s.closed:
+		return ErrSubscriptionClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Unsubscribe ends the subscription and every waiting call of Next. It can be called more than once.
+func (s *Subscription) Unsubscribe() {
+	s.closeOnce.Do(func() {
+		s.stop()
+		close(s.closed)
+	})
+}
+
+func sameVersion(first, second Document) bool {
+	return first.ID == second.ID && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
+}
+
+// cloneDocuments never returns nil.
+func cloneDocuments(documents []Document) []Document {
+	clones := make([]Document, 0, len(documents))
+	for _, document := range documents {
+		clones = append(clones, document.clone())
+	}
+	return clones
+}

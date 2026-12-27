@@ -20,7 +20,8 @@ func checkName(name string) error {
 	return nil
 }
 
-func checkCollectionName(name string) error {
+// CheckCollectionName returns ErrInvalidName if no collection can have this name.
+func CheckCollectionName(name string) error {
 	// Some disks ignore case, so every spelling could be the same folder.
 	if strings.EqualFold(name, temporaryFolderName) {
 		return fmt.Errorf("%w: %q is reserved", ErrInvalidName, name)
