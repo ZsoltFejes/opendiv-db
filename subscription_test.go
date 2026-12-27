@@ -181,8 +181,11 @@ func TestNextStopsWithContext(t *testing.T) {
 		subscription := subscribe(t, fruits)
 		canceled, cancel := context.WithCancel(t.Context())
 		cancel()
-		if _, err := subscription.Next(canceled); !errors.Is(err, context.Canceled) {
-			t.Errorf("Next returned %v, want context.Canceled", err)
+		// Repeated because a random choice between the result and the ended context would sometimes pass.
+		for range 50 {
+			if _, err := subscription.Next(canceled); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Next returned %v, want context.Canceled", err)
+			}
 		}
 		expectResult(t, subscription)
 

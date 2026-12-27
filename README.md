@@ -1,60 +1,121 @@
 # opendiv-db
-JSON type database solution where collections are directories, documents are individual files contaning a json (Document) object contaning the data under 'Data'.
-Docuemnts can be encripted if encryption_key is specified.
+
+A document database for use inside one Go program. A collection is a folder, and a document is one JSON file in it. Documents can be encrypted.
+
+```
+go get github.com/ZsoltFejes/opendiv-db/v3
+```
+
+It needs Go 1.26 or newer.
+
+## Usage
+
+```go
+database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
+if err != nil {
+	return err
+}
+fruits := database.Collection("Fruits")
+
+// Add creates a random ID. Write uses the given one and replaces an existing document.
+added, err := fruits.Add(Fruit{Name: "Pear", Count: 1})
+written, err := fruits.Write("apple", Fruit{Name: "Apple", Count: 3})
+
+document, err := fruits.Document("apple") // ErrNotFound if it does not exist
+var apple Fruit
+err = document.DataTo(&apple)
+
+all, err := fruits.Documents()
+err = fruits.Delete("apple")
+```
+
+- Everything can be used from several goroutines at once.
+- Only one `Database` may use a folder at a time. Another program that changes the files is not noticed.
+- Collection names and document IDs become file names. They cannot be empty, `.` or `..`, or contain `/` or `\`. The collection name `.opendivdb` is reserved.
+- Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrSubscriptionClosed`.
+
+## Filters
+
+```go
+documents, err := fruits.Where("Count", ">", 2).Documents()
+```
+
+| Value in the filter | Field in the document | Operators |
+|---|---|---|
+| any Go number | number | `==` `!=` `<` `<=` `>` `>=` |
+| `string` | string | `==` `!=` `<` `<=` `>` `>=` |
+| `time.Time` | string in RFC 3339 format | `==` `!=` `<` `<=` `>` `>=` |
+| `bool` | bool | `==` `!=` |
+
+A filter looks at one field at the top level of the document. Documents without the field do not match. If a document has another type in the field, the query returns `ErrInvalidFilter`.
+
+Every query reads all documents of the collection.
+
+## Subscriptions
+
+```go
+subscription, err := fruits.Where("Count", ">", 2).Subscribe() // or fruits.Subscribe() for all documents
+if err != nil {
+	return err
+}
+defer subscription.Unsubscribe()
+for {
+	documents, err := subscription.Next(ctx)
+	if err != nil {
+		return err
+	}
+	// documents is the complete current result
+}
+```
+
+The first call of `Next` returns the current result. Later calls wait until the result changes. A slow reader gets the latest result, not every one in between.
 
 ## Configuration
-The database is configured with a `Config` struct. Fill it in directly, or load it from a YAML file with `LoadConfig`, which takes the path to the file.
 
-### Configuration file example
-```
-encryption_key: "<your_encryption_key>"
+| Field of `Config` | Key in the file | Meaning |
+|---|---|---|
+| `Path` | `path` | Folder of the database. Required. |
+| `EncryptionKey` | `encryption_key` | Documents are not encrypted if this and the salt are empty. |
+| `Salt` | none | Set it in code. |
+| `CacheTimeout` | `cache_timeout`, in seconds | How long an unused document stays in memory. Default: 5 minutes. |
+| `CacheLimit` | `cache_limit` | Number of documents kept in memory. Default: 1000. |
+
+`LoadConfig` reads the settings from a YAML file:
+
+```yaml
 path: "db"
+encryption_key: "<your_encryption_key>"
 cache_timeout: 600
 cache_limit: 1000
-replication_port: 8080
-replication_pass: "<your_replication_password>"
-replication_nodes:
-  replica: http://localhost:8081
 ```
 
-`path` is required. `cache_timeout` is in seconds and defaults to 300. `cache_limit` is a number of documents and defaults to 1000.
-
-### Usage
-```
+```go
 config, err := opendivdb.LoadConfig("db_config.yml")
 if err != nil {
 	return err
 }
 config.Salt = "<your_salt>"
-db, err := opendivdb.NewDB(config)
+database, err := opendivdb.Open(config)
 ```
 
 ## Encryption
 
-AES-256 encryption method is used for encryption. The key is a SHA-256 hash of `Encryption_key` followed by `Salt`. The salt cannot be set in the configuration file; set `Config.Salt` in code before calling `NewDB`. Documents are stored unencrypted if both are empty.
+Documents are encrypted with AES-256-GCM. The key is the SHA-256 hash of the encryption key followed by the salt, so use a long random encryption key: a short password can be guessed. Names of collections and documents are not encrypted.
 
-## Database Filter
+`Open` returns `ErrWrongKey` if the folder has documents and the key does not fit them.
 
-The database currently has functionality to filter based on the following field types
-
-- JSON string - Go String
-    - If a string is RFC 3339 (Go time.RFC3339Nano) formatted it can be used to filter date time
-- JSON bool - Go bool
-- JSON number - Go float64
+Databases written by versions 1 and 2 can be opened with the same key and salt. Their encrypted documents use an older format, which does not detect changed content. A document gets the current format when it is written again.
 
 ## Testing
 
-To run module testing:
 ```
-go test -v
-```
-
-To run benchmarks
-```
-go test -benchmem -bench . -benchtime 10s
+go test -race ./...
+go test -run '^$' -bench . -benchmem
 ```
 
 ## TODO
+
+- Replication between nodes (`replication.go` holds the unfinished start, switched off)
 - Document version control
 - Document TLS
 - Add users support

@@ -30,8 +30,7 @@ func newDocument(collection, id string, value any) (Document, error) {
 	if err != nil {
 		return Document{}, fmt.Errorf("converting value for document %s/%s: %w", collection, id, err)
 	}
-	// Rounding removes the monotonic clock reading, which a document read from disk does not have.
-	return Document{ID: id, Collection: collection, UpdatedAt: time.Now().UTC().Round(0), Data: data}, nil
+	return Document{ID: id, Collection: collection, UpdatedAt: time.Now().UTC(), Data: data}, nil
 }
 
 func (d Document) clone() Document {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -111,6 +112,19 @@ func TestOpenAcceptsDamagedDocument(t *testing.T) {
 	read(t, fruits, "pear")
 	if _, err := fruits.Document("apple"); !errors.Is(err, opendivdb.ErrUnreadable) {
 		t.Errorf("Document returned %v, want ErrUnreadable", err)
+	}
+}
+
+func TestOpenReadsTenDocumentsAtMost(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	write(t, open(t, config).Collection("Fruits"), "last", 1)
+	for number := range 9 {
+		writeFile(t, "damaged", config.Path, "Fruits", strconv.Itoa(number))
+	}
+	open(t, config)
+	writeFile(t, "damaged", config.Path, "Fruits", "9")
+	if _, err := opendivdb.Open(config); !errors.Is(err, opendivdb.ErrWrongKey) {
+		t.Errorf("Open returned %v, want ErrWrongKey", err)
 	}
 }
 
