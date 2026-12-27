@@ -2,6 +2,18 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Standards (mandatory)
+
+Every change to this project follows the SOLID principles and the Go standards (Effective Go and Go Code Review Comments).
+
+- **One responsibility per type and package.** If describing it needs "and", split it.
+- **Depend on small interfaces, defined by the package that uses them.** Add one only when there is a second real implementation.
+- **Extend by adding an implementation**, not by adding cases to existing code. Implementations are interchangeable without the caller knowing which it has.
+- **Go naming:** `MixedCaps`, no underscores; descriptive names; every exported name has a comment that starts with it.
+- **Errors** are returned and wrapped with `%w`. The library never panics, prints or exits.
+- **Every goroutine has an owner that ends it.**
+- **Before a change is finished:** `gofmt -l .` prints nothing, and `go vet ./...`, `go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 -checks all ./...` and `go test -race ./...` pass.
+
 ## What this is
 
 A Go library (package `opendivdb`, no `main`) that stores JSON documents on disk: a collection is a directory, a document is one file. Consumers call `LoadConfig` (optional) and `NewDB(config)`, then work through `driver.Collection("name")`.

@@ -1,0 +1,178 @@
+{
+	"encryptionKey": "opendiv-db test key, not a secret",
+	"salt": "test salt",
+	"plain": [
+		{
+			"collection": "Fruits",
+			"id": "apple",
+			"data": {
+				"Count": 3,
+				"Name": "Apple",
+				"Picked": "2024-05-01T10:00:00Z",
+				"Ripe": true
+			}
+		},
+		{
+			"collection": "Fruits",
+			"id": "pear",
+			"data": {
+				"Count": 1.5,
+				"Name": "Pêar \u003c\u0026\u003e",
+				"Ripe": false,
+				"Tags": [
+					"green",
+					"soft"
+				]
+			}
+		},
+		{
+			"collection": "Values",
+			"id": "number",
+			"data": 5
+		},
+		{
+			"collection": "Values",
+			"id": "text",
+			"data": "héllo"
+		},
+		{
+			"collection": "Values",
+			"id": "nothing",
+			"data": null
+		},
+		{
+			"collection": "Values",
+			"id": ".hidden",
+			"data": {
+				"Name": "hidden"
+			}
+		},
+		{
+			"collection": "Values",
+			"id": "report.tmp",
+			"data": {
+				"Name": "report"
+			}
+		},
+		{
+			"collection": ".hiddencollection",
+			"id": "one",
+			"data": {
+				"Name": "one"
+			}
+		},
+		{
+			"collection": "_logs",
+			"id": "first",
+			"data": {
+				"Line": "started"
+			}
+		},
+		{
+			"collection": "Values",
+			"id": "_logs",
+			"data": {
+				"Name": "logs"
+			}
+		}
+	],
+	"encrypted": [
+		{
+			"collection": "Fruits",
+			"id": "apple",
+			"data": {
+				"Count": 3,
+				"Name": "Apple",
+				"Picked": "2024-05-01T10:00:00Z",
+				"Ripe": true
+			}
+		},
+		{
+			"collection": "Fruits",
+			"id": "pear",
+			"data": {
+				"Count": 1.5,
+				"Name": "Pêar \u003c\u0026\u003e",
+				"Ripe": false,
+				"Tags": [
+					"green",
+					"soft"
+				]
+			}
+		},
+		{
+			"collection": "Values",
+			"id": "number",
+			"data": 5
+		},
+		{
+			"collection": "Values",
+			"id": "text",
+			"data": "héllo"
+		},
+		{
+			"collection": "Values",
+			"id": "nothing",
+			"data": null
+		},
+		{
+			"collection": "Values",
+			"id": ".hidden",
+			"data": {
+				"Name": "hidden"
+			}
+		},
+		{
+			"collection": "Values",
+			"id": "report.tmp",
+			"data": {
+				"Name": "report"
+			}
+		},
+		{
+			"collection": ".hiddencollection",
+			"id": "one",
+			"data": {
+				"Name": "one"
+			}
+		},
+		{
+			"collection": "_logs",
+			"id": "first",
+			"data": {
+				"Line": "started"
+			}
+		},
+		{
+			"collection": "Values",
+			"id": "_logs",
+			"data": {
+				"Name": "logs"
+			}
+		},
+		{
+			"collection": "Damaged",
+			"id": "000215-damaged",
+			"data": {
+				"Number": 215
+			},
+			"damaged": true
+		},
+		{
+			"collection": "Damaged",
+			"id": "000335-damaged",
+			"data": {
+				"Number": 335
+			},
+			"damaged": true
+		},
+		{
+			"collection": "Damaged",
+			"id": "000726-damaged",
+			"data": {
+				"Number": 726
+			},
+			"damaged": true
+		}
+	]
+}
