@@ -6,25 +6,29 @@ import (
 	"strings"
 )
 
-// temporaryFolderName is the folder for files that are still being written. It is not a collection.
+// temporaryFolderName is the folder in each collection for files that are still being written.
 const temporaryFolderName = ".opendivdb"
 
 // ErrInvalidName reports a collection name or document ID that cannot be used as a file name.
 var ErrInvalidName = errors.New("invalid name")
 
-// checkName rejects names that would lead outside the folder they belong to.
-func checkName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("%w: %q", ErrInvalidName, name)
-	}
-	return nil
+// CheckCollection returns ErrInvalidName if no collection can have this name.
+func CheckCollection(name string) error {
+	return checkName("collection", name)
 }
 
-// CheckCollectionName returns ErrInvalidName if no collection can have this name.
-func CheckCollectionName(name string) error {
+func checkID(id string) error {
 	// Some disks ignore case, so every spelling could be the same folder.
-	if strings.EqualFold(name, temporaryFolderName) {
-		return fmt.Errorf("%w: %q is reserved", ErrInvalidName, name)
+	if strings.EqualFold(id, temporaryFolderName) {
+		return fmt.Errorf("%w: document ID %q is reserved", ErrInvalidName, id)
 	}
-	return checkName(name)
+	return checkName("document ID", id)
+}
+
+// checkName rejects names that would lead outside the folder they belong to, and names no disk accepts.
+func checkName(kind, name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("%w: %s %q", ErrInvalidName, kind, name)
+	}
+	return nil
 }

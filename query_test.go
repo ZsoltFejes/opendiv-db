@@ -1,8 +1,11 @@
 package opendivdb_test
 
 import (
+	"encoding/json"
 	"errors"
+	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,6 +54,83 @@ func TestWhere(t *testing.T) {
 	}
 }
 
+func TestWhereComparesNumbersExactly(t *testing.T) {
+	const large = int64(1) << 53 // From here on, float64 cannot hold every integer.
+	numbers := open(t, opendivdb.Config{}).Collection("Numbers")
+	write(t, numbers, "large", map[string]any{"Number": large})
+	write(t, numbers, "large+1", map[string]any{"Number": large + 1})
+	write(t, numbers, "maximum", map[string]any{"Number": uint64(math.MaxUint64)})
+	write(t, numbers, "tenth", map[string]any{"Number": float32(0.1)})
+	write(t, numbers, "tenth in other digits", map[string]any{"Number": json.RawMessage("10e-2")})
+	write(t, numbers, "smallest", map[string]any{"Number": -math.MaxFloat64})
+	for _, test := range []struct {
+		operator opendivdb.Operator
+		value    any
+		want     []string
+	}{
+		{"==", large, []string{"large"}},
+		{"==", large + 1, []string{"large+1"}},
+		{"==", float64(large), []string{"large"}},
+		{">", large, []string{"large+1", "maximum"}},
+		{"==", uint64(math.MaxUint64), []string{"maximum"}},
+		{"==", uint64(math.MaxUint64 - 1), []string{}},
+		{"==", float32(0.1), []string{"tenth", "tenth in other digits"}},
+		{"==", 0.1, []string{"tenth", "tenth in other digits"}},
+		{"<", 0, []string{"smallest"}},
+		{">", math.Inf(-1), []string{"large", "large+1", "maximum", "smallest", "tenth", "tenth in other digits"}},
+		{">", math.Inf(1), []string{}},
+	} {
+		documents, err := numbers.Where("Number", test.operator, test.value).Documents()
+		if got := ids(documents); err != nil || !slices.Equal(got, test.want) {
+			t.Errorf("Number %s %T(%v) returned %v, %v, want %v", test.operator, test.value, test.value, got, err, test.want)
+		}
+	}
+}
+
+func TestWhereLooksAtOneField(t *testing.T) {
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	huge := json.RawMessage("1" + strings.Repeat("0", 400))
+	write(t, fruits, "apple", map[string]any{"Count": 3, "Huge": huge, "Nested": map[string]int{"Count": 5}, "count": 7})
+	for _, test := range []struct {
+		field string
+		value any
+		want  []string
+	}{{"Count", 3, []string{"apple"}}, {"Huge", 3, []string{}}, {"Nested.Count", 5, []string{}}, {"count", 7, []string{"apple"}}, {"COUNT", 3, []string{}}} {
+		documents, err := fruits.Where(test.field, "==", test.value).Documents()
+		if got := ids(documents); err != nil || !slices.Equal(got, test.want) {
+			t.Errorf("%s == %v returned %v, %v, want %v", test.field, test.value, got, err, test.want)
+		}
+	}
+	if documents, err := fruits.Where("Huge", ">", math.MaxFloat64).Documents(); err != nil || len(documents) != 1 {
+		t.Errorf("Huge > MaxFloat64 returned %v, %v, want apple", ids(documents), err)
+	}
+}
+
+func TestWhereComparesTimesExactly(t *testing.T) {
+	moment := time.Date(2024, 5, 1, 10, 0, 0, 500, time.UTC)
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	write(t, fruits, "apple", fruit{Picked: moment})
+	for value, want := range map[time.Time]int{moment: 1, moment.Add(time.Nanosecond): 0} {
+		if documents, err := fruits.Where("Picked", "==", value).Documents(); err != nil || len(documents) != want {
+			t.Errorf("Picked == %v returned %v, %v, want %d documents", value, ids(documents), err, want)
+		}
+	}
+}
+
+func TestFilterErrorsNameFieldAndDocument(t *testing.T) {
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	write(t, fruits, "apple", fruit{Name: "apple"})
+	_, operatorErr := fruits.Where("Name", "~", "apple").Documents()
+	_, typeErr := fruits.Where("Name", "==", 1).Documents()
+	for err, parts := range map[error][]string{operatorErr: {"Name", "~"}, typeErr: {"Name", "Fruits/apple"}} {
+		for _, part := range parts {
+			if err == nil || !strings.Contains(err.Error(), part) {
+				t.Errorf("error %v does not contain %s", err, part)
+			}
+		}
+	}
+}
+
 func TestWhereRejectsInvalidFilter(t *testing.T) {
 	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
 	check := func(name string, query *opendivdb.Query) {
@@ -63,6 +143,7 @@ func TestWhereRejectsInvalidFilter(t *testing.T) {
 	check("order of bools", fruits.Where("Ripe", "<", true))
 	check("list value", fruits.Where("Count", "==", []int{1}))
 	check("no value", fruits.Where("Count", "==", nil))
+	check("not a number", fruits.Where("Count", ">", math.NaN()))
 	write(t, fruits, "apple", fruit{Name: "apple", Count: 1})
 	check("number field and string value", fruits.Where("Count", "==", "1"))
 	check("string field and number value", fruits.Where("Name", "==", 1))

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/encryption"
@@ -139,7 +140,10 @@ func TestReadNeverSeesPartialContent(t *testing.T) {
 func TestInvalidNames(t *testing.T) {
 	parent := t.TempDir()
 	store := newStore(t, filepath.Join(parent, "database"), encryption.None{})
-	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "../outside"} {
+	if err := os.Mkdir(filepath.Join(parent, "database", "Collection"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "../outside", "a\x00b", strings.Repeat("a", 300)} {
 		for _, names := range [][2]string{{name, "id"}, {"Collection", name}} {
 			collection, id := names[0], names[1]
 			_, readErr := store.Read(collection, id)
@@ -156,8 +160,8 @@ func TestInvalidNames(t *testing.T) {
 		}
 	}
 	for _, reserved := range []string{".opendivdb", ".OpenDivDB"} {
-		if err := store.Write(reserved, "id", nil); !errors.Is(err, storage.ErrInvalidName) {
-			t.Errorf("Write to %q returned %v, want ErrInvalidName", reserved, err)
+		if err := store.Write("Collection", reserved, nil); !errors.Is(err, storage.ErrInvalidName) {
+			t.Errorf("Write of %q returned %v, want ErrInvalidName", reserved, err)
 		}
 	}
 	if found := files(t, parent); len(found) != 0 {
@@ -201,6 +205,107 @@ func TestMissingDocuments(t *testing.T) {
 	}
 	if _, err := os.Stat(folder); err != nil {
 		t.Errorf("Delete removed a folder: %v", err)
+	}
+}
+
+func TestCollectionNameOfAFile(t *testing.T) {
+	directory := t.TempDir()
+	store := newStore(t, directory, encryption.None{})
+	if err := os.WriteFile(filepath.Join(directory, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Read("file", "apple"); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("Read returned %v, want ErrNotFound", err)
+	}
+	if err := store.Delete("file", "apple"); err != nil {
+		t.Errorf("Delete: %v", err)
+	}
+	if ids, err := store.IDs("file"); err != nil || len(ids) != 0 {
+		t.Errorf("IDs returned %v, %v", ids, err)
+	}
+}
+
+// The temporary file must be on the same volume as the document, and a collection can be a link to another volume.
+func TestLinkedCollection(t *testing.T) {
+	directory, elsewhere := t.TempDir(), t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(directory, "Fruits")); err != nil {
+		t.Skip(err)
+	}
+	store := newStore(t, directory, encryption.None{})
+	write(t, store, "Fruits", "apple", "content")
+	if collections, err := store.Collections(); err != nil || !slices.Equal(collections, []string{"Fruits"}) {
+		t.Errorf("Collections returned %v, %v, want Fruits", collections, err)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("Write created %v outside the collection", entries)
+	}
+}
+
+func TestNewRemovesUnfinishedWrites(t *testing.T) {
+	directory := t.TempDir()
+	write(t, newStore(t, directory, encryption.None{}), "Fruits", "apple", "content")
+	leftover := filepath.Join(directory, "Fruits", ".opendivdb", "unfinished")
+	if err := os.WriteFile(leftover, []byte("half a docu"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newStore(t, directory, encryption.None{})
+	if got, want := files(t, directory), []string{"Fruits/apple"}; !slices.Equal(got, want) {
+		t.Errorf("files after opening again: %v, want %v", got, want)
+	}
+}
+
+func TestStoreKeepsItsFolder(t *testing.T) {
+	start := t.TempDir()
+	t.Chdir(start)
+	store := newStore(t, "database", encryption.None{})
+	t.Chdir(t.TempDir())
+	write(t, store, "Fruits", "apple", "content")
+	if got, want := files(t, start), []string{"database/Fruits/apple"}; !slices.Equal(got, want) {
+		t.Errorf("files in the first folder: %v, want %v", got, want)
+	}
+}
+
+func TestPermissions(t *testing.T) {
+	directory := t.TempDir()
+	write(t, newStore(t, filepath.Join(directory, "database"), encryption.None{}), "Fruits", "apple", "content")
+	// Created the same way, so that the umask of the computer applies to both.
+	expectedFolder, expectedFile := filepath.Join(directory, "folder"), filepath.Join(directory, "file")
+	if err := errors.Join(os.Mkdir(expectedFolder, 0o755), os.WriteFile(expectedFile, nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	for path, expected := range map[string]string{"database": expectedFolder, "database/Fruits": expectedFolder, "database/Fruits/apple": expectedFile} {
+		got, gotErr := os.Stat(filepath.Join(directory, path))
+		want, wantErr := os.Stat(expected)
+		if err := errors.Join(gotErr, wantErr); err != nil {
+			t.Fatal(err)
+		}
+		if got.Mode() != want.Mode() {
+			t.Errorf("%s has mode %v, want %v", path, got.Mode(), want.Mode())
+		}
+	}
+}
+
+func TestErrorsNameTheDocument(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write everywhere")
+	}
+	directory := t.TempDir()
+	store := newStore(t, directory, encryption.None{})
+	write(t, store, "Fruits", "apple", "content")
+	temporaryFolder := filepath.Join(directory, "Fruits", ".opendivdb")
+	if err := os.Chmod(temporaryFolder, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(temporaryFolder, 0o755)
+	if err := store.Write("Fruits", "apple", nil); err == nil || !strings.Contains(err.Error(), "Fruits/apple") {
+		t.Errorf("Write returned %v, want an error that names Fruits/apple", err)
+	}
+	if _, err := store.Read("Fruits", "pear"); err == nil || !strings.Contains(err.Error(), "Fruits/pear") {
+		t.Errorf("Read returned %v, want an error that names Fruits/pear", err)
 	}
 }
 

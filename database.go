@@ -30,11 +30,11 @@ func Open(config Config) (*Database, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
-	repository := newRepository(store, config.CacheLimit, config.CacheTimeout)
-	if err := repository.checkKey(); err != nil {
+	documents := newRepository(store, config.CacheLimit, config.CacheTimeout)
+	if err := documents.checkKey(); err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
-	return &Database{repository: repository}, nil
+	return &Database{repository: documents}, nil
 }
 
 func newCipher(config Config) (storage.Cipher, error) {

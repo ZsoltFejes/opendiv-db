@@ -30,7 +30,7 @@ func New[Value any](limit int, timeout time.Duration) *Cache[Value] {
 	return &Cache[Value]{limit: limit, timeout: timeout, entries: make(map[string]*list.Element), byUse: list.New()}
 }
 
-// Get returns the value stored for key and restarts its timeout.
+// Get returns the value stored for key and restarts its timeout. Like Put, it also drops all expired values.
 func (c *Cache[Value]) Get(key string) (Value, bool) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -67,13 +67,6 @@ func (c *Cache[Value]) Remove(key string) {
 	if element, found := c.entries[key]; found {
 		c.drop(element)
 	}
-}
-
-// Len returns the number of stored values.
-func (c *Cache[Value]) Len() int {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	return c.byUse.Len()
 }
 
 // dropExpired is called with the mutex held.

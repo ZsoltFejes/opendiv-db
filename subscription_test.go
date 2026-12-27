@@ -3,7 +3,9 @@ package opendivdb_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -27,7 +29,7 @@ func subscribe(t *testing.T, source subscriber) *opendivdb.Subscription {
 
 func expectResult(t *testing.T, subscription *opendivdb.Subscription, want ...string) []opendivdb.Document {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	documents, err := subscription.Next(ctx)
 	if err != nil {
@@ -207,6 +209,84 @@ func TestNextStopsWithContext(t *testing.T) {
 	})
 }
 
+// contextWithHook calls hook when it is asked for its error for the given time, which happens while a query runs.
+type contextWithHook struct {
+	context.Context
+	callsLeft int
+	hook      func()
+}
+
+func (c *contextWithHook) Err() error {
+	if c.callsLeft--; c.callsLeft == 0 {
+		c.hook()
+	}
+	return c.Context.Err()
+}
+
+func TestNextStopsDuringQuery(t *testing.T) {
+	const documentCount, callsBeforeHook = 20, 10
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	want := make([]string, 0, documentCount)
+	for number := range documentCount {
+		id := fmt.Sprintf("%02d", number)
+		want = append(want, id)
+		write(t, fruits, id, number)
+	}
+	subscription := subscribe(t, fruits)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	if _, err := subscription.Next(&contextWithHook{canceled, callsBeforeHook, cancel}); !errors.Is(err, context.Canceled) {
+		t.Errorf("Next returned %v, want context.Canceled", err)
+	}
+	expectResult(t, subscription, want...) // The result that was not returned must not be lost.
+
+	write(t, fruits, "00", "changed")
+	unsubscribing := &contextWithHook{t.Context(), callsBeforeHook, subscription.Unsubscribe}
+	if _, err := subscription.Next(unsubscribing); !errors.Is(err, opendivdb.ErrSubscriptionClosed) {
+		t.Errorf("Next returned %v, want ErrSubscriptionClosed", err)
+	}
+}
+
+func TestParallelNextReturnsEveryResultOnce(t *testing.T) {
+	const last = 300
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	subscription := subscribe(t, fruits)
+	expectResult(t, subscription)
+	var mutex sync.Mutex
+	returned := map[string]int{}
+	var readers sync.WaitGroup
+	for range 4 {
+		readers.Go(func() {
+			for {
+				documents, err := subscription.Next(t.Context())
+				if errors.Is(err, opendivdb.ErrSubscriptionClosed) {
+					return
+				}
+				if err != nil || len(documents) != 1 {
+					t.Errorf("Next returned %v, %v", documents, err)
+					return
+				}
+				version := string(documents[0].Data)
+				mutex.Lock()
+				returned[version]++
+				mutex.Unlock()
+				if version == strconv.Itoa(last) {
+					subscription.Unsubscribe()
+				}
+			}
+		})
+	}
+	for number := range last {
+		write(t, fruits, "apple", number+1)
+	}
+	readers.Wait()
+	for version, count := range returned {
+		if count > 1 {
+			t.Errorf("version %s was returned %d times", version, count)
+		}
+	}
+}
+
 func TestUnsubscribe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fruits := open(t, opendivdb.Config{}).Collection("Fruits")
@@ -237,12 +317,16 @@ func TestUnsubscribe(t *testing.T) {
 
 func TestUnsubscribeDropsWaitingResult(t *testing.T) {
 	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
-	// Repeated because a random choice between the result and the end of the subscription would often pass.
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	// Repeated because a random choice between the reasons to return would often pass.
 	for range 50 {
 		subscription := subscribe(t, fruits)
 		subscription.Unsubscribe()
-		if _, err := subscription.Next(t.Context()); !errors.Is(err, opendivdb.ErrSubscriptionClosed) {
-			t.Fatalf("Next returned %v, want ErrSubscriptionClosed", err)
+		for name, ctx := range map[string]context.Context{"active": t.Context(), "ended": canceled} {
+			if _, err := subscription.Next(ctx); !errors.Is(err, opendivdb.ErrSubscriptionClosed) {
+				t.Fatalf("Next with an %s context returned %v, want ErrSubscriptionClosed", name, err)
+			}
 		}
 	}
 }
@@ -257,23 +341,24 @@ func TestSubscribeRejectsInvalidQuery(t *testing.T) {
 	}
 }
 
-// On a disk that ignores case both names are one collection, on other disks they are two.
-func TestSubscriptionToNameThatDiffersInCase(t *testing.T) {
+func TestSubscriptionToSimilarCollection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		database := open(t, opendivdb.Config{})
-		fruits := database.Collection("Fruits")
-		write(t, fruits, "apple", 1)
-		subscription := subscribe(t, fruits)
-		expectResult(t, subscription, "apple")
-		write(t, database.Collection("fruits"), "pear", 1)
-		documents, err := fruits.Documents()
-		if err != nil {
-			t.Fatal(err)
+		for _, names := range similarNames {
+			database := open(t, opendivdb.Config{})
+			collection := database.Collection(names[0])
+			write(t, collection, "apple", 1)
+			subscription := subscribe(t, collection)
+			expectResult(t, subscription, "apple")
+			write(t, database.Collection(names[1]), "pear", 1)
+			documents, err := collection.Documents()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(documents) == 2 {
+				expectResult(t, subscription, "apple", "pear")
+			}
+			expectNoResult(t, subscription)
 		}
-		if len(documents) == 2 {
-			expectResult(t, subscription, "apple", "pear")
-		}
-		expectNoResult(t, subscription)
 	})
 }
 

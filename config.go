@@ -22,7 +22,7 @@ type Config struct {
 	EncryptionKey string
 	// Salt is not read from the configuration file, so that the file alone is not enough to read the documents.
 	Salt string
-	// CacheTimeout is how long an unused document stays in memory. Zero means 5 minutes.
+	// CacheTimeout is how long after its last use a document can still be returned from memory. Zero means 5 minutes.
 	CacheTimeout time.Duration
 	// CacheLimit is the number of documents kept in memory. Zero means 1000.
 	CacheLimit int

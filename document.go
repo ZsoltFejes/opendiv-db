@@ -25,14 +25,6 @@ func (d Document) DataTo(target any) error {
 	return nil
 }
 
-func newDocument(collection, id string, value any) (Document, error) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return Document{}, fmt.Errorf("converting value for document %s/%s: %w", collection, id, err)
-	}
-	return Document{ID: id, Collection: collection, UpdatedAt: time.Now().UTC(), Data: data}, nil
-}
-
 func (d Document) clone() Document {
 	d.Data = bytes.Clone(d.Data)
 	return d
@@ -46,14 +38,19 @@ func encodeDocument(document Document) ([]byte, error) {
 	return content, nil
 }
 
-// decodeDocument takes the collection as an argument, because documents written by version 1 do not contain it.
-func decodeDocument(collection string, content []byte) (Document, error) {
+// decodeDocument reads the content of the file id in collection. The collection is taken from the folder, because
+// documents written by version 1 do not contain it. A file that holds a document with another ID was copied or swapped
+// outside the database, so it is rejected instead of being returned as something it is not.
+func decodeDocument(collection, id string, content []byte) (Document, error) {
 	var document Document
 	if err := json.Unmarshal(content, &document); err != nil {
 		return Document{}, err
 	}
 	if document.ID == "" || document.Data == nil {
 		return Document{}, errors.New("not a document")
+	}
+	if nameKey(document.ID) != nameKey(id) {
+		return Document{}, fmt.Errorf("the file contains the document %q", document.ID)
 	}
 	var data bytes.Buffer
 	if err := json.Compact(&data, document.Data); err != nil {

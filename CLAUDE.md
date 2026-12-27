@@ -32,7 +32,7 @@ Run staticcheck with `go run` and the version given above. An installed binary b
 
 ## Architecture
 
-Dependencies point one way: `Collection` and `Query` → `repository` → `internal/storage` and `internal/cache`. `Open` in `database.go` is the only place that puts the parts together. The internal packages do not know each other or documents.
+Dependencies point one way: `Collection` and `Query` → `repository` → `internal/storage` and `internal/cache`. `Open` in `database.go` chooses the cipher and puts the parts together. The internal packages do not know each other or documents.
 
 - **`repository.go`** coordinates files, cache and change notices. Everything that has to stay consistent between them belongs here.
 - **`query.go`** runs a query with a `matcher`: `everything` or `filter` (`filter.go`). `Collection.Documents` and `Collection.Subscribe` are queries that match everything. A new kind of condition is a new `matcher`.
@@ -46,9 +46,10 @@ The library starts no goroutines, so there is no `Close`.
 
 - **Document locks** are a fixed set, shared between documents by a hash of the name. Never take a second one while holding one: both names can share a lock. The file and the cache entry of a document change only while its lock is held.
 - **Change notices** are sent after the lock is released. A notice only sets a flag (a channel with room for one value). `Subscription.Next` runs the query itself and compares the result with the previous one.
-- **Names that differ only in case** can be the same file, depending on the disk. Locks, cache keys and change notices use the lower-case name, and a cached document counts only if its names match exactly.
-- **Writes** go to a temporary file in `<database>/.opendivdb`, which is then renamed into place, so readers never see half a document.
-- **Files that may not be documents** (`mayBeOtherFile`: names that start with `.` or end in `.tmp`) are skipped unless they contain a document with that ID. Any other unreadable file is reported as `ErrUnreadable`.
+- **Similar names** can be the same file, depending on the disk: names that differ only in letter case or in how Unicode builds the letters. Everything kept per document or collection is found by `nameKey` (`names.go`), never by the plain name, and a cached document counts only if its names match exactly.
+- **Writes** go to a temporary file in `<collection>/.opendivdb`, which is then renamed into place, so readers never see half a document. The folder is inside the collection because a collection can be a link to another volume. `Open` empties it.
+- **Files that may not be documents** (`mayBeOtherFile`: names that start with `.` or end in `.tmp`) are skipped unless they contain a document with that ID, and `Open` does not judge the key by them. Any other file that is not the document its name says is reported as `ErrUnreadable`.
+- **Numbers in filters** are compared as decimal text parsed to `big.Float`. Converting them to `float64` first would confuse large integers.
 
 ## File format
 
@@ -56,7 +57,7 @@ The JSON tags of `Document` are the keys in the files, so renaming one breaks ex
 
 Encrypted files start with the header `ODIVDB\x00\x01`. Files without it are read as the format of versions 1 and 2 (`old_format.go`): AES in ECB mode, padded with zero bytes. Those versions also removed zero bytes that belonged to the content, so reading tries to put them back until the result is valid JSON.
 
-`testdata/` holds databases written by the old versions. Never regenerate or edit them; they prove that old files stay readable.
+`testdata/` holds databases written by each version, including this one. Never regenerate or edit them; they prove that existing files stay readable. If the format changes, add a new one.
 
 ## Tests
 

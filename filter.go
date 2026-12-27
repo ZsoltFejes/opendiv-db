@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"reflect"
+	"strconv"
 	"time"
 )
 
@@ -40,28 +42,34 @@ func (o Operator) accepts(comparison int) bool {
 	return false
 }
 
+// numberPrecision is the number of bits used to compare numbers. It is far more than the largest integer and every digit of
+// a float64 need, so numbers that differ are never seen as equal.
+const numberPrecision = 512
+
 // filter matches documents by one field.
 type filter struct {
 	field    string
 	operator Operator
-	value    any // float64, string, bool or time.Time, or an unsupported type that validate rejects
+	given    any // the value as the caller passed it
+	value    any // *big.Float, string, bool or time.Time, or an unsupported type that validate rejects
 }
 
 func newFilter(field string, operator Operator, value any) filter {
-	return filter{field: field, operator: operator, value: comparableValue(value)}
+	return filter{field: field, operator: operator, given: value, value: comparableValue(value)}
 }
 
-// comparableValue converts numbers to float64, which is what a JSON number is decoded to.
+// comparableValue converts every number type to *big.Float, and named strings and bools to string and bool.
 func comparableValue(value any) any {
 	switch reflected := reflect.ValueOf(value); {
 	case !reflected.IsValid():
 		return value
 	case reflected.CanInt():
-		return float64(reflected.Int())
+		return numberOrOriginal(strconv.FormatInt(reflected.Int(), 10), value)
 	case reflected.CanUint():
-		return float64(reflected.Uint())
+		return numberOrOriginal(strconv.FormatUint(reflected.Uint(), 10), value)
 	case reflected.CanFloat():
-		return reflected.Float()
+		// The shortest text is also what a float is stored as, so 0.1 finds the field that was written with 0.1.
+		return numberOrOriginal(strconv.FormatFloat(reflected.Float(), 'g', -1, reflected.Type().Bits()), value)
 	case reflected.Kind() == reflect.String:
 		return reflected.String()
 	case reflected.Kind() == reflect.Bool:
@@ -70,9 +78,21 @@ func comparableValue(value any) any {
 	return value
 }
 
+func numberOrOriginal(text string, original any) any {
+	if number, valid := parseNumber(text); valid {
+		return number
+	}
+	return original
+}
+
+func parseNumber(text string) (*big.Float, bool) {
+	number, _, err := big.ParseFloat(text, 10, numberPrecision, big.ToNearestEven)
+	return number, err == nil
+}
+
 func (f filter) validate() error {
 	switch f.value.(type) {
-	case float64, string, time.Time:
+	case *big.Float, string, time.Time:
 		switch f.operator {
 		case Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual:
 			return nil
@@ -83,46 +103,54 @@ func (f filter) validate() error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: operator %q with a value of type %T", ErrInvalidFilter, f.operator, f.value)
+	return fmt.Errorf("%w: %s %s %v with a value of type %T", ErrInvalidFilter, f.field, f.operator, f.given, f.given)
 }
 
-// matches returns false for documents that are not objects or do not have the field.
+// matches returns false for documents that are not objects, or do not have the field, or have null in it.
 func (f filter) matches(document Document) (bool, error) {
-	var fields map[string]any
+	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(document.Data, &fields); err != nil {
 		return false, nil
 	}
-	field := fields[f.field]
-	if field == nil {
+	field, found := fields[f.field]
+	if !found || string(field) == "null" {
 		return false, nil
 	}
-	comparison, comparable := compareField(field, f.value)
-	if !comparable {
+	comparison, sameType := compareField(field, f.value)
+	if !sameType {
 		return false, fmt.Errorf("%w: field %q of document %s/%s cannot be compared to a value of type %T",
-			ErrInvalidFilter, f.field, document.Collection, document.ID, f.value)
+			ErrInvalidFilter, f.field, document.Collection, document.ID, f.given)
 	}
 	return f.operator.accepts(comparison), nil
 }
 
 // compareField returns the order of field and value like cmp.Compare, and false if their types do not fit together.
-func compareField(field, value any) (int, bool) {
+func compareField(field json.RawMessage, value any) (int, bool) {
 	switch value := value.(type) {
-	case float64:
-		number, matches := field.(float64)
-		return cmp.Compare(number, value), matches
-	case string:
-		text, matches := field.(string)
-		return cmp.Compare(text, value), matches
-	case time.Time:
-		text, _ := field.(string)
-		moment, err := time.Parse(time.RFC3339Nano, text)
-		return moment.Compare(value), err == nil
-	case bool:
-		flag, matches := field.(bool)
-		if flag == value {
-			return 0, matches
+	case *big.Float:
+		if number, valid := parseNumber(string(field)); valid {
+			return number.Cmp(value), true
 		}
-		return 1, matches
+	case string:
+		if text, valid := parseField[string](field); valid {
+			return cmp.Compare(text, value), true
+		}
+	case time.Time:
+		if moment, valid := parseField[time.Time](field); valid {
+			return moment.Compare(value), true
+		}
+	case bool:
+		if flag, valid := parseField[bool](field); valid && flag == value {
+			return 0, true
+		} else if valid {
+			return 1, true
+		}
 	}
 	return 0, false
+}
+
+func parseField[Value any](field json.RawMessage) (Value, bool) {
+	var value Value
+	err := json.Unmarshal(field, &value)
+	return value, err == nil
 }

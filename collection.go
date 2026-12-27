@@ -1,6 +1,11 @@
 package opendivdb
 
-import "github.com/google/uuid"
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/google/uuid"
+)
 
 // Collection is a named group of documents. It is safe for concurrent use.
 type Collection struct {
@@ -15,14 +20,11 @@ func (c *Collection) Add(value any) (Document, error) {
 
 // Write stores value as the document called id and replaces what was there before. The value must be convertible to JSON.
 func (c *Collection) Write(id string, value any) (Document, error) {
-	document, err := newDocument(c.name, id, value)
+	data, err := json.Marshal(value)
 	if err != nil {
-		return Document{}, err
+		return Document{}, fmt.Errorf("converting value for document %s/%s: %w", c.name, id, err)
 	}
-	if err := c.repository.write(document); err != nil {
-		return Document{}, err
-	}
-	return document, nil
+	return c.repository.write(c.name, id, data)
 }
 
 // Document returns the document called id, or ErrNotFound if it does not exist.

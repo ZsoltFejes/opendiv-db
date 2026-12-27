@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const (
@@ -35,12 +36,34 @@ type Store struct {
 	cipher    Cipher
 }
 
-// New returns a Store for directory and creates the folder if it does not exist.
+// New returns a Store for directory and creates the folder if it does not exist. It removes what interrupted writes
+// left behind, so no other Store may be writing to the same folder.
 func New(directory string, cipher Cipher) (*Store, error) {
-	if err := os.MkdirAll(directory, folderPermissions); err != nil {
+	// A relative path would lead to another folder after the program changes its working directory.
+	absolute, err := filepath.Abs(directory)
+	if err != nil {
+		return nil, fmt.Errorf("finding database folder: %w", err)
+	}
+	if err := os.MkdirAll(absolute, folderPermissions); err != nil {
 		return nil, fmt.Errorf("creating database folder: %w", err)
 	}
-	return &Store{directory: directory, cipher: cipher}, nil
+	store := &Store{directory: absolute, cipher: cipher}
+	if err := store.removeUnfinishedWrites(); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+func (s *Store) removeUnfinishedWrites() error {
+	collections, err := s.Collections()
+	if err != nil {
+		return err
+	}
+	for _, collection := range collections {
+		// Files that cannot be removed only take up space, which is no reason to refuse the database.
+		_ = os.RemoveAll(filepath.Join(s.directory, collection, temporaryFolderName))
+	}
+	return nil
 }
 
 // Read returns the content of a document.
@@ -50,11 +73,11 @@ func (s *Store) Read(collection, id string) ([]byte, error) {
 		return nil, err
 	}
 	stored, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) || (err != nil && isFolder(path)) {
+	if isMissing(err) || (err != nil && isFolder(path)) {
 		return nil, fmt.Errorf("%w: %s/%s", ErrNotFound, collection, id)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading document: %w", err)
+		return nil, describe("reading document", collection+"/"+id, err)
 	}
 	content, err := s.cipher.Decrypt(stored)
 	if err != nil {
@@ -73,17 +96,19 @@ func (s *Store) Write(collection, id string, content []byte) error {
 	if err != nil {
 		return fmt.Errorf("encrypting document %s/%s: %w", collection, id, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), folderPermissions); err != nil {
-		return fmt.Errorf("creating collection folder: %w", err)
+	if err := replaceFile(path, stored); err != nil {
+		return describe("writing document", collection+"/"+id, err)
 	}
-	return s.replaceFile(path, stored)
+	return nil
 }
 
-// replaceFile writes to a temporary file first, because renaming is the only way to replace a file in one step.
-func (s *Store) replaceFile(path string, stored []byte) error {
-	temporaryFolder := filepath.Join(s.directory, temporaryFolderName)
+// replaceFile writes to a temporary file first, because renaming is the only way to replace a file in one step. The
+// temporary file is inside the collection, because renaming does not work across volumes and a collection can be a link
+// to another one.
+func replaceFile(path string, stored []byte) error {
+	temporaryFolder := filepath.Join(filepath.Dir(path), temporaryFolderName)
 	if err := os.MkdirAll(temporaryFolder, folderPermissions); err != nil {
-		return fmt.Errorf("creating temporary folder: %w", err)
+		return err
 	}
 	temporaryPath := filepath.Join(temporaryFolder, rand.Text())
 	err := os.WriteFile(temporaryPath, stored, filePermissions)
@@ -91,7 +116,7 @@ func (s *Store) replaceFile(path string, stored []byte) error {
 		err = os.Rename(temporaryPath, path)
 	}
 	if err != nil {
-		return fmt.Errorf("writing document: %w", errors.Join(err, removeFile(temporaryPath)))
+		return errors.Join(err, removeFile(temporaryPath))
 	}
 	return nil
 }
@@ -106,38 +131,38 @@ func (s *Store) Delete(collection, id string) error {
 		return nil
 	}
 	if err := removeFile(path); err != nil {
-		return fmt.Errorf("deleting document: %w", err)
+		return describe("deleting document", collection+"/"+id, err)
 	}
 	return nil
 }
 
 // IDs returns the names of all files in a collection in alphabetical order. A missing collection has none.
 func (s *Store) IDs(collection string) ([]string, error) {
-	if err := CheckCollectionName(collection); err != nil {
+	if err := CheckCollection(collection); err != nil {
 		return nil, err
 	}
-	entries, err := readFolder(filepath.Join(s.directory, collection))
-	if err != nil {
-		return nil, fmt.Errorf("listing collection: %w", err)
+	entries, err := os.ReadDir(filepath.Join(s.directory, collection))
+	if err != nil && !isMissing(err) {
+		return nil, describe("listing collection", collection, err)
 	}
 	ids := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() && checkName(entry.Name()) == nil {
+		if !entry.IsDir() && checkID(entry.Name()) == nil {
 			ids = append(ids, entry.Name())
 		}
 	}
 	return ids, nil
 }
 
-// Collections returns the names of all collections in alphabetical order.
+// Collections returns the names of all collections in alphabetical order, including links to folders.
 func (s *Store) Collections() ([]string, error) {
-	entries, err := readFolder(s.directory)
+	entries, err := os.ReadDir(s.directory)
 	if err != nil {
 		return nil, fmt.Errorf("listing collections: %w", err)
 	}
 	collections := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() && CheckCollectionName(entry.Name()) == nil {
+		if isFolder(filepath.Join(s.directory, entry.Name())) && CheckCollection(entry.Name()) == nil {
 			collections = append(collections, entry.Name())
 		}
 	}
@@ -145,28 +170,33 @@ func (s *Store) Collections() ([]string, error) {
 }
 
 func (s *Store) documentPath(collection, id string) (string, error) {
-	if err := CheckCollectionName(collection); err != nil {
+	if err := CheckCollection(collection); err != nil {
 		return "", err
 	}
-	if err := checkName(id); err != nil {
+	if err := checkID(id); err != nil {
 		return "", err
 	}
 	return filepath.Join(s.directory, collection, id), nil
 }
 
-func readFolder(path string) ([]fs.DirEntry, error) {
-	entries, err := os.ReadDir(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+// describe adds to an error of the file system what was done and to which document or collection.
+func describe(action, name string, err error) error {
+	if errors.Is(err, syscall.ENAMETOOLONG) {
+		return fmt.Errorf("%w: %s is too long", ErrInvalidName, name)
 	}
-	return entries, err
+	return fmt.Errorf("%s %s: %w", action, name, err)
 }
 
 func removeFile(path string) error {
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := os.Remove(path); err != nil && !isMissing(err) {
 		return err
 	}
 	return nil
+}
+
+// isMissing also recognises a path that leads through a file, because that file is not a collection.
+func isMissing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
 func isFolder(path string) bool {

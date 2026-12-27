@@ -1,9 +1,6 @@
 package opendivdb
 
-import (
-	"strings"
-	"sync"
-)
+import "sync"
 
 // changeNotices tells listeners that a document of a collection was written or deleted.
 type changeNotices struct {
@@ -19,7 +16,7 @@ func newChangeNotices() *changeNotices {
 // listen returns a channel that holds a value if the collection changed since the last receive, and a function that ends
 // the notices.
 func (c *changeNotices) listen(collection string) (changed chan struct{}, stop func()) {
-	key := collectionKey(collection)
+	key := nameKey(collection)
 	changed = make(chan struct{}, 1)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -42,16 +39,10 @@ func (c *changeNotices) remove(key string, changed chan struct{}) {
 func (c *changeNotices) announce(collection string) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	for changed := range c.listeners[collectionKey(collection)] {
+	for changed := range c.listeners[nameKey(collection)] {
 		select {
 		case changed <- struct{}{}:
 		default: // The listener has not looked at an earlier change yet and will see this one with it.
 		}
 	}
-}
-
-// collectionKey returns the same key for names that differ only in case, because some disks store them in the same
-// folder.
-func collectionKey(collection string) string {
-	return strings.ToLower(collection)
 }

@@ -133,7 +133,43 @@ func TestOpenIgnoresFilesThatAreNotDocuments(t *testing.T) {
 	writeFile(t, "\x00\x01", directory, ".DS_Store")
 	writeFile(t, "\x00\x01", directory, "Fruits", ".DS_Store")
 	writeFile(t, "half a docu", directory, "Fruits", "apple.tmp")
+	writeFile(t, "ref: refs/heads/main", directory, ".git", "HEAD")
 	open(t, opendivdb.Config{Path: directory})
+}
+
+func TestOpenFindsDocumentBehindOtherFiles(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
+	write(t, open(t, config).Collection("Fruits"), "apple", 1)
+	for number := range 20 {
+		writeFile(t, "a picture", config.Path, "Assets", strconv.Itoa(number)+".png")
+	}
+	open(t, config)
+}
+
+func TestOpenIgnoresMissingPermissions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read everything")
+	}
+	config := opendivdb.Config{Path: t.TempDir()}
+	write(t, open(t, config).Collection("Fruits"), "apple", 1)
+	forbiddenFolder, forbiddenFile := filepath.Join(config.Path, "Assets"), filepath.Join(config.Path, "Fruits", "apple")
+	if err := errors.Join(os.Mkdir(forbiddenFolder, 0), os.Chmod(forbiddenFile, 0)); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(forbiddenFolder, 0o755)
+	open(t, config)
+}
+
+func TestOpenChecksKeyOfLinkedCollection(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
+	if err := os.Symlink(t.TempDir(), filepath.Join(config.Path, "Fruits")); err != nil {
+		t.Skip(err)
+	}
+	write(t, open(t, config).Collection("Fruits"), "apple", 1)
+	config.EncryptionKey = "another key"
+	if _, err := opendivdb.Open(config); !errors.Is(err, opendivdb.ErrWrongKey) {
+		t.Errorf("Open returned %v, want ErrWrongKey", err)
+	}
 }
 
 type manifestEntry struct {
@@ -142,8 +178,8 @@ type manifestEntry struct {
 	Data       json.RawMessage `json:"data"`
 }
 
-func TestDatabasesOfOldVersions(t *testing.T) {
-	for _, version := range []string{"v1", "v2"} {
+func TestSampleDatabases(t *testing.T) {
+	for _, version := range []string{"v1", "v2", "v3"} {
 		content, err := os.ReadFile(filepath.Join("testdata", version, "manifest.json"))
 		if err != nil {
 			t.Fatal(err)
@@ -156,16 +192,16 @@ func TestDatabasesOfOldVersions(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Run(version+" plain", func(t *testing.T) {
-			testOldDatabase(t, filepath.Join("testdata", version, "plain"), opendivdb.Config{}, manifest.Plain)
+			testSampleDatabase(t, filepath.Join("testdata", version, "plain"), opendivdb.Config{}, manifest.Plain)
 		})
 		t.Run(version+" encrypted", func(t *testing.T) {
 			config := opendivdb.Config{EncryptionKey: manifest.EncryptionKey, Salt: manifest.Salt}
-			testOldDatabase(t, filepath.Join("testdata", version, "encrypted"), config, manifest.Encrypted)
+			testSampleDatabase(t, filepath.Join("testdata", version, "encrypted"), config, manifest.Encrypted)
 		})
 	}
 }
 
-func testOldDatabase(t *testing.T, source string, config opendivdb.Config, entries []manifestEntry) {
+func testSampleDatabase(t *testing.T, source string, config opendivdb.Config, entries []manifestEntry) {
 	config.Path = filepath.Join(t.TempDir(), "database")
 	if err := os.CopyFS(config.Path, os.DirFS(source)); err != nil {
 		t.Fatal(err)

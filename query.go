@@ -1,7 +1,5 @@
 package opendivdb
 
-import "github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
-
 // matcher decides which documents belong to the result of a query.
 type matcher interface {
 	validate() error
@@ -24,10 +22,15 @@ type Query struct {
 // Documents returns the documents that match. It returns ErrInvalidFilter if the filter cannot be applied, for example
 // because a document has a string where the filter has a number.
 func (q *Query) Documents() ([]Document, error) {
+	return q.run(func() error { return nil })
+}
+
+// run stops with the error of ended as soon as it returns one.
+func (q *Query) run(ended func() error) ([]Document, error) {
 	if err := q.matcher.validate(); err != nil {
 		return nil, err
 	}
-	documents, err := q.repository.list(q.collection)
+	documents, err := q.repository.list(q.collection, ended)
 	if err != nil {
 		return nil, err
 	}
@@ -49,8 +52,5 @@ func (q *Query) Subscribe() (*Subscription, error) {
 	if err := q.matcher.validate(); err != nil {
 		return nil, err
 	}
-	if err := storage.CheckCollectionName(q.collection); err != nil {
-		return nil, err
-	}
-	return newSubscription(q), nil
+	return newSubscription(q)
 }

@@ -102,8 +102,8 @@ type sampleDatabase struct {
 	} `json:"encrypted"`
 }
 
-func TestAESGCMReadsOldFormat(t *testing.T) {
-	for _, version := range []string{"v1", "v2"} {
+func TestAESGCMReadsSampleDatabases(t *testing.T) {
+	for _, version := range []string{"v1", "v2", "v3"} {
 		t.Run(version, func(t *testing.T) {
 			directory := filepath.Join("..", "..", "testdata", version)
 			content, err := os.ReadFile(filepath.Join(directory, "manifest.json"))

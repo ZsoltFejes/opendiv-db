@@ -24,10 +24,14 @@ type Subscription struct {
 	previous []Document
 }
 
-func newSubscription(query *Query) *Subscription {
-	changed, stop := query.repository.changes.listen(query.collection)
-	changed <- struct{}{} // The first call of Next returns the current result.
-	return &Subscription{query: query, changed: changed, closed: make(chan struct{}), stop: stop, turn: make(chan struct{}, 1)}
+func newSubscription(query *Query) (*Subscription, error) {
+	changed, stop, err := query.repository.listen(query.collection)
+	if err != nil {
+		return nil, err
+	}
+	subscription := &Subscription{query: query, changed: changed, closed: make(chan struct{}), stop: stop, turn: make(chan struct{}, 1)}
+	subscription.runAgain() // The first call of Next returns the current result.
+	return subscription, nil
 }
 
 // Next returns the current result of the query on the first call. Later calls wait until the result differs from the one
@@ -41,15 +45,19 @@ func (s *Subscription) Next(ctx context.Context) ([]Document, error) {
 	case s.turn <- struct{}{}:
 		defer func() { <-s.turn }()
 	case <-s.closed:
-		return nil, ErrSubscriptionClosed
+		return nil, s.ended(ctx)
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, s.ended(ctx)
 	}
 	for {
 		if err := s.waitForChange(ctx); err != nil {
 			return nil, err
 		}
-		documents, err := s.query.Documents()
+		documents, err := s.query.run(func() error { return s.ended(ctx) })
+		if ended := s.ended(ctx); err != nil && ended != nil {
+			s.runAgain() // The change was not returned, so it is still waiting for the next call.
+			return nil, ended
+		}
 		if err != nil {
 			s.previous = nil
 			return nil, err
@@ -62,23 +70,35 @@ func (s *Subscription) Next(ctx context.Context) ([]Document, error) {
 	}
 }
 
-func (s *Subscription) waitForChange(ctx context.Context) error {
-	// A select with several ready cases picks one at random, but a closed subscription or an ended context must win.
+// ended returns the reason why Next must not go on, or nil. Unsubscribe comes first, because it cannot be undone.
+func (s *Subscription) ended(ctx context.Context) error {
 	select {
 	case <-s.closed:
 		return ErrSubscriptionClosed
 	default:
+		return ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
+}
+
+// waitForChange asks ended first, because a select with several ready cases picks one at random.
+func (s *Subscription) waitForChange(ctx context.Context) error {
+	if err := s.ended(ctx); err != nil {
 		return err
 	}
 	select {
 	case <-s.changed:
 		return nil
 	case <-s.closed:
-		return ErrSubscriptionClosed
 	case <-ctx.Done():
-		return ctx.Err()
+	}
+	return s.ended(ctx)
+}
+
+// runAgain makes the next call of Next run the query without waiting for a change.
+func (s *Subscription) runAgain() {
+	select {
+	case s.changed <- struct{}{}:
+	default:
 	}
 }
 

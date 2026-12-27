@@ -1,10 +1,11 @@
 package opendivdb
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 const (
 	// lockCount is the number of locks shared by all documents. More locks let more documents be written at once.
 	lockCount = 256
-	// keyCheckLimit is the number of documents read to find out whether the key is right.
+	// keyCheckLimit is the number of documents read in each collection to find out whether the key is right.
 	keyCheckLimit = 10
 )
 
@@ -37,36 +38,47 @@ func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Durat
 	}
 }
 
-// checkKey returns ErrWrongKey if there are documents but none of the first few can be read.
+// checkKey returns ErrWrongKey if there are documents but none of the first few in each collection can be read. Names that
+// may belong to other files say nothing about the key, and neither do folders and files without permission to read them.
 func (r *repository) checkKey() error {
 	collections, err := r.store.Collections()
 	if err != nil {
 		return err
 	}
-	var unreadable []error
+	var wrongKey error
 	for _, collection := range collections {
-		ids, err := r.store.IDs(collection)
-		if err != nil {
-			return err
+		if mayBeOtherFile(collection) {
+			continue
 		}
-		for _, id := range ids {
-			_, err := r.read(collection, id)
-			if err == nil {
-				return nil
-			}
-			if errors.Is(err, ErrNotFound) || mayBeOtherFile(id) {
-				continue
-			}
-			unreadable = append(unreadable, err)
-			if len(unreadable) == keyCheckLimit {
-				return fmt.Errorf("%w: %w", ErrWrongKey, unreadable[0])
-			}
+		readable, unreadable := r.tryDocuments(collection)
+		if readable {
+			return nil
+		}
+		if wrongKey == nil && unreadable != nil {
+			wrongKey = fmt.Errorf("%w: %w", ErrWrongKey, unreadable)
 		}
 	}
-	if len(unreadable) > 0 {
-		return fmt.Errorf("%w: %w", ErrWrongKey, unreadable[0])
+	return wrongKey
+}
+
+// tryDocuments reports whether one of the first documents of a collection is readable. If not, it returns the error of
+// one whose content could not be read, if there is any.
+func (r *repository) tryDocuments(collection string) (readable bool, unreadable error) {
+	ids, err := r.store.IDs(collection)
+	if err != nil {
+		return false, nil
 	}
-	return nil
+	ids = slices.DeleteFunc(ids, mayBeOtherFile)
+	for _, id := range ids[:min(len(ids), keyCheckLimit)] {
+		_, err := r.read(collection, id)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, ErrUnreadable) {
+			unreadable = err
+		}
+	}
+	return false, unreadable
 }
 
 func (r *repository) read(collection, id string) (Document, error) {
@@ -86,7 +98,7 @@ func (r *repository) read(collection, id string) (Document, error) {
 	if err != nil {
 		return Document{}, err
 	}
-	document, err := decodeDocument(collection, content)
+	document, err := decodeDocument(collection, id, content)
 	if err != nil {
 		return Document{}, fmt.Errorf("%w: %s/%s: %w", ErrUnreadable, collection, id, err)
 	}
@@ -94,28 +106,31 @@ func (r *repository) read(collection, id string) (Document, error) {
 	return document, nil
 }
 
-func (r *repository) write(document Document) error {
-	content, err := encodeDocument(document)
+func (r *repository) write(collection, id string, data json.RawMessage) (Document, error) {
+	document, err := r.replace(collection, id, data)
 	if err != nil {
-		return err
+		return Document{}, err
 	}
-	if err := r.replace(document, content); err != nil {
-		return err
-	}
-	r.changes.announce(document.Collection)
-	return nil
+	r.changes.announce(collection)
+	return document, nil
 }
 
-func (r *repository) replace(document Document, content []byte) error {
-	key := documentKey(document.Collection, document.ID)
+func (r *repository) replace(collection, id string, data json.RawMessage) (Document, error) {
+	key := documentKey(collection, id)
 	lock := r.lockFor(key)
 	lock.Lock()
 	defer lock.Unlock()
-	if err := r.store.Write(document.Collection, document.ID, content); err != nil {
-		return err
+	// The time is taken while holding the lock, so that a later write never has an earlier time.
+	document := Document{ID: id, Collection: collection, UpdatedAt: time.Now().UTC(), Data: data}
+	content, err := encodeDocument(document)
+	if err != nil {
+		return Document{}, err
+	}
+	if err := r.store.Write(collection, id, content); err != nil {
+		return Document{}, err
 	}
 	r.documents.Put(key, document.clone())
-	return nil
+	return document, nil
 }
 
 func (r *repository) delete(collection, id string) error {
@@ -138,19 +153,23 @@ func (r *repository) remove(collection, id string) error {
 	return nil
 }
 
-// list returns all documents of a collection in the order of their file names.
-func (r *repository) list(collection string) ([]Document, error) {
+// list returns all documents of a collection in the order of their file names. It asks ended before each document, and
+// returns its error if there is one.
+func (r *repository) list(collection string, ended func() error) ([]Document, error) {
 	ids, err := r.store.IDs(collection)
 	if err != nil {
 		return nil, err
 	}
 	documents := make([]Document, 0, len(ids))
 	for _, id := range ids {
+		if err := ended(); err != nil {
+			return nil, err
+		}
 		document, err := r.read(collection, id)
 		if errors.Is(err, ErrNotFound) {
 			continue // deleted since the folder was read
 		}
-		if mayBeOtherFile(id) && (errors.Is(err, ErrUnreadable) || err == nil && !strings.EqualFold(document.ID, id)) {
+		if mayBeOtherFile(id) && errors.Is(err, ErrUnreadable) {
 			continue
 		}
 		if err != nil {
@@ -161,7 +180,16 @@ func (r *repository) list(collection string) ([]Document, error) {
 	return documents, nil
 }
 
-// cached compares the names, because names that differ only in case share a key.
+// listen returns ErrInvalidName if no collection can have this name. See changeNotices for the results.
+func (r *repository) listen(collection string) (changed chan struct{}, stop func(), err error) {
+	if err := storage.CheckCollection(collection); err != nil {
+		return nil, nil, err
+	}
+	changed, stop = r.changes.listen(collection)
+	return changed, stop, nil
+}
+
+// cached compares the names, because similar names share a key but can be different documents.
 func (r *repository) cached(key, collection, id string) (Document, bool) {
 	document, found := r.documents.Get(key)
 	if !found || document.Collection != collection || document.ID != id {
@@ -172,15 +200,4 @@ func (r *repository) cached(key, collection, id string) (Document, bool) {
 
 func (r *repository) lockFor(key string) *sync.Mutex {
 	return &r.locks[maphash.String(r.lockSeed, key)%lockCount]
-}
-
-// documentKey returns the same key for names that differ only in case, because some disks store them in the same file.
-func documentKey(collection, id string) string {
-	return strings.ToLower(collection + "/" + id)
-}
-
-// mayBeOtherFile reports whether id looks like a file of the operating system or an unfinished write of a version
-// before v3. Such a file is a document only if it contains one with this ID, in any letter case.
-func mayBeOtherFile(id string) bool {
-	return strings.HasPrefix(id, ".") || strings.HasSuffix(id, ".tmp")
 }

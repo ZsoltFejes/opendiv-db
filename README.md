@@ -30,8 +30,11 @@ err = fruits.Delete("apple")
 ```
 
 - Everything can be used from several goroutines at once.
-- Only one `Database` may use a folder at a time. Another program that changes the files is not noticed.
-- Collection names and document IDs become file names. They cannot be empty, `.` or `..`, or contain `/` or `\`. The collection name `.opendivdb` is reserved.
+- Only one `Database` may use a folder at a time, and nothing else should change the files while it is open: documents in memory would not match them.
+- Give the database a folder of its own. Files that are not documents make `Documents` return `ErrUnreadable`, except files whose names start with `.` or end in `.tmp`.
+- Collection names and document IDs become file names. They cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The document ID `.opendivdb` is reserved. Whether `Apple` and `apple` are the same document depends on the disk; on most Macs they are.
+- `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
+- A program that stops during a write leaves the old document intact. Writes are not flushed to the drive, so a power failure can damage the documents written last.
 - Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrSubscriptionClosed`.
 
 ## Filters
@@ -47,7 +50,7 @@ documents, err := fruits.Where("Count", ">", 2).Documents()
 | `time.Time` | string in RFC 3339 format | `==` `!=` `<` `<=` `>` `>=` |
 | `bool` | bool | `==` `!=` |
 
-A filter looks at one field at the top level of the document. Documents without the field do not match. If a document has another type in the field, the query returns `ErrInvalidFilter`.
+A filter looks at one field at the top level of the document. Documents without the field, or with `null` in it, never match, not even with `!=`. Numbers are compared exactly, including integers too large for a `float64`. If a document has another type in the field, the query returns `ErrInvalidFilter`.
 
 Every query reads all documents of the collection.
 
@@ -77,7 +80,7 @@ The first call of `Next` returns the current result. Later calls wait until the 
 | `Path` | `path` | Folder of the database. Required. |
 | `EncryptionKey` | `encryption_key` | Documents are not encrypted if this and the salt are empty. |
 | `Salt` | none | Set it in code. |
-| `CacheTimeout` | `cache_timeout`, in seconds | How long an unused document stays in memory. Default: 5 minutes. |
+| `CacheTimeout` | `cache_timeout`, in seconds | How long after its last use a document can still be returned from memory. Default: 5 minutes. |
 | `CacheLimit` | `cache_limit` | Number of documents kept in memory. Default: 1000. |
 
 `LoadConfig` reads the settings from a YAML file:
@@ -102,7 +105,9 @@ database, err := opendivdb.Open(config)
 
 Documents are encrypted with AES-256-GCM. The key is the SHA-256 hash of the encryption key followed by the salt, so use a long random encryption key: a short password can be guessed. Names of collections and documents are not encrypted.
 
-`Open` returns `ErrWrongKey` if the folder has documents and the key does not fit them.
+`Open` returns `ErrWrongKey` if the folder has documents and the key does not fit them. It does not check documents and collections whose names start with `.` or end in `.tmp`.
+
+Changed files are detected and reported as `ErrUnreadable`, and so are files that hold the document of another ID. Not detected: a file that was replaced by an older version of itself, or by the document with the same ID from another collection.
 
 Databases written by versions 1 and 2 can be opened with the same key and salt. Their encrypted documents use an older format, which does not detect changed content. A document gets the current format when it is written again.
 

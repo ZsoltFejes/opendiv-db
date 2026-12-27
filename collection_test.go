@@ -83,6 +83,15 @@ func TestStoredFileFormat(t *testing.T) {
 	}
 }
 
+func TestTimesFromDiskAreInUTC(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	writeFile(t, `{"ID":"apple","Updated_at":"2024-05-01T12:00:00+02:00","Data":1}`, config.Path, "Fruits", "apple")
+	got := read(t, open(t, config).Collection("Fruits"), "apple").UpdatedAt
+	if want := time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC); got != want {
+		t.Errorf("UpdatedAt is %v, want %v", got, want)
+	}
+}
+
 func TestReturnedDataIsACopy(t *testing.T) {
 	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
 	written := write(t, fruits, "apple", "original")
@@ -196,35 +205,94 @@ func TestDocumentsReportsUnreadableDocument(t *testing.T) {
 	}
 }
 
-// On a disk that ignores case both names are one document, on other disks they are two.
-func TestNamesThatDifferInCase(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	database := open(t, config)
-	write(t, database.Collection("Fruits"), "Apple", "first")
-	write(t, database.Collection("Fruits"), "apple", "second")
-	write(t, database.Collection("fruits"), "apple", "third")
-	for _, names := range [][2]string{{"Fruits", "Apple"}, {"Fruits", "apple"}, {"fruits", "apple"}} {
-		got := read(t, database.Collection(names[0]), names[1])
-		want := read(t, open(t, config).Collection(names[0]), names[1])
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%v is %+v, but %+v on disk", names, got, want)
+// similarNames are pairs that some disks store in the same file: they differ in letter case or in how Unicode builds the
+// letters. Other disks store two files. The database must agree with the disk in both cases.
+var similarNames = [][2]string{
+	{"Apple", "apple"},
+	{"k\u00e9k", "ke\u0301k"},
+	{"stra\u00dfe", "strasse"},
+	{"\u039f\u0394\u039f\u03a3", "\u03bf\u03b4\u03bf\u03c2"},
+	{"\u00b5", "\u03bc"},
+	{"\u017f", "s"},
+	{"\ufb01", "fi"},
+}
+
+func TestSimilarIDs(t *testing.T) {
+	for _, names := range similarNames {
+		config := opendivdb.Config{Path: t.TempDir()}
+		fruits := open(t, config).Collection("Fruits")
+		write(t, fruits, names[0], "first")
+		write(t, fruits, names[1], "second")
+		compareWithDisk(t, config, fruits, names)
+		if err := fruits.Delete(names[1]); err != nil {
+			t.Fatal(err)
+		}
+		compareWithDisk(t, config, fruits, names)
+	}
+}
+
+func compareWithDisk(t *testing.T, config opendivdb.Config, collection *opendivdb.Collection, names [2]string) {
+	t.Helper()
+	for _, name := range names {
+		got, gotErr := collection.Document(name)
+		want, wantErr := open(t, config).Collection("Fruits").Document(name)
+		if !reflect.DeepEqual(got, want) || errors.Is(gotErr, opendivdb.ErrNotFound) != errors.Is(wantErr, opendivdb.ErrNotFound) {
+			t.Errorf("%+q is %s (%v), but %s (%v) on disk", name, got.Data, gotErr, want.Data, wantErr)
 		}
 	}
 }
 
-// On a disk that ignores case the file keeps its first name, while the document gets the ID of the last write.
-func TestDocumentsAfterWriteWithOtherCase(t *testing.T) {
-	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
-	for _, id := range []string{".Hidden", ".hidden", "Report.tmp", "report.tmp"} {
-		write(t, fruits, id, 1)
+func TestSimilarCollections(t *testing.T) {
+	for _, names := range similarNames {
+		config := opendivdb.Config{Path: t.TempDir()}
+		database := open(t, config)
+		write(t, database.Collection(names[0]), "apple", "first")
+		write(t, database.Collection(names[1]), "apple", "second")
+		got := read(t, database.Collection(names[0]), "apple")
+		want := read(t, open(t, config).Collection(names[0]), "apple")
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%+q is %+v, but %+v on disk", names[0], got, want)
+		}
 	}
-	documents, err := fruits.Documents()
-	if err != nil {
-		t.Fatal(err)
+}
+
+// If both names are one file, it keeps its first name, while the document gets the ID of the last write.
+func TestDocumentsAfterWriteWithSimilarID(t *testing.T) {
+	for _, names := range similarNames {
+		for _, pattern := range []string{"%s", ".%s", "%s.tmp"} {
+			fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+			last := fmt.Sprintf(pattern, names[1])
+			write(t, fruits, fmt.Sprintf(pattern, names[0]), 1)
+			write(t, fruits, last, 1)
+			documents, err := fruits.Documents()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if found := ids(documents); !slices.Contains(found, last) {
+				t.Errorf("Documents returned %+q, want %+q in it", found, last)
+			}
+		}
 	}
-	found := ids(documents)
-	if !slices.Contains(found, ".hidden") || !slices.Contains(found, "report.tmp") {
-		t.Errorf("Documents returned %v, want .hidden and report.tmp in it", found)
+}
+
+func TestFileOfAnotherDocument(t *testing.T) {
+	for name, config := range configurations {
+		t.Run(name, func(t *testing.T) {
+			config.Path = t.TempDir()
+			users := open(t, config).Collection("Users")
+			write(t, users, "guest", "guest")
+			guest, err := os.ReadFile(filepath.Join(config.Path, "Users", "guest"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, string(guest), config.Path, "Users", "admin")
+			if document, err := users.Document("admin"); !errors.Is(err, opendivdb.ErrUnreadable) {
+				t.Errorf("Document returned %+v, %v, want ErrUnreadable", document, err)
+			}
+			if documents, err := users.Documents(); !errors.Is(err, opendivdb.ErrUnreadable) {
+				t.Errorf("Documents returned %v, %v, want ErrUnreadable", ids(documents), err)
+			}
+		})
 	}
 }
 
@@ -255,6 +323,30 @@ func TestConcurrentUse(t *testing.T) {
 			}
 			workers.Wait()
 		})
+	}
+}
+
+func TestUpdatedAtNeverGoesBackwards(t *testing.T) {
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	for range 500 {
+		var writers sync.WaitGroup
+		written := make([]opendivdb.Document, 8)
+		for writer := range written {
+			writers.Go(func() {
+				document, err := fruits.Write("apple", writer)
+				if err != nil {
+					t.Errorf("Write: %v", err)
+				}
+				written[writer] = document
+			})
+		}
+		writers.Wait()
+		stored := read(t, fruits, "apple")
+		for _, document := range written {
+			if document.UpdatedAt.After(stored.UpdatedAt) {
+				t.Fatalf("the stored document is from %v and replaced one from %v", stored.UpdatedAt, document.UpdatedAt)
+			}
+		}
 	}
 }
 
