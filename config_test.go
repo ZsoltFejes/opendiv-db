@@ -18,6 +18,7 @@ salt: "not read from the file"
 path: "db"
 cache_timeout: 1.5
 cache_limit: 20
+flush_writes: true
 replication_pass: "ignored"
 replication_nodes:
   replica: localhost:8080
@@ -26,8 +27,20 @@ replication_nodes:
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	want := opendivdb.Config{Path: "db", EncryptionKey: "key", CacheTimeout: 1500 * time.Millisecond, CacheLimit: 20}
+	want := opendivdb.Config{Path: "db", EncryptionKey: "key", CacheTimeout: 1500 * time.Millisecond, CacheLimit: 20, FlushWrites: true}
 	if config != want {
+		t.Errorf("LoadConfig returned %+v, want %+v", config, want)
+	}
+}
+
+func TestLoadConfigWithPathOnly(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.yml")
+	writeFile(t, "path: db", file)
+	config, err := opendivdb.LoadConfig(file)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if want := (opendivdb.Config{Path: "db"}); config != want {
 		t.Errorf("LoadConfig returned %+v, want %+v", config, want)
 	}
 }

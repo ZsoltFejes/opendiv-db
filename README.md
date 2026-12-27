@@ -34,7 +34,7 @@ err = fruits.Delete("apple")
 - Give the database a folder of its own. Files that are not documents make `Documents` return `ErrUnreadable`, except files whose names start with `.` or end in `.tmp`.
 - Collection names and document IDs become file names. They cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The document ID `.opendivdb` is reserved. Whether `Apple` and `apple` are the same document depends on the disk; on most Macs they are.
 - `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
-- A program that stops during a write leaves the old document intact. Writes are not flushed to the drive, so a power failure can damage the documents written last.
+- A program that stops during a write leaves the old document intact. A power failure can damage the documents written last, unless `FlushWrites` is on. With or without it, the last writes and deletes before a power failure can be missing.
 - Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrSubscriptionClosed`.
 
 ## Filters
@@ -82,6 +82,7 @@ The first call of `Next` returns the current result. Later calls wait until the 
 | `Salt` | none | Set it in code. |
 | `CacheTimeout` | `cache_timeout`, in seconds | How long after its last use a document can still be returned from memory. Default: 5 minutes. |
 | `CacheLimit` | `cache_limit` | Number of documents kept in memory. Default: 1000. |
+| `FlushWrites` | `flush_writes` | Each write waits until the document is on the drive, so that a power failure cannot damage it. A write then takes several milliseconds instead of a fraction of one. Default: off. |
 
 `LoadConfig` reads the settings from a YAML file:
 

@@ -26,10 +26,13 @@ type Config struct {
 	CacheTimeout time.Duration
 	// CacheLimit is the number of documents kept in memory. Zero means 1000.
 	CacheLimit int
+	// FlushWrites makes each write wait until the document is on the drive, so that a power failure cannot damage it.
+	// Writes take much longer with it.
+	FlushWrites bool
 }
 
-// LoadConfig reads a Config from a YAML file with the keys path, encryption_key, cache_timeout (in seconds) and
-// cache_limit. It ignores other keys.
+// LoadConfig reads a Config from a YAML file with the keys path, encryption_key, cache_timeout (in seconds), cache_limit
+// and flush_writes. It ignores other keys.
 func LoadConfig(path string) (Config, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -40,6 +43,7 @@ func LoadConfig(path string) (Config, error) {
 		EncryptionKey string  `yaml:"encryption_key"`
 		CacheTimeout  float64 `yaml:"cache_timeout"`
 		CacheLimit    int     `yaml:"cache_limit"`
+		FlushWrites   bool    `yaml:"flush_writes"`
 	}
 	if err := yaml.Unmarshal(content, &file); err != nil {
 		return Config{}, fmt.Errorf("parsing configuration %s: %w", path, err)
@@ -49,6 +53,7 @@ func LoadConfig(path string) (Config, error) {
 		EncryptionKey: file.EncryptionKey,
 		CacheTimeout:  time.Duration(file.CacheTimeout * float64(time.Second)),
 		CacheLimit:    file.CacheLimit,
+		FlushWrites:   file.FlushWrites,
 	}
 	if err := config.validate(); err != nil {
 		return Config{}, fmt.Errorf("configuration %s: %w", path, err)

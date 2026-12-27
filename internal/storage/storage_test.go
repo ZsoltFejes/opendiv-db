@@ -17,7 +17,7 @@ import (
 
 func newStore(t *testing.T, directory string, cipher storage.Cipher) *storage.Store {
 	t.Helper()
-	store, err := storage.New(directory, cipher)
+	store, err := storage.New(directory, cipher, false)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -283,7 +283,7 @@ func TestNewDoesNotDisturbRunningWrites(t *testing.T) {
 	go func() {
 		defer close(finished)
 		for range 500 {
-			if _, err := storage.New(directory, encryption.None{}); err != nil {
+			if _, err := storage.New(directory, encryption.None{}, false); err != nil {
 				t.Errorf("New: %v", err)
 			}
 		}

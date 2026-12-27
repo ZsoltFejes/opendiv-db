@@ -26,7 +26,7 @@ func Open(config Config) (*Database, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
-	store, err := storage.New(config.Path, cipher)
+	store, err := storage.New(config.Path, cipher, config.FlushWrites)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}

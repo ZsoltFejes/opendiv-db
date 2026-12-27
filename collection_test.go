@@ -59,6 +59,65 @@ func TestWriteAndRead(t *testing.T) {
 	}
 }
 
+func TestFlushedWrites(t *testing.T) {
+	for name, config := range configurations {
+		t.Run(name, func(t *testing.T) {
+			config.Path = t.TempDir()
+			config.FlushWrites = true
+			fruits := open(t, config).Collection("Fruits")
+			for _, want := range []string{`"first"`, `"second"`} {
+				write(t, fruits, "apple", json.RawMessage(want))
+				if got := string(read(t, open(t, config).Collection("Fruits"), "apple").Data); got != want {
+					t.Errorf("the file contains %s, want %s", got, want)
+				}
+			}
+			if err := fruits.Delete("apple"); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			if _, err := open(t, config).Collection("Fruits").Document("apple"); !errors.Is(err, opendivdb.ErrNotFound) {
+				t.Errorf("Document after Delete returned %v, want ErrNotFound", err)
+			}
+		})
+	}
+}
+
+// A flush can only be seen from outside by the time it takes. The fastest of several tries is compared, because other
+// programs can make a write slower but not faster.
+func TestFlushedWritesWaitForDrive(t *testing.T) {
+	fastest := func(write func() error) time.Duration {
+		shortest := time.Hour
+		for range 10 {
+			start := time.Now()
+			if err := write(); err != nil {
+				t.Fatal(err)
+			}
+			shortest = min(shortest, time.Since(start))
+		}
+		return shortest
+	}
+	path := filepath.Join(t.TempDir(), "file")
+	writeOnly := fastest(func() error { return os.WriteFile(path, []byte("content"), 0o644) })
+	writeAndFlush := fastest(func() error {
+		file, err := os.Create(path)
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteString("content")
+		return errors.Join(err, file.Sync(), file.Close())
+	})
+	if writeAndFlush < 10*writeOnly {
+		t.Skipf("flushing is too fast here to be noticed: %v instead of %v", writeAndFlush, writeOnly)
+	}
+	fruits := open(t, opendivdb.Config{FlushWrites: true}).Collection("Fruits")
+	flushedWrite := fastest(func() error {
+		_, err := fruits.Write("apple", 1)
+		return err
+	})
+	if flushedWrite < writeAndFlush/2 {
+		t.Errorf("a write took %v, but flushing alone takes %v", flushedWrite, writeAndFlush)
+	}
+}
+
 func TestStoredFileFormat(t *testing.T) {
 	directory := t.TempDir()
 	write(t, open(t, opendivdb.Config{Path: directory}).Collection("Fruits"), "apple", map[string]int{"Count": 3})

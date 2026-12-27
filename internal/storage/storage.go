@@ -38,11 +38,14 @@ type Cipher interface {
 type Store struct {
 	directory string
 	cipher    Cipher
+	// flush makes sure that the content of a file is on the drive, or does nothing.
+	flush func(file *os.File) error
 }
 
 // New returns a Store for directory and creates the folder if it does not exist. It also removes what interrupted writes
-// left behind.
-func New(directory string, cipher Cipher) (*Store, error) {
+// left behind. With flushWrites, a document is on the drive before it replaces the old one, so that a power failure
+// cannot damage it.
+func New(directory string, cipher Cipher, flushWrites bool) (*Store, error) {
 	// A relative path would lead to another folder after the program changes its working directory.
 	absolute, err := filepath.Abs(directory)
 	if err != nil {
@@ -51,7 +54,10 @@ func New(directory string, cipher Cipher) (*Store, error) {
 	if err := os.MkdirAll(absolute, folderPermissions); err != nil {
 		return nil, fmt.Errorf("creating database folder: %w", err)
 	}
-	store := &Store{directory: absolute, cipher: cipher}
+	store := &Store{directory: absolute, cipher: cipher, flush: func(*os.File) error { return nil }}
+	if flushWrites {
+		store.flush = (*os.File).Sync
+	}
 	if err := store.removeUnfinishedWrites(); err != nil {
 		return nil, err
 	}
@@ -118,7 +124,7 @@ func (s *Store) Write(collection, id string, content []byte) error {
 	if err != nil {
 		return fmt.Errorf("encrypting document %s/%s: %w", collection, id, err)
 	}
-	if err := replaceFile(path, stored); err != nil {
+	if err := s.replaceFile(path, stored); err != nil {
 		return describe("writing document", collection+"/"+id, err)
 	}
 	return nil
@@ -127,13 +133,13 @@ func (s *Store) Write(collection, id string, content []byte) error {
 // replaceFile writes to a temporary file first, because renaming is the only way to replace a file in one step. The
 // temporary file is inside the collection, because renaming does not work across volumes and a collection can be a link
 // to another one.
-func replaceFile(path string, stored []byte) error {
+func (s *Store) replaceFile(path string, stored []byte) error {
 	temporaryFolder := filepath.Join(filepath.Dir(path), temporaryFolderName)
 	if err := os.MkdirAll(temporaryFolder, folderPermissions); err != nil {
 		return err
 	}
 	temporaryPath := filepath.Join(temporaryFolder, rand.Text())
-	err := os.WriteFile(temporaryPath, stored, filePermissions)
+	err := s.createFile(temporaryPath, stored)
 	if err == nil {
 		err = os.Rename(temporaryPath, path)
 	}
@@ -141,6 +147,18 @@ func replaceFile(path string, stored []byte) error {
 		return errors.Join(err, removeFile(temporaryPath))
 	}
 	return nil
+}
+
+func (s *Store) createFile(path string, stored []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePermissions)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(stored)
+	if err == nil {
+		err = s.flush(file)
+	}
+	return errors.Join(err, file.Close())
 }
 
 // Delete removes a document. Deleting a document that does not exist is not an error.
