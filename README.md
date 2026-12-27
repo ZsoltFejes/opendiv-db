@@ -3,34 +3,35 @@ JSON type database solution where collections are directories, documents are ind
 Docuemnts can be encripted if encryption_key is specified.
 
 ## Configuration
-The project uses either a configuration file that is must be located at under the same directory as the executable or envionrment variables.
+The database is configured with a `Config` struct. Fill it in directly, or load it from a YAML file with `LoadConfig`, which takes the path to the file.
 
 ### Configuration file example
-Create a file db_config.yml in the same directory as the executable.
 ```
-encryption_key: "vHPVHdymad-s4FRHYU3onJZBoZQL8R8CQTwTmwaAAQHURLMg6VujqvoeKm@RnKPoh!e*aR*3nPUzUcnhkBaLyW_huwtM.ZFBb-BV"
-db_path: "db"
+encryption_key: "<your_encryption_key>"
+path: "db"
 cache_timeout: 600
-cache_limit: 10
+cache_limit: 1000
+replication_port: 8080
+replication_pass: "<your_replication_password>"
+replication_nodes:
+  replica: http://localhost:8081
 ```
 
-### Enviornemnt variables example
+`path` is required. `cache_timeout` is in seconds and defaults to 300. `cache_limit` is a number of documents and defaults to 1000.
 
-Same values as the configuration file but set as enviornemnt variables.
+### Usage
 ```
-export OPENDIV_DB_ENCRYPTION_KEY=vHPVHdymad-s4FRHYU3onJZBoZQL8R8CQTwTmwaAAQHURLMg6VujqvoeKm@RnKPoh!e*aR*3nPUzUcnhkBaLyW_huwtM.ZFBb-BV
-export OPENDIV_DB_PATH=db
-export OPENDIV_DB_CACHE_TIMEOUT=600
+config, err := opendivdb.LoadConfig("db_config.yml")
+if err != nil {
+	return err
+}
+config.Salt = "<your_salt>"
+db, err := opendivdb.NewDB(config)
 ```
 
 ## Encryption
 
-AES-256 encryption method is used for encryption. The encryption key is a SHA-256 hash of the encryption key that is provided in the configuration or the environment variables and the salt that is built into the binary.
-
-To build a salt into the binary run the following:
-```
-go build -ldflags "-X main.Salt=<this_is_your_salt>"
-```
+AES-256 encryption method is used for encryption. The key is a SHA-256 hash of `Encryption_key` followed by `Salt`. The salt cannot be set in the configuration file; set `Config.Salt` in code before calling `NewDB`. Documents are stored unencrypted if both are empty.
 
 ## Database Filter
 
