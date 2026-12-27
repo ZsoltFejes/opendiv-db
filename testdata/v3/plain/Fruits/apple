@@ -1,0 +1,11 @@
+{
+	"ID": "apple",
+	"Collection": "Fruits",
+	"Updated_at": "2026-12-27T21:09:25.675182Z",
+	"Data": {
+		"Count": 3,
+		"Name": "Apple",
+		"Picked": "2024-05-01T10:00:00Z",
+		"Ripe": true
+	}
+}

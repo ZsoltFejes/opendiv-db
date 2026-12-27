@@ -1,0 +1,34 @@
+package storage
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// temporaryFolderName is the folder in each collection for files that are still being written.
+const temporaryFolderName = ".opendivdb"
+
+// ErrInvalidName reports a collection name or document ID that cannot be used as a file name.
+var ErrInvalidName = errors.New("invalid name")
+
+// CheckCollection returns ErrInvalidName if no collection can have this name.
+func CheckCollection(name string) error {
+	return checkName("collection", name)
+}
+
+func checkID(id string) error {
+	// Some disks ignore case, so every spelling could be the same folder.
+	if strings.EqualFold(id, temporaryFolderName) {
+		return fmt.Errorf("%w: document ID %q is reserved", ErrInvalidName, id)
+	}
+	return checkName("document ID", id)
+}
+
+// checkName rejects names that would lead outside the folder they belong to, and names no disk accepts.
+func checkName(kind, name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("%w: %s %q", ErrInvalidName, kind, name)
+	}
+	return nil
+}

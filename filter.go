@@ -1,195 +1,131 @@
 package opendivdb
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
+	"reflect"
 	"time"
 )
 
-type Filter struct {
-	field    string // Filed to filter by
-	operator string // Accepted conditions ==, <=, >=, !=, >, <. Comparison is done in the following format: [field] [operator] [value]
-	value    any    // Value of condition
-}
+// Operator says how a field is compared to the value of a filter.
+type Operator string
 
-// Filtered documents
-func (c *Collection) filteredDocuments() ([]Document, error) {
-	// Filtered docs
-	var col []Document
-	// ensure there is a collection to read
-	if c.collection_name == "" {
-		return col, fmt.Errorf("missing collection - unable to record location")
-	}
+// The operators for Where.
+const (
+	Equal          Operator = "=="
+	NotEqual       Operator = "!="
+	Less           Operator = "<"
+	LessOrEqual    Operator = "<="
+	Greater        Operator = ">"
+	GreaterOrEqual Operator = ">="
+)
 
-	dir := filepath.Join(c.driver.dir, c.collection_name)
-
-	// check to see if collection (directory) exists
-	if _, err := stat(dir); err != nil {
-		return col, err
-	}
-
-	// read all the files in the transaction.Collection; an error here just means
-	// the collection is either empty or doesn't exist
-	files, _ := os.ReadDir(dir)
-
-	// iterate over each of the files, attempting to read the file. If successful
-	// append the files to the collection of read files
-	for _, file := range files {
-		doc, err := c.Document(file.Name())
-		if err != nil {
-			return col, fmt.Errorf("unable to read file "+file.Name(), false, true)
-		}
-		included, err := c.filter.included(doc)
-		if err != nil {
-			return col, fmt.Errorf("error filtering document " + err.Error())
-		}
-		if included {
-			col = append(col, doc)
-		}
-	}
-	return col, nil
-}
-
-func (f *Filter) included(doc Document) (bool, error) {
-	// Accepted operators
-	operators := map[string]bool{
-		"==": true,
-		"<=": true,
-		">=": true,
-		"!=": true,
-		"<":  true,
-		">":  true}
-
-	// Check to make sure correct condition is provided
-	if _, ok := operators[f.operator]; !ok {
-		return false, fmt.Errorf("Filter '" + f.operator + "' is not supported. Accepted conditions ==, <=, >=, !=, <, > ")
-	}
-	// Marshal document data into generic map for comparison
-	var d map[string]interface{}
-	if err := json.Unmarshal(doc.Data, &d); err != nil {
-		panic(err)
-	}
-
-	// Find field
-	field := d[f.field]
-	// Check for provided field
-	if field != nil {
-		switch real := field.(type) {
-		case string:
-			switch filter_t := f.value.(type) {
-			case time.Time:
-				document_parsed_time, err := time.Parse(time.RFC3339Nano, real)
-				if err != nil {
-					return false, fmt.Errorf("document filed is RFC3339 formatted time but the filter isn't, unable to parse filter to date time")
-				}
-				switch f.operator {
-				case "<":
-					if document_parsed_time.Before(filter_t) {
-						return true, nil
-					}
-				case ">":
-					if document_parsed_time.After(filter_t) {
-						return true, nil
-					}
-				case "==":
-					if document_parsed_time.Equal(filter_t) {
-						return true, nil
-					}
-				default:
-					return false, fmt.Errorf("unsupported operator " + f.operator + " for time")
-				}
-			case string:
-				switch f.operator {
-				case "==":
-					if real == filter_t {
-						return true, nil
-					}
-				case "!=":
-					if real != filter_t {
-						return true, nil
-					}
-				default:
-					return false, fmt.Errorf("unsupported operator " + f.operator + " for string")
-				}
-			default:
-				return false, fmt.Errorf("document field and filter value are mismatched")
-			}
-		case float64:
-			switch filter_t := f.value.(type) {
-			case int:
-				filter_t_float64 := float64(filter_t)
-				return compareFloat64(real, f.operator, filter_t_float64), nil
-			case int8:
-				filter_t_float64 := float64(filter_t)
-				return compareFloat64(real, f.operator, filter_t_float64), nil
-			case int16:
-				filter_t_float64 := float64(filter_t)
-				return compareFloat64(real, f.operator, filter_t_float64), nil
-			case int32:
-				filter_t_float64 := float64(filter_t)
-				return compareFloat64(real, f.operator, filter_t_float64), nil
-			case int64:
-				filter_t_float64 := float64(filter_t)
-				return compareFloat64(real, f.operator, filter_t_float64), nil
-			case float32:
-				filter_t_float64 := float64(filter_t)
-				return compareFloat64(real, f.operator, filter_t_float64), nil
-			case float64:
-				return compareFloat64(real, f.operator, filter_t), nil
-			default:
-				return false, fmt.Errorf("document field and filter value are mismatched")
-			}
-		case bool:
-			switch filter_t := f.value.(type) {
-			case bool:
-				switch f.operator {
-				case "==":
-					if real == filter_t {
-						return true, nil
-					}
-				case "!=":
-					if real != filter_t {
-						return true, nil
-					}
-				default:
-					return false, fmt.Errorf("unsupported operator " + f.operator + " for bool")
-				}
-			default:
-				return false, fmt.Errorf("document field and filter value are mismatched")
-			}
-		}
-	}
-	return false, nil
-}
-
-func compareFloat64(doc_value float64, operator string, compare_value float64) bool {
-	switch operator {
-	case "==":
-		if doc_value == compare_value {
-			return true
-		}
-	case "<=":
-		if doc_value <= compare_value {
-			return true
-		}
-	case ">=":
-		if doc_value >= compare_value {
-			return true
-		}
-	case "!=":
-		if doc_value != compare_value {
-			return true
-		}
-	case "<":
-		if doc_value < compare_value {
-			return true
-		}
-	case ">":
-		if doc_value > compare_value {
-			return true
-		}
+// accepts reports whether a comparison result, as returned by cmp.Compare, satisfies the operator.
+func (o Operator) accepts(comparison int) bool {
+	switch o {
+	case Equal:
+		return comparison == 0
+	case NotEqual:
+		return comparison != 0
+	case Less:
+		return comparison < 0
+	case LessOrEqual:
+		return comparison <= 0
+	case Greater:
+		return comparison > 0
+	case GreaterOrEqual:
+		return comparison >= 0
 	}
 	return false
+}
+
+// filter matches documents by one field.
+type filter struct {
+	field    string
+	operator Operator
+	given    any // the value as the caller passed it
+	value    any // number, string, bool or time.Time, or an unsupported type that validate rejects
+}
+
+func newFilter(field string, operator Operator, value any) filter {
+	return filter{field: field, operator: operator, given: value, value: comparableValue(value)}
+}
+
+// comparableValue converts every number type to number, and named strings and bools to string and bool.
+func comparableValue(value any) any {
+	reflected := reflect.ValueOf(value)
+	if number, valid := newNumber(reflected); valid {
+		return number
+	}
+	switch reflected.Kind() {
+	case reflect.String:
+		return reflected.String()
+	case reflect.Bool:
+		return reflected.Bool()
+	}
+	return value
+}
+
+func (f filter) validate() error {
+	switch f.value.(type) {
+	case number, string, time.Time:
+		switch f.operator {
+		case Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual:
+			return nil
+		}
+	case bool:
+		switch f.operator {
+		case Equal, NotEqual:
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s %s %v with a value of type %T", ErrInvalidFilter, f.field, f.operator, f.given, f.given)
+}
+
+// matches returns false for documents that are not objects, or do not have the field, or have null in it.
+func (f filter) matches(document Document) (bool, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(document.Data, &fields); err != nil {
+		return false, nil
+	}
+	field, found := fields[f.field]
+	if !found || string(field) == "null" {
+		return false, nil
+	}
+	comparison, sameType := compareField(field, f.value)
+	if !sameType {
+		return false, fmt.Errorf("%w: field %q of document %s/%s cannot be compared to a value of type %T",
+			ErrInvalidFilter, f.field, document.Collection, document.ID, f.given)
+	}
+	return f.operator.accepts(comparison), nil
+}
+
+// compareField returns the order of field and value like cmp.Compare, and false if their types do not fit together.
+func compareField(field json.RawMessage, value any) (int, bool) {
+	switch value := value.(type) {
+	case number:
+		return compareNumber(string(field), value)
+	case string:
+		if text, valid := parseField[string](field); valid {
+			return cmp.Compare(text, value), true
+		}
+	case time.Time:
+		if moment, valid := parseField[time.Time](field); valid {
+			return moment.Compare(value), true
+		}
+	case bool:
+		if flag, valid := parseField[bool](field); valid && flag == value {
+			return 0, true
+		} else if valid {
+			return 1, true
+		}
+	}
+	return 0, false
+}
+
+func parseField[Value any](field json.RawMessage) (Value, bool) {
+	var value Value
+	err := json.Unmarshal(field, &value)
+	return value, err == nil
 }

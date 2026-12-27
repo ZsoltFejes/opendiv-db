@@ -1,59 +1,127 @@
 # opendiv-db
-JSON type database solution where collections are directories, documents are individual files contaning a json (Document) object contaning the data under 'Data'.
-Docuemnts can be encripted if encryption_key is specified.
+
+A document database for use inside one Go program. A collection is a folder, and a document is one JSON file in it. Documents can be encrypted.
+
+```
+go get github.com/ZsoltFejes/opendiv-db/v3
+```
+
+It needs Go 1.26 or newer.
+
+## Usage
+
+```go
+database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
+if err != nil {
+	return err
+}
+fruits := database.Collection("Fruits")
+
+// Add creates a random ID. Write uses the given one and replaces an existing document.
+added, err := fruits.Add(Fruit{Name: "Pear", Count: 1})
+written, err := fruits.Write("apple", Fruit{Name: "Apple", Count: 3})
+
+document, err := fruits.Document("apple") // ErrNotFound if it does not exist
+var apple Fruit
+err = document.DataTo(&apple)
+
+all, err := fruits.Documents()
+err = fruits.Delete("apple")
+```
+
+- Everything can be used from several goroutines at once.
+- Only one `Database` may use a folder at a time, and nothing else should change the files while it is open: documents in memory would not match them.
+- Give the database a folder of its own. Files that are not documents make `Documents` return `ErrUnreadable`, except files whose names start with `.` or end in `.tmp`.
+- Collection names and document IDs become file names. They cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The document ID `.opendivdb` is reserved. Whether `Apple` and `apple` are the same document depends on the disk; on most Macs they are.
+- `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
+- A program that stops during a write leaves the old document intact. A power failure can damage the documents written last, unless `FlushWrites` is on. With or without it, the last writes and deletes before a power failure can be missing.
+- Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrSubscriptionClosed`.
+
+## Filters
+
+```go
+documents, err := fruits.Where("Count", ">", 2).Documents()
+```
+
+| Value in the filter | Field in the document | Operators |
+|---|---|---|
+| any Go number | number | `==` `!=` `<` `<=` `>` `>=` |
+| `string` | string | `==` `!=` `<` `<=` `>` `>=` |
+| `time.Time` | string in RFC 3339 format | `==` `!=` `<` `<=` `>` `>=` |
+| `bool` | bool | `==` `!=` |
+
+A filter looks at one field at the top level of the document. Documents without the field, or with `null` in it, never match, not even with `!=`. An integer in the filter is compared exactly, even if it is too large for a `float64`. With a float in the filter, both numbers are compared as `float64`. If a document has another type in the field, the query returns `ErrInvalidFilter`.
+
+Every query reads all documents of the collection.
+
+## Subscriptions
+
+```go
+subscription, err := fruits.Where("Count", ">", 2).Subscribe() // or fruits.Subscribe() for all documents
+if err != nil {
+	return err
+}
+defer subscription.Unsubscribe()
+for {
+	documents, err := subscription.Next(ctx)
+	if err != nil {
+		return err
+	}
+	// documents is the complete current result
+}
+```
+
+The first call of `Next` returns the current result. Later calls wait until the result changes. A slow reader gets the latest result, not every one in between.
 
 ## Configuration
-The project uses either a configuration file that is must be located at under the same directory as the executable or envionrment variables.
 
-### Configuration file example
-Create a file db_config.yml in the same directory as the executable.
-```
-encryption_key: "vHPVHdymad-s4FRHYU3onJZBoZQL8R8CQTwTmwaAAQHURLMg6VujqvoeKm@RnKPoh!e*aR*3nPUzUcnhkBaLyW_huwtM.ZFBb-BV"
-db_path: "db"
+| Field of `Config` | Key in the file | Meaning |
+|---|---|---|
+| `Path` | `path` | Folder of the database. Required. |
+| `EncryptionKey` | `encryption_key` | Documents are not encrypted if this and the salt are empty. |
+| `Salt` | none | Set it in code. |
+| `CacheTimeout` | `cache_timeout`, in seconds | How long after its last use a document can still be returned from memory. Default: 5 minutes. |
+| `CacheLimit` | `cache_limit` | Number of documents kept in memory. Default: 1000. |
+| `FlushWrites` | `flush_writes` | Each write waits until the document is on the drive, so that a power failure cannot damage it. A write then takes several milliseconds instead of a fraction of one. Default: off. |
+
+`LoadConfig` reads the settings from a YAML file:
+
+```yaml
+path: "db"
+encryption_key: "<your_encryption_key>"
 cache_timeout: 600
-cache_limit: 10
+cache_limit: 1000
 ```
 
-### Enviornemnt variables example
-
-Same values as the configuration file but set as enviornemnt variables.
-```
-export OPENDIV_DB_ENCRYPTION_KEY=vHPVHdymad-s4FRHYU3onJZBoZQL8R8CQTwTmwaAAQHURLMg6VujqvoeKm@RnKPoh!e*aR*3nPUzUcnhkBaLyW_huwtM.ZFBb-BV
-export OPENDIV_DB_PATH=db
-export OPENDIV_DB_CACHE_TIMEOUT=600
+```go
+config, err := opendivdb.LoadConfig("db_config.yml")
+if err != nil {
+	return err
+}
+config.Salt = "<your_salt>"
+database, err := opendivdb.Open(config)
 ```
 
 ## Encryption
 
-AES-256 encryption method is used for encryption. The encryption key is a SHA-256 hash of the encryption key that is provided in the configuration or the environment variables and the salt that is built into the binary.
+Documents are encrypted with AES-256-GCM. The key is the SHA-256 hash of the encryption key followed by the salt, so use a long random encryption key: a short password can be guessed. Names of collections and documents are not encrypted.
 
-To build a salt into the binary run the following:
-```
-go build -ldflags "-X main.Salt=<this_is_your_salt>"
-```
+`Open` returns `ErrWrongKey` if the folder has documents and the key does not fit them. It does not notice a wrong key if all names of documents or their collections start with `.` or end in `.tmp`.
 
-## Database Filter
+Changed files are detected and reported as `ErrUnreadable`, and so are files that hold the document of another ID. Not detected: a file that was replaced by an older version of itself, or by the document with the same ID from another collection.
 
-The database currently has functionality to filter based on the following field types
-
-- JSON string - Go String
-    - If a string is RFC 3339 (Go time.RFC3339Nano) formatted it can be used to filter date time
-- JSON bool - Go bool
-- JSON number - Go float64
+Databases written by versions 1 and 2 can be opened with the same key and salt. Their encrypted documents use an older format, which does not detect changed content. A document gets the current format when it is written again.
 
 ## Testing
 
-To run module testing:
 ```
-go test -v
-```
-
-To run benchmarks
-```
-go test -benchmem -bench . -benchtime 10s
+go test -race ./...
+go test -run '^$' -bench . -benchmem
 ```
 
 ## TODO
+
+- Replication between nodes (`replication.go` holds the unfinished start, switched off)
 - Document version control
 - Document TLS
 - Add users support

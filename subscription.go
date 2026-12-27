@@ -1,102 +1,124 @@
 package opendivdb
 
 import (
-	"fmt"
-
-	"github.com/google/uuid"
+	"bytes"
+	"context"
+	"slices"
+	"sync"
 )
 
-// Subscription struct, either Collection or Filter needs to be specified
-type (
-	Subscription struct {
-		driver       *Driver
-		id           string
-		collection   *Collection
-		channel      chan Snapshot
-		unsubscribed bool
-	}
+// Subscription returns the result of a query each time it changes. It is safe for concurrent use.
+type Subscription struct {
+	query *Query
+	// changed holds a value if the collection changed since the query last ran.
+	changed   chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+	stop      func()
 
-	Snapshot struct {
-		Data  []Document
-		Error error
-	}
-)
-
-// // Create new subscription for the entire collection
-func (c *Collection) Subscribe() (*Subscription, error) {
-	channel := make(chan Snapshot)
-
-	sub := Subscription{
-		driver:       c.driver,
-		id:           uuid.NewString(),
-		collection:   c,
-		channel:      channel,
-		unsubscribed: false,
-	}
-
-	c.driver.mutex.Lock()
-	defer c.driver.mutex.Unlock()
-
-	c.driver.subs[sub.id] = &sub
-	go sub.push()
-	return &sub, nil
+	// turn holds a value while a call of Next is active. It guards previous, and unlike a mutex it can be waited for
+	// together with a context.
+	turn chan struct{}
+	// previous is the last result returned. It is nil before the first result and after an error, so that the next
+	// result is returned whatever it is.
+	previous []Document
 }
 
-func (d *Driver) checkSubscriptionPush(collection_name string, doc Document) {
-	// Loop through each subscription
-	for _, sub := range d.subs {
-		// If the subscription's collection name doesn't matches the document's collection name carry on
-		if sub.collection.collection_name != collection_name {
+func newSubscription(query *Query) (*Subscription, error) {
+	changed, stop, err := query.repository.listen(query.collection)
+	if err != nil {
+		return nil, err
+	}
+	subscription := &Subscription{query: query, changed: changed, closed: make(chan struct{}), stop: stop, turn: make(chan struct{}, 1)}
+	subscription.runAgain() // The first call of Next returns the current result.
+	return subscription, nil
+}
+
+// Next returns the current result of the query on the first call. Later calls wait until the result differs from the one
+// returned last, and skip results that were replaced in the meantime. A result differs if a document was added, removed
+// or written again.
+//
+// Next returns the error of ctx when ctx ends, and ErrSubscriptionClosed after Unsubscribe. If the query fails, Next
+// returns that error, and the next call waits for another change.
+func (s *Subscription) Next(ctx context.Context) ([]Document, error) {
+	select {
+	case s.turn <- struct{}{}:
+		defer func() { <-s.turn }()
+	case <-s.closed:
+		return nil, s.ended(ctx)
+	case <-ctx.Done():
+		return nil, s.ended(ctx)
+	}
+	for {
+		if err := s.waitForChange(ctx); err != nil {
+			return nil, err
+		}
+		documents, err := s.query.run(func() error { return s.ended(ctx) })
+		if ended := s.ended(ctx); err != nil && ended != nil {
+			s.runAgain() // The change was not returned, so it is still waiting for the next call.
+			return nil, ended
+		}
+		if err != nil {
+			s.previous = nil
+			return nil, err
+		}
+		if s.previous != nil && slices.EqualFunc(documents, s.previous, sameVersion) {
 			continue
 		}
-		// If the subscription has a filter, need to check if this document is included
-		if sub.collection.filter.field != "" {
-			// Check if doc is included in the filter
-			include, err := sub.collection.filter.included(doc)
-			if err != nil {
-				fmt.Println("[ERROR] unable to check if document should trigger a subscription push " + err.Error())
-			}
-			if !include {
-				continue
-			}
-		}
-		go sub.push()
+		s.previous = cloneDocuments(documents)
+		return documents, nil
 	}
 }
 
-func (s *Subscription) push() {
-	if s.unsubscribed {
-		return
+// ended returns the reason why Next must not go on, or nil. Unsubscribe comes first, because it cannot be undone.
+func (s *Subscription) ended(ctx context.Context) error {
+	select {
+	case <-s.closed:
+		return ErrSubscriptionClosed
+	default:
+		return ctx.Err()
 	}
-	snapshot := Snapshot{}
-	col, err := s.collection.Documents()
-	if err != nil {
-		snapshot.Error = fmt.Errorf("unable to retrieve documents " + err.Error())
-	}
-	snapshot.Data = col
-	s.channel <- snapshot
 }
 
+// waitForChange asks ended first, because a select with several ready cases picks one at random.
+func (s *Subscription) waitForChange(ctx context.Context) error {
+	if err := s.ended(ctx); err != nil {
+		return err
+	}
+	select {
+	case <-s.changed:
+		return nil
+	case <-s.closed:
+	case <-ctx.Done():
+	}
+	return s.ended(ctx)
+}
+
+// runAgain makes the next call of Next run the query without waiting for a change.
+func (s *Subscription) runAgain() {
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
+}
+
+// Unsubscribe ends the subscription and every waiting call of Next. It can be called more than once.
 func (s *Subscription) Unsubscribe() {
-	s.unsubscribed = true
-	close(s.channel)
-	s.driver.mutex.Lock()
-	defer s.driver.mutex.Unlock()
-	delete(s.driver.subs, s.id)
+	s.closeOnce.Do(func() {
+		s.stop()
+		close(s.closed)
+	})
 }
 
-func (s *Subscription) Next() Snapshot {
-	for {
-		select {
-		case snap, ok := <-s.channel:
-			if !ok {
-				return Snapshot{Error: fmt.Errorf("subscription has been closed")}
-			}
-			return snap
-		default:
-			if s.unsubscribed {
-				return Snapshot{Error: fmt.Errorf("subscription has been closed")}
-			}
-		}
+func sameVersion(first, second Document) bool {
+	return first.ID == second.ID && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
+}
+
+// cloneDocuments never returns nil.
+func cloneDocuments(documents []Document) []Document {
+	clones := make([]Document, 0, len(documents))
+	for _, document := range documents {
+		clones = append(clones, document.clone())
 	}
+	return clones
 }
