@@ -17,8 +17,10 @@ type guardedListener struct {
 	ctx context.Context
 	// places has a value for each stranger that the server listens to.
 	places chan struct{}
-	// expired is called with the address of each stranger who did not send the password in time.
-	expired func(address string)
+	// report is called for each stranger who left or had to leave, with the kind for the log.
+	report func(kind kind, address string)
+	// watching waits for what the connections have started.
+	watching *sync.WaitGroup
 }
 
 func (l guardedListener) Accept() (net.Conn, error) {
@@ -26,15 +28,15 @@ func (l guardedListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	guarded := &guardedConnection{Conn: connection, places: l.places}
+	guarded := &guardedConnection{
+		Conn:     connection,
+		accepted: time.Now(),
+		limit:    time.NewTimer(longestGreeting),
+		places:   l.places,
+		report:   l.report,
+	}
 	guarded.ctx, guarded.end = context.WithCancel(l.ctx)
-	context.AfterFunc(guarded.ctx, func() { connection.Close() })
-	guarded.limit = time.AfterFunc(longestGreeting, func() {
-		if !guarded.isTrusted() {
-			l.expired(connection.RemoteAddr().String())
-		}
-		guarded.end()
-	})
+	l.watching.Go(guarded.watch)
 	return guarded, nil
 }
 
@@ -48,21 +50,77 @@ type guardedConnection struct {
 	// ctx ends with the connection, and end closes it.
 	ctx context.Context
 	end context.CancelFunc
-	// limit calls end.
+
+	accepted time.Time
+	// limit says when to look whether the time of the connection is over.
 	limit     *time.Timer
 	places    chan struct{}
 	firstRead sync.Once
+	report    func(kind kind, address string)
 
 	mutex    sync.Mutex
 	hasPlace bool
-	trusted  bool
-	// idle says that no request is in progress.
-	idle bool
+	// received says that the client has sent anything.
+	received bool
+	// refused says that a wrong password is in the log already.
+	refused bool
+	trusted bool
+	// idle says that no request is in progress, since idleSince.
+	idle      bool
+	idleSince time.Time
+}
+
+// watch closes the connection when its time is over or its context ends.
+func (c *guardedConnection) watch() {
+	defer c.Conn.Close()
+	for {
+		select {
+		case <-c.limit.C:
+			c.endIfOver()
+		case <-c.ctx.Done():
+			return
+		}
+	}
+}
+
+// endIfOver ends the connection if its time is over. It decides that again after the timer, because something can have
+// happened in the same moment.
+func (c *guardedConnection) endIfOver() {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if !c.trusted || c.idle && time.Since(c.idleSince) >= longestIdle {
+		c.leave()
+	}
+}
+
+// leave needs the mutex. It ends the connection, whoever wants that first.
+func (c *guardedConnection) leave() {
+	if c.ctx.Err() == nil { // Otherwise the connection has ended already, or the server stops.
+		c.reportStranger()
+	}
+	c.end()
+}
+
+// reportStranger needs the mutex.
+func (c *guardedConnection) reportStranger() {
+	switch {
+	case c.trusted || c.refused:
+	case time.Since(c.accepted) >= longestGreeting:
+		c.report(slowStranger, c.RemoteAddr().String())
+	case c.received: // Somebody who only connects can be a check whether the server is there.
+		c.report(earlyStranger, c.RemoteAddr().String())
+	}
 }
 
 func (c *guardedConnection) Read(buffer []byte) (int, error) {
 	c.firstRead.Do(c.takePlace)
-	return c.Conn.Read(buffer)
+	count, err := c.Conn.Read(buffer)
+	if count > 0 {
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+		c.received = true
+	}
+	return count, err
 }
 
 // takePlace waits until there is a place, or until the connection is closed.
@@ -98,36 +156,34 @@ func (c *guardedConnection) trust() {
 	}
 }
 
-func (c *guardedConnection) isTrusted() bool {
+// refuse notes that a request had the wrong password. The limits stay as they are.
+func (c *guardedConnection) refuse() {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return c.trusted
+	c.refused = true
 }
 
 func (c *guardedConnection) setIdle(idle bool) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.idle = idle
-	if c.trusted { // A stranger does not get more time with a request.
-		c.limitIdling()
-	}
+	c.idle, c.idleSince = idle, time.Now()
+	c.limitIdling()
 }
 
-// limitIdling needs the mutex.
+// limitIdling needs the mutex. A stranger does not get more time with a request.
 func (c *guardedConnection) limitIdling() {
-	if c.idle && c.ctx.Err() == nil {
+	if c.trusted && c.idle {
 		c.limit.Reset(longestIdle)
-	} else {
-		c.limit.Stop()
 	}
 }
 
+// Close is called by net/http when it has finished with the connection. Only then is there a place for somebody else, because
+// the requests of the connection need memory until then.
 func (c *guardedConnection) Close() error {
-	c.end()
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	c.limit.Stop()
+	c.leave()
 	c.leavePlace()
+	c.mutex.Unlock()
 	return c.Conn.Close()
 }
 

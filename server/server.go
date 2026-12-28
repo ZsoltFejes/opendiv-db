@@ -39,7 +39,8 @@ const (
 	// see each byte that a client reads: Linux wakes a waiting writer only when a third of its send buffer is free. That
 	// buffer can have 4 MB, so a client must read about 5 KB per second. HTTP/2 notices a dead client by its missing pings.
 	longestStandstill = 5 * time.Minute
-	// longestIdle is how long a connection stays open without a request.
+	// longestIdle is how long a connection stays open without a request. Clients should close idle connections earlier, because
+	// a request that is on its way when the server closes the connection fails.
 	longestIdle = 2 * time.Minute
 	// After pingAfter without a word from the client, HTTP/2 asks whether it is still there. It has pingAnswerTime to answer.
 	pingAfter      = 30 * time.Second

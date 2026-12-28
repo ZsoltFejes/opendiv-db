@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -204,6 +206,17 @@ func TestManyClientsAtOnce(t *testing.T) {
 	})
 }
 
+// newGuardedListener has one place for strangers.
+func newGuardedListener(ctx context.Context, network *testnetwork.Network) guardedListener {
+	return guardedListener{
+		Listener: network.Listen(),
+		ctx:      ctx,
+		places:   make(chan struct{}, 1),
+		report:   func(kind, string) {},
+		watching: new(sync.WaitGroup),
+	}
+}
+
 // guardedPair returns a connection that a listener has accepted, and the client's end of it.
 func guardedPair(t testing.TB, network *testnetwork.Network, listener net.Listener) (accepted, client net.Conn) {
 	t.Helper()
@@ -221,8 +234,8 @@ func guardedPair(t testing.TB, network *testnetwork.Network, listener net.Listen
 
 func TestPlaces(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		network, places := testnetwork.Network{SendBuffer: 100}, make(chan struct{}, 1)
-		listener := guardedListener{Listener: network.Listen(), ctx: t.Context(), places: places, expired: func(string) {}}
+		network := testnetwork.Network{SendBuffer: 100}
+		listener := newGuardedListener(t.Context(), &network)
 
 		// Nobody waits for a place beyond the own time.
 		waiting, _ := guardedPair(t, &network, listener)
@@ -246,7 +259,7 @@ func TestPlaces(t *testing.T) {
 				t.Error("reading from a closed connection returned nil")
 			}
 		}
-		if len(places) != 0 {
+		if len(listener.places) != 0 {
 			t.Error("a closed connection has a place")
 		}
 	})
@@ -276,18 +289,184 @@ func TestClosedConnectionsAreForgotten(t *testing.T) {
 	})
 }
 
-// With HTTP/2, a request can start after its connection was closed.
-func TestTrustAfterClosing(t *testing.T) {
+// A request can come in the same moment in which the time is over. Then the connection is either closed or not, but it must
+// not be closed after the request was noticed.
+func TestLimitsAtTheLastMoment(t *testing.T) {
+	for name, test := range map[string]struct {
+		wait   time.Duration
+		notice func(connection *guardedConnection)
+		// longest is how long the connection stays open after that.
+		longest time.Duration
+	}{
+		"password": {longestGreeting, func(connection *guardedConnection) { connection.trust() }, 24 * time.Hour},
+		"request": {longestIdle, func(connection *guardedConnection) {
+			connection.setIdle(false)
+		}, 24 * time.Hour},
+		"short request": {longestIdle, func(connection *guardedConnection) {
+			connection.setIdle(false)
+			connection.setIdle(true)
+		}, longestIdle},
+		// With HTTP/2, a request can be over before the server looks at its password.
+		"password of a cancelled request": {longestGreeting, func(connection *guardedConnection) {
+			connection.setIdle(true)
+			connection.trust()
+		}, longestIdle},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				network := testnetwork.Network{SendBuffer: 100}
+				listener := newGuardedListener(ctx, &network)
+				open := 0
+				for range 500 {
+					accepted, _ := guardedPair(t, &network, listener)
+					connection := accepted.(*guardedConnection)
+					if test.wait == longestIdle {
+						connection.trust()
+						connection.setIdle(true)
+					}
+					time.Sleep(test.wait)
+					test.notice(connection)
+					if connection.ctx.Err() != nil {
+						continue
+					}
+					open++
+					time.Sleep(test.longest - time.Second)
+					if connection.ctx.Err() != nil {
+						t.Fatal("the connection was closed too early")
+					}
+					time.Sleep(2 * time.Second)
+					if closed := connection.ctx.Err() != nil; closed != (test.longest == longestIdle) {
+						t.Fatalf("the connection is closed: %t", closed)
+					}
+					connection.Close()
+				}
+				t.Logf("%d of 500 connections stayed open", open)
+			})
+		})
+	}
+}
+
+func TestStrangersWhoLeaveAtTheLastMoment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var network testnetwork.Network
-		listener := guardedListener{Listener: network.Listen(), ctx: t.Context(), places: make(chan struct{}, 1), expired: func(string) {}}
-		accepted, _ := guardedPair(t, &network, listener)
-		connection := accepted.(*guardedConnection)
-		connection.Close()
-		connection.setIdle(true)
-		connection.trust()
-		if connection.limit.Stop() {
-			t.Error("a closed connection has a timer, which keeps it in memory")
+		network := testnetwork.Network{SendBuffer: 100}
+		listener := newGuardedListener(t.Context(), &network)
+		var reports atomic.Int64
+		listener.report = func(kind kind, _ string) {
+			if kind == slowStranger {
+				reports.Add(1)
+			}
+		}
+		const strangers = 500
+		for range strangers {
+			connection, client := guardedPair(t, &network, listener)
+			io.WriteString(client, "x")
+			if _, err := connection.Read(make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(longestGreeting)
+			connection.Close()
+		}
+		synctest.Wait()
+		if count := reports.Load(); count != strangers {
+			t.Errorf("%d strangers were reported %d times", strangers, count)
+		}
+	})
+}
+
+func TestStrangersWhoLeaveAreLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := started(t, nil)
+		for range 3 { // A health check that only connects
+			connection, err := running.Dial(t.Context(), "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			connection.Close()
+		}
+		running.client(t, http1).ask(t, http.MethodGet, protocol.PingPath, "")
+		guessing := running.client(t, http1)
+		guessing.password = "wrong"
+		guessing.ask(t, http.MethodGet, protocol.PingPath, "")
+		for range 2 {
+			stranger, plain := running.dialEncrypted(t, "h2")
+			io.WriteString(stranger, http2Preface+http2NoWindow+http2Headers(0, http2Request+forbiddenHeader))
+			synctest.Wait()
+			plain.Close()
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if lines := running.logged(t, "before"); len(lines) != 1 || lines[0]["count"] != 2.0 || lines[0]["latest_address"] != "client 7" {
+			t.Errorf("the log says %v, want 2 connections", lines)
+		}
+		if lines := running.logged(t, "in time"); len(lines) != 0 {
+			t.Errorf("the log says %v about strangers who left early", lines)
+		}
+
+		running.dialEncrypted(t, "h2")
+		if err := running.stop(); err != nil {
+			t.Error(err)
+		}
+		if lines := running.logged(t, "before"); len(lines) != 1 {
+			t.Errorf("the log says %v, but the server has closed the last connection", lines)
+		}
+	})
+}
+
+// slowlyClosed is closed at once, but the first call of Close returns only after Serve, or after a while.
+type slowlyClosed struct {
+	net.Conn
+	called   atomic.Bool
+	listener *slowlyClosing
+}
+
+func (c *slowlyClosed) Close() error {
+	c.listener.closing.Add(1)
+	defer c.listener.closing.Add(-1)
+	err := c.Conn.Close()
+	if !c.called.Swap(true) {
+		// net/http can hold a mutex meanwhile, and time does not go on in a bubble when somebody waits for a mutex.
+		for step := 0; step < 200_000 && !c.listener.served.Load(); step++ {
+			runtime.Gosched()
+		}
+	}
+	return err
+}
+
+type slowlyClosing struct {
+	net.Listener
+	closing atomic.Int64
+	served  atomic.Bool
+}
+
+func (l *slowlyClosing) Accept() (net.Conn, error) {
+	connection, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &slowlyClosed{Conn: connection, listener: l}, nil
+}
+
+func TestStoppingWaitsForClosing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := prepare(t, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		listener, ended := &slowlyClosing{Listener: running.Listen()}, make(chan error, 1)
+		go func() { ended <- running.server.Serve(ctx, listener) }()
+		for range 3 {
+			running.dialEncrypted(t, "h2")
+		}
+		cancel()
+		err := <-ended
+		count := listener.closing.Load()
+		listener.served.Store(true)
+		if err != nil {
+			t.Error(err)
+		}
+		if count != 0 {
+			t.Errorf("Serve returned while %d connections were being closed", count)
 		}
 	})
 }

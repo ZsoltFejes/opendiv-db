@@ -24,6 +24,7 @@ func (s *session) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	defer s.reportPanic(request)
 	if !s.password.isIn(request) {
 		s.summary.add(wrongPassword, request.RemoteAddr)
+		connectionOf(request).refuse()
 		exchange.refuse()
 		return
 	}

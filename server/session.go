@@ -19,6 +19,8 @@ type session struct {
 	// connections are counted twice, because only a WaitGroup can wait, and only a number can be compared.
 	connections     sync.WaitGroup
 	connectionCount atomic.Int64
+	// watching waits for what the connections have started themselves.
+	watching sync.WaitGroup
 
 	summary          *summary
 	summaryWritten   sync.WaitGroup
@@ -41,7 +43,8 @@ func (s *session) guard(listener net.Listener, connected context.Context) net.Li
 		Listener: listener,
 		ctx:      connected,
 		places:   make(chan struct{}, strangersAtOnce),
-		expired:  func(address string) { s.summary.add(slowStranger, address) },
+		report:   s.summary.add,
+		watching: &s.watching,
 	}
 }
 
@@ -116,6 +119,7 @@ func (s *session) stop(web *http.Server, connected context.Context, disconnect c
 
 	s.requests.endAll()
 	s.connections.Wait()
+	s.watching.Wait()
 	close(s.allRequestsEnded)
 	s.summaryWritten.Wait()
 }

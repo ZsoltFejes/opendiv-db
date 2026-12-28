@@ -21,6 +21,7 @@ type kind struct {
 var (
 	wrongPassword     = kind{level: slog.LevelWarn, message: "refused requests without the right password"}
 	slowStranger      = kind{level: slog.LevelWarn, message: "closed connections that did not send the password in time"}
+	earlyStranger     = kind{level: slog.LevelWarn, message: "connections ended before they sent the password"}
 	refusedConnection = kind{level: slog.LevelWarn, message: "closed connections because there were too many"}
 )
 
