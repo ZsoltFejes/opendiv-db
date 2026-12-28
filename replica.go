@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
 )
@@ -24,6 +25,26 @@ type Position struct {
 type Replica struct {
 	database *Database
 	identity *identity.File
+
+	// mutex is held while a document is stored or removed.
+	mutex sync.Mutex
+	// exactCollections has the collections that have a folder with exactly the same name.
+	exactCollections map[string]struct{}
+}
+
+// OccupiedError reports that a replica cannot store a document, because its disk treats two names as the same one, and the
+// other one is taken. Such names differ only in letter case or in how Unicode builds the letters.
+type OccupiedError struct {
+	// Collection and ID are the names of the document that is there. ID is empty if the collection itself has the name of
+	// another one.
+	Collection, ID string
+}
+
+func (e *OccupiedError) Error() string {
+	if e.ID == "" {
+		return fmt.Sprintf("the disk cannot tell the collection apart from %q", e.Collection)
+	}
+	return fmt.Sprintf("the disk cannot tell the document apart from %s/%s", e.Collection, e.ID)
 }
 
 // OpenReplica returns the replica described by config. The folder must be one that OpenReplica created before, or have
@@ -56,7 +77,7 @@ func OpenReplica(config Config) (*Replica, error) {
 			return nil, fmt.Errorf("opening replica: %w", err)
 		}
 	}
-	return &Replica{database: database, identity: file}, nil
+	return &Replica{database: database, identity: file, exactCollections: make(map[string]struct{})}, nil
 }
 
 // checkUnused returns ErrNotReplica if the folder has anything in it that may belong to somebody.
@@ -113,6 +134,54 @@ func (r *Replica) Follow(source string, position Position) error {
 // disconnected or because of Promote.
 func (r *Replica) Check() error {
 	return identityError(r.identity.Check())
+}
+
+// Store takes over a document of the main copy with its time, whatever the replica has instead. It returns an OccupiedError if
+// the disk has another document in this place, and ErrIdentity under the same conditions as Check.
+func (r *Replica) Store(document Document) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if err := r.Check(); err != nil {
+		return err
+	}
+	folder, err := r.folderName(document.Collection)
+	if err != nil {
+		return err
+	}
+	if folder != document.Collection {
+		return &OccupiedError{Collection: folder}
+	}
+	if err := r.database.repository.storeCopy(document); err != nil {
+		return err
+	}
+	r.exactCollections[document.Collection] = struct{}{}
+	return nil
+}
+
+// Remove removes the document with exactly this ID. If the replica does not have it, that is not an error. An unreadable file
+// is removed if it has exactly the name of the document.
+func (r *Replica) Remove(collection, id string) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if err := r.Check(); err != nil {
+		return err
+	}
+	folder, err := r.folderName(collection)
+	if err != nil {
+		return err
+	}
+	if folder != collection {
+		return nil
+	}
+	return r.database.repository.removeCopy(collection, id)
+}
+
+// folderName is called with the mutex held.
+func (r *Replica) folderName(collection string) (string, error) {
+	if _, exact := r.exactCollections[collection]; exact {
+		return collection, nil
+	}
+	return r.database.repository.store.FolderName(collection)
 }
 
 // Promote turns the folder of a replica into an ordinary database, which programs can open with Open and write to. The

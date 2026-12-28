@@ -95,6 +95,16 @@ func (r *repository) read(collection, id string) (Document, error) {
 	if document, found := r.cached(key, collection, id); found {
 		return document, nil
 	}
+	document, err := r.load(collection, id)
+	if err != nil {
+		return Document{}, err
+	}
+	r.documents.Put(key, document.clone())
+	return document, nil
+}
+
+// load reads a document from its file and leaves the cache alone.
+func (r *repository) load(collection, id string) (Document, error) {
 	content, err := r.store.Read(collection, id)
 	if err != nil {
 		return Document{}, err
@@ -103,7 +113,6 @@ func (r *repository) read(collection, id string) (Document, error) {
 	if err != nil {
 		return Document{}, fmt.Errorf("%w: %s/%s: %w", ErrUnreadable, collection, id, err)
 	}
-	r.documents.Put(key, document.clone())
 	return document, nil
 }
 
@@ -158,6 +167,88 @@ func (r *repository) remove(collection, id string) error {
 	}
 	r.documents.Remove(key)
 	return nil
+}
+
+// storeCopy takes over a document of another database as it is. It returns an OccupiedError if the file belongs to a document with
+// another ID.
+func (r *repository) storeCopy(document Document) error {
+	changed, err := r.replaceByCopy(document)
+	if changed {
+		r.changes.announce(document.Collection)
+	}
+	return err
+}
+
+func (r *repository) replaceByCopy(document Document) (changed bool, err error) {
+	key := documentKey(document.Collection, document.ID)
+	lock := r.lockFor(key)
+	lock.Lock()
+	defer lock.Unlock()
+	current, loadErr := r.load(document.Collection, document.ID)
+	switch {
+	case loadErr == nil && current.ID != document.ID:
+		return false, &OccupiedError{Collection: current.Collection, ID: current.ID}
+	case loadErr != nil && !errors.Is(loadErr, ErrNotFound) && !errors.Is(loadErr, ErrUnreadable):
+		return false, loadErr
+	}
+	content, err := encodeDocument(document)
+	if err != nil {
+		return false, err
+	}
+	// Encoding can write the same data in another way, for example "<" as "\u003c". This is how it will be read.
+	document, err = decodeDocument(document.Collection, document.ID, content)
+	if err != nil {
+		return false, fmt.Errorf("storing document %s/%s: %w", document.Collection, document.ID, err)
+	}
+	changed = loadErr != nil || !sameVersion(current, document)
+	if changed {
+		if err := r.store.Write(document.Collection, document.ID, content); err != nil {
+			return false, err
+		}
+	}
+	r.documents.Put(key, document)
+	return changed, nil
+}
+
+// removeCopy removes the file only if it certainly belongs to this document: because it holds the document, or because it is
+// unreadable and has exactly this name.
+func (r *repository) removeCopy(collection, id string) error {
+	changed, err := r.removeExactly(collection, id)
+	if changed {
+		r.changes.announce(collection)
+	}
+	return err
+}
+
+func (r *repository) removeExactly(collection, id string) (changed bool, err error) {
+	key := documentKey(collection, id)
+	lock := r.lockFor(key)
+	lock.Lock()
+	defer lock.Unlock()
+	current, err := r.load(collection, id)
+	if errors.Is(err, ErrUnreadable) {
+		names, listErr := r.store.IDs(collection)
+		if listErr != nil {
+			return false, listErr
+		}
+		if !slices.Contains(names, id) {
+			return false, nil
+		}
+		err = nil
+		current.ID = id
+	}
+	if errors.Is(err, ErrNotFound) {
+		r.documents.Remove(key)
+		return false, nil
+	}
+	if err != nil || current.ID != id {
+		return false, err
+	}
+	if err := r.store.Delete(collection, id); err != nil {
+		return false, err
+	}
+	r.documents.Remove(key)
+	return true, nil
 }
 
 // list returns all documents of a collection in the order of their file names. It asks ended before each document, and

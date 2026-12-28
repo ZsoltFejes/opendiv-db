@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 )
@@ -209,6 +210,36 @@ func (s *Store) Collections() ([]string, error) {
 	return collections, nil
 }
 
+// FolderName returns the name that the folder of a collection has on the disk, which can differ from collection on disks that
+// ignore letter case or how Unicode builds the letters. A missing folder would be called like the collection.
+func (s *Store) FolderName(collection string) (string, error) {
+	if err := CheckCollection(collection); err != nil {
+		return "", err
+	}
+	// Lstat and not Stat, because a link to the folder of another collection is a folder of its own.
+	folder, err := os.Lstat(filepath.Join(s.directory, collection))
+	if isMissing(err) {
+		return collection, nil
+	}
+	if err != nil {
+		return "", describe("finding collection", collection, err)
+	}
+	entries, err := os.ReadDir(s.directory)
+	if err != nil {
+		return "", fmt.Errorf("listing collections: %w", err)
+	}
+	name := collection
+	for _, entry := range entries {
+		if entry.Name() == collection {
+			return collection, nil
+		}
+		if info, err := entry.Info(); err == nil && os.SameFile(folder, info) {
+			name = entry.Name()
+		}
+	}
+	return name, nil
+}
+
 func (s *Store) documentPath(collection, id string) (string, error) {
 	if err := CheckCollection(collection); err != nil {
 		return "", err
@@ -221,11 +252,28 @@ func (s *Store) documentPath(collection, id string) (string, error) {
 
 // describe adds to an error of the file system what was done and to which document or collection.
 func describe(action, name string, err error) error {
-	// The disk refuses names that are too long for it or, on some systems, not valid UTF-8.
-	if errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EILSEQ) {
+	if refusesName(err) {
 		return fmt.Errorf("%w: %q: %w", ErrInvalidName, name, err)
 	}
 	return fmt.Errorf("%s %s: %w", action, name, err)
+}
+
+// refusesName reports whether err says that the disk cannot have a file with this name: it is too long, not valid UTF-8, or
+// has a character that the disk does not allow.
+func refusesName(err error) bool {
+	const windowsInvalidName = syscall.Errno(123)
+	switch {
+	case errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.EILSEQ):
+		return true
+	case runtime.GOOS == "windows":
+		return errors.Is(err, windowsInvalidName)
+	case !errors.Is(err, syscall.EINVAL):
+		return false
+	}
+	// Other operations return EINVAL for other reasons. A document gets its name when its temporary file is renamed.
+	var renaming *os.LinkError
+	var creating *os.PathError
+	return errors.As(err, &renaming) || errors.As(err, &creating) && creating.Op == "mkdir"
 }
 
 func removeFile(path string) error {
