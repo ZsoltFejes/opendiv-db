@@ -97,19 +97,23 @@ func (s *Server) ListenAndServe(ctx context.Context, address string) error {
 
 var errNotServing = errors.New("the server does not run")
 
-// WaitForBackup waits until a backup has stored every change made so far. Call it before the main copy stops for good, while
-// ListenAndServe still runs, so that the backup can take its place without losing anything.
+// WaitForBackup waits until a connected backup has stored every change made so far. Call it before the main copy stops for
+// good, while ListenAndServe still runs, so that the backup can take its place without losing anything.
 //
 // A change was made so far if the Write or Delete had returned before WaitForBackup was called. Others can go on writing: if a
-// document is written again meanwhile, the backup has this version or a later one. Other later changes are not waited for.
+// document is written again meanwhile, the backup has this version or a later one, or none if it was deleted in between. Other
+// later changes are not waited for.
 //
-// One backup that has everything is enough. It counts only after it has compared all documents once since the server started,
-// and once more if it was too slow for all changes, because only then nothing from before is missing. It can have disconnected
-// since, because what it has stored stays there, but then it does not get later changes. Documents that cannot be copied, which Status of the backup reports, do not
+// A backup counts only after it has compared all documents once since the server started, and once more if it was too slow for
+// all changes, because only then nothing from before is missing. It counts until its connection is closed. If the network is
+// cut without a sign, the server closes it only after up to two minutes.
+//
+// One backup that has everything is enough, and WaitForBackup does not say which one it is. If there are several, check in
+// Status of the one that takes over that it is up to date. Status also reports documents that cannot be copied. They do not
 // keep WaitForBackup from returning nil, and changes that another program made are not noticed.
 //
-// It returns an error at once if the server does not run, as soon as the server ends, and at the latest when ctx ends. The
-// error says what was missing. The backup can have everything nevertheless, for example if it could not say so any more.
+// It returns an error at once if the server does not run, as soon as the server ends, and at the latest when ctx ends. An error
+// means that nobody confirmed the changes, and says why. The backup can have them nevertheless.
 func (s *Server) WaitForBackup(ctx context.Context) error {
 	err := errNotServing
 	if session := s.current.Load(); session != nil {
@@ -159,7 +163,7 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 	web := &http.Server{
 		Handler:           session.handler(),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ConnContext:       withAskingBackup,
+		ConnContext:       session.arrivals.open,
 		ReadHeaderTimeout: longestGreeting,
 		// Strangers can connect as often as they like, and a library does not print.
 		ErrorLog: log.New(io.Discard, "", 0),
@@ -171,6 +175,7 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 					connection.Close()
 				}
 			case http.StateClosed:
+				session.arrivals.close(connection)
 				open.Add(-1)
 				started.Done()
 			}

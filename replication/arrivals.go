@@ -8,8 +8,8 @@ import (
 	"sync"
 )
 
-// arrivals finds out from the requests of all backups which changes have arrived, during one run of a Server. It is safe for
-// concurrent use.
+// arrivals finds out from the requests of the connected backups which changes have arrived, during one run of a Server. It is
+// safe for concurrent use.
 //
 // A backup asks for the changes after the last one that it has stored. That says nothing about documents from before the
 // session, or about changes that it was too slow for. Only a comparison finds those, and meanwhile the backup already follows
@@ -20,33 +20,47 @@ import (
 // nobody can tell which backup it is, so this then applies to every backup that connects.
 type arrivals struct {
 	mutex sync.Mutex
-	// connected says that there was any backup, and complete that there was one with every document up to a number.
-	connected, complete bool
-	// stored is the highest number up to which a single backup has stored everything.
-	stored uint64
+	// backups has an entry for each open connection. What a backup has stored counts only until its connection is closed, because
+	// it may never come back, and another one may take its place.
+	backups map[net.Conn]*askingBackup
 	// hasUnknown says that a backup asked with a number that is not known.
 	hasUnknown bool
-	// news is closed and replaced when something above changes for those who wait.
+	// news is closed and replaced when something changes for those who wait.
 	news chan struct{}
 }
 
 // askingBackup is what is known about the backup at the other end of a connection. The mutex of arrivals protects it.
 type askingBackup struct {
+	// connected says that it sent a request. Before that, it can be a stranger.
+	connected bool
 	// compares says that it began to compare on this connection, and that its number was known since.
 	compares bool
-	// complete says that it has every document up to the number with which it asks.
+	// complete says that it has every document up to the number stored, with which it asked last.
 	complete bool
+	stored   uint64
 }
 
 func newArrivals() *arrivals {
-	return &arrivals{news: make(chan struct{})}
+	return &arrivals{backups: make(map[net.Conn]*askingBackup), news: make(chan struct{})}
 }
 
 type askingBackupKey struct{}
 
-// withAskingBackup prepares the context for all requests of a connection. No two backups share one.
-func withAskingBackup(ctx context.Context, _ net.Conn) context.Context {
-	return context.WithValue(ctx, askingBackupKey{}, &askingBackup{})
+// open returns the context for all requests of a connection. No two backups share one.
+func (a *arrivals) open(ctx context.Context, connection net.Conn) context.Context {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	backup := &askingBackup{}
+	a.backups[connection] = backup
+	return context.WithValue(ctx, askingBackupKey{}, backup)
+}
+
+// close is called when a connection is closed.
+func (a *arrivals) close(connection net.Conn) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	delete(a.backups, connection)
+	a.tell()
 }
 
 func askingBackupOf(ctx context.Context) *askingBackup {
@@ -59,74 +73,75 @@ func (a *arrivals) tell() {
 }
 
 // connect is called when a backup connects.
-func (a *arrivals) connect() {
+func (a *arrivals) connect(backup *askingBackup) {
 	a.mutex.Lock()
 	defer a.mutex.Unlock()
-	if !a.connected {
-		a.connected = true
-		a.tell()
-	}
+	backup.connected = true
+	a.tell()
 }
 
 // compare is called for each request that backups send only for a comparison.
 func (a *arrivals) compare(backup *askingBackup) {
 	a.mutex.Lock()
 	defer a.mutex.Unlock()
-	backup.compares = true
+	backup.connected, backup.compares = true, true
+	a.tell()
 }
 
-// ask is called when a backup asks for the changes after a number that is known. waits says that it lets the server wait.
-func (a *arrivals) ask(backup *askingBackup, number uint64, waits bool) {
+// ask is called for each request for changes before it is answered. known says whether its number is known. If not, the backup
+// has to compare.
+func (a *arrivals) ask(backup *askingBackup, request changesRequest, known bool) {
 	a.mutex.Lock()
 	defer a.mutex.Unlock()
-	if waits && (backup.compares || !a.hasUnknown) {
+	defer a.tell()
+	if !known {
+		a.hasUnknown = true
+		*backup = askingBackup{connected: true}
+		return
+	}
+	backup.connected, backup.stored = true, request.After
+	if request.Wait && (backup.compares || !a.hasUnknown) {
 		backup.complete = true
 	}
-	if backup.complete && (!a.complete || number > a.stored) {
-		a.complete, a.stored = true, number
-		a.tell()
-	}
-}
-
-// startOver is called before a backup is told that its number is not known, so that it has to compare.
-func (a *arrivals) startOver(backup *askingBackup) {
-	a.mutex.Lock()
-	defer a.mutex.Unlock()
-	a.hasUnknown = true
-	*backup = askingBackup{}
 }
 
 var errServerEnded = errors.New("the server ended")
 
-// wait waits until a backup has stored everything up to a number, or until ended is closed because the server ends.
+// wait waits until a connected backup has stored everything up to a number, or until ended is closed because the server ends.
 func (a *arrivals) wait(ctx context.Context, ended <-chan struct{}, number uint64) error {
 	for {
-		missing, news := a.missing(number)
-		if missing == "" {
+		unknown, news := a.unknown(number)
+		if unknown == "" {
 			return nil
 		}
 		select {
 		case <-news:
 		case <-ended:
-			return fmt.Errorf("%s: %w", missing, errServerEnded)
+			return fmt.Errorf("%s: %w", unknown, errServerEnded)
 		case <-ctx.Done():
-			return fmt.Errorf("%s: %w", missing, ctx.Err())
+			return fmt.Errorf("%s: %w", unknown, ctx.Err())
 		}
 	}
 }
 
-// missing says what is missing until a backup has stored everything up to a number, or nothing if one has. news is closed when
-// that can have changed.
-func (a *arrivals) missing(number uint64) (missing string, news <-chan struct{}) {
+// unknown says what is not known yet about the connected backups, or nothing if one of them has certainly stored everything up
+// to a number. news is closed when that can have changed.
+func (a *arrivals) unknown(number uint64) (unknown string, news <-chan struct{}) {
 	a.mutex.Lock()
 	defer a.mutex.Unlock()
-	switch {
-	case !a.connected:
-		return "no backup has connected since the server started", a.news
-	case !a.complete:
-		return "no backup has compared all documents since the server started", a.news
-	case a.stored < number:
-		return "no backup has stored the latest changes", a.news
+	connected, complete := false, false
+	for _, backup := range a.backups {
+		if backup.complete && backup.stored >= number {
+			return "", nil
+		}
+		connected = connected || backup.connected
+		complete = complete || backup.complete
 	}
-	return "", nil
+	switch {
+	case !connected:
+		return "no backup is connected", a.news
+	case !complete:
+		return "no connected backup is known to have compared all documents", a.news
+	}
+	return "no connected backup has confirmed the latest changes", a.news
 }

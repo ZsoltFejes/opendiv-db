@@ -33,7 +33,7 @@ func (s *session) waitForBackup(ctx context.Context) error {
 		return errServerEnded
 	}
 	if err != nil {
-		return fmt.Errorf("the latest changes have no numbers yet: %w", err)
+		return fmt.Errorf("the server has not looked at the latest changes yet: %w", err)
 	}
 	number, release := s.changeLog.hold()
 	defer release()
@@ -70,12 +70,12 @@ func answerWith[Request, Answer any](s *session, answer func(ctx context.Context
 	})
 }
 
-func (s *session) connect(_ context.Context, request connectRequest) (connectAnswer, error) {
+func (s *session) connect(ctx context.Context, request connectRequest) (connectAnswer, error) {
 	// Check comes first, because it also takes over what another program with the same folder did in the meantime.
 	if err := s.source.Check(); err != nil {
 		return connectAnswer{}, err
 	}
-	s.arrivals.connect()
+	s.arrivals.connect(askingBackupOf(ctx))
 	return connectAnswer{
 		Source:  s.source.ID(),
 		Reached: s.source.Reached(request.Position),
@@ -91,9 +91,7 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 	changed := s.changeLog.changed()
 	changes, more, known := s.changeLog.after(request.After, s.limits.answerDocuments)
 	backup := askingBackupOf(ctx)
-	if known {
-		s.arrivals.ask(backup, request.After, request.Wait)
-	}
+	s.arrivals.ask(backup, request, known)
 	if known && len(changes) == 0 && request.Wait {
 		waited := time.NewTimer(longestWait)
 		defer waited.Stop()
@@ -104,10 +102,10 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 			return changesAnswer{}, ctx.Err()
 		}
 		changes, more, known = s.changeLog.after(request.After, s.limits.answerDocuments)
+		s.arrivals.ask(backup, request, known)
 	}
 	answer := changesAnswer{Known: known, Last: request.After, More: more}
 	if !known {
-		s.arrivals.startOver(backup)
 		answer.Last = s.changeLog.latest()
 	}
 	size := 0

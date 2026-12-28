@@ -68,6 +68,9 @@ func (l *changeLog) add(changes []opendivdb.Change) {
 // hold returns the number of the latest change, and until release is called, no change up to it moves to a later number. So a
 // backup that has reached the number has stored all those documents. Otherwise, one that changes again could move away from a
 // backup that is still on its way, which would then reach the number without any version of it.
+//
+// A document that changes again is in the log twice meanwhile, and both count towards the limit. So with more changes than half
+// the limit on their way, holding can make the log forget changes that a slow backup has not seen. It then has to compare.
 func (l *changeLog) hold() (number uint64, release func()) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()

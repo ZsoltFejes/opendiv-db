@@ -204,7 +204,6 @@ func waitAtRandom(t *testing.T, random *rand.Rand) {
 	both.fill(t, 20)
 	stopServer, stopBackup := both.connection.start(t, both.server), run(t, both.backup)
 	synctest.Wait()
-	copiedHerbs := both.backup.Database().Collection("Herbs")
 
 	// Each write and each deletion has a number. These are the latest ones of each document.
 	written, deleted := make(map[string]int), make(map[string]int)
@@ -223,7 +222,11 @@ func waitAtRandom(t *testing.T, random *rand.Rand) {
 		ended = make(chan waited, 1)
 		go func(ended chan<- waited) {
 			result := waited{err: both.server.WaitForBackup(ctx), copied: make(map[string]int)}
-			for document, err := range copiedHerbs.All() {
+			if result.err != nil {
+				ended <- result
+				return
+			}
+			for document, err := range both.backup.Database().Collection("Herbs").All() {
 				var number int
 				if err := errors.Join(err, document.DataTo(&number)); err != nil {
 					t.Errorf("reading the backup: %v", err)
@@ -273,6 +276,11 @@ func waitAtRandom(t *testing.T, random *rand.Rand) {
 		case action < 14 && random.IntN(3) == 0:
 			if err := stopBackup(); err != nil {
 				t.Fatal(err)
+			}
+			if random.IntN(2) == 0 {
+				synctest.Wait() // Whoever was told that this backup has everything has looked at it now.
+				both.backup = both.connection.backup(t, opendivdb.Config{}, testKey)
+				both.backup.readTime = -1
 			}
 			stopBackup = run(t, both.backup)
 		case action < 17 && ended == nil:

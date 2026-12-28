@@ -189,11 +189,11 @@ If you change over on purpose, nothing has to be lost. In the program with the m
 
 ```go
 if err := server.WaitForBackup(ctx); err != nil {
-	return err // The backup may not have everything.
+	return err // Nobody confirmed that the backup has everything.
 }
 ```
 
-It returns nil when a backup has stored every change made so far, and an error at the latest when `ctx` ends. It needs a backup that has compared all documents since the server was started, so check first that `UpToDate` in its `Status` is recent. Documents that the backup reports as not copied are still missing there.
+It returns nil when a connected backup has stored every change made so far, and an error at the latest when `ctx` ends. Only a backup that has compared all documents since the server was started counts, so check first that `UpToDate` in its `Status` is recent and that `NotCopiedCount` is 0, because documents that could not be copied do not keep `WaitForBackup` from returning nil. If several backups are connected, one that has everything is enough, and `WaitForBackup` does not say which one. Then also check `Status` of the backup that you promote afterwards: `UpToDate` must be later than the last change.
 
 ### Containers and Kubernetes
 
