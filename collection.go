@@ -29,8 +29,11 @@ func (c *Collection) Write(id string, value any) (Document, error) {
 
 // WriteIfUnchanged does the same as Write if the document is still the version previous, which an earlier call returned.
 // Otherwise, for example because it was deleted since, WriteIfUnchanged returns ErrChanged and changes nothing. An empty
-// previous means that the document must not exist yet. If its file cannot be read, or something else is in its place,
-// WriteIfUnchanged returns ErrUnreadable.
+// previous means that the document must not exist yet.
+//
+// If the file is damaged or something else is in its place, WriteIfUnchanged returns ErrUnreadable. It returns other errors
+// of reading as they are, for example a missing permission. If two names lead to the same file, for example because one
+// collection is a link to another, a change through the other name at the same moment can go unnoticed.
 func (c *Collection) WriteIfUnchanged(id string, previous Document, value any) (Document, error) {
 	data, err := c.encode(id, value)
 	if err != nil {

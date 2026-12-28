@@ -146,21 +146,22 @@ func (r *repository) writeIfUnchanged(collection, id string, previous Document, 
 	})
 }
 
-// current returns the document from the cache or its file, or an empty one if it does not exist. It is called with the lock
-// of the document held.
+// current returns the document in the file, or an empty one if it does not exist. The version in the cache can be outdated if
+// the file has another name with a cache entry of its own, for example because two collections are the same folder. So
+// current brings the entry up to date, or whoever reads again after ErrChanged would get the old version again. It is called
+// with the lock of the document held.
 func (r *repository) current(collection, id string) (Document, error) {
-	if document, found := r.cached(documentKey(collection, id), collection, id); found {
+	key := documentKey(collection, id)
+	document, err := r.load(collection, id)
+	if err == nil {
+		r.documents.Put(key, document)
 		return document, nil
 	}
-	document, err := r.load(collection, id)
-	if !errors.Is(err, ErrNotFound) {
-		return document, err
+	r.documents.Remove(key)
+	if errors.Is(err, ErrNotFound) {
+		return Document{}, r.store.CheckFree(collection, id)
 	}
-	// Writing would replace some of the things that are not documents, for example a link that leads nowhere.
-	if !r.store.IsFree(collection, id) {
-		return Document{}, fmt.Errorf("%w: %s/%s: something else is in the place of its file", ErrUnreadable, collection, id)
-	}
-	return Document{}, nil
+	return Document{}, err
 }
 
 // writeIf writes nothing if check returns an error. It calls check with the lock of the document held, so that nothing can

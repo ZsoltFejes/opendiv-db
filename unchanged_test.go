@@ -3,6 +3,7 @@ package opendivdb_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -34,7 +35,7 @@ func expectRefused(t testing.TB, folder string, collection *opendivdb.Collection
 	expectUnchanged(t, folder, before)
 }
 
-// With a cache of one document, writing the pear pushes the apple out, so that the file is compared.
+// With a cache of one document, writing the pear pushes the apple out, so that the previous version comes from the file.
 func TestWriteIfUnchanged(t *testing.T) {
 	type fruit struct {
 		Name   string
@@ -77,14 +78,13 @@ func TestWriteIfUnchanged(t *testing.T) {
 					config.Path, config.CacheLimit = t.TempDir(), limit
 					fruits := open(t, config).Collection("Fruits")
 					written := writeIfUnchanged(t, fruits, "apple", opendivdb.Document{}, fruit{Name: "<Apple> & \u2028", Picked: picked})
-					previous := previousFrom(t, fruits, written)
 					write(t, fruits, "pear", fruit{Name: "Pear"})
+					previous := previousFrom(t, fruits, written)
 					saved := writeIfUnchanged(t, fruits, "apple", previous, "new")
 					if saved.ID != "apple" || saved.Collection != "Fruits" || string(saved.Data) != `"new"` {
 						t.Errorf("WriteIfUnchanged returned %+v", saved)
 					}
 					expectDocument(t, open(t, opendivdb.Config{Path: config.Path, EncryptionKey: config.EncryptionKey, Salt: config.Salt}), saved)
-					write(t, fruits, "pear", fruit{Name: "Pear"})
 					writeIfUnchanged(t, fruits, "apple", saved, "newer")
 					expectRefused(t, config.Path, fruits, "apple", saved, opendivdb.ErrChanged)
 				})
@@ -232,10 +232,10 @@ func TestWriteIfUnchangedInReplica(t *testing.T) {
 func TestWriteIfUnchangedOfUnreadableDocument(t *testing.T) {
 	for name, config := range configurations {
 		t.Run(name, func(t *testing.T) {
-			config.Path, config.CacheLimit = t.TempDir(), 1
+			config.Path = t.TempDir()
 			fruits := open(t, config).Collection("Fruits")
 			apple := write(t, fruits, "apple", 1)
-			write(t, fruits, "pear", 1) // Pushes the apple out of the cache.
+			write(t, fruits, "pear", 1)
 			pear, err := os.ReadFile(filepath.Join(config.Path, "Fruits", "pear"))
 			if err != nil {
 				t.Fatal(err)
@@ -251,10 +251,9 @@ func TestWriteIfUnchangedOfUnreadableDocument(t *testing.T) {
 }
 
 func TestWriteIfUnchangedWithoutPermission(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir(), CacheLimit: 1}
+	config := opendivdb.Config{Path: t.TempDir()}
 	fruits := open(t, config).Collection("Fruits")
 	apple := write(t, fruits, "apple", 1)
-	write(t, fruits, "pear", 1) // Pushes the apple out of the cache.
 	path := filepath.Join(config.Path, "Fruits", "apple")
 	if err := os.Chmod(path, 0); err != nil {
 		t.Fatal(err)
@@ -270,7 +269,7 @@ func TestWriteIfUnchangedWithoutPermission(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	expectDocument(t, open(t, opendivdb.Config{Path: config.Path}), apple)
+	expectDocument(t, open(t, config), apple)
 }
 
 // Reading finds no document in these places, but there is something that must not be replaced.
@@ -287,12 +286,72 @@ func TestWriteIfUnchangedWhenPlaceIsTaken(t *testing.T) {
 	}
 }
 
+// Two collections can be the same folder. What was written through one of them must not be replaced unseen through the other,
+// and reading again must return it.
+func TestWriteIfUnchangedInLinkedCollection(t *testing.T) {
+	for name, limit := range map[string]int{"default cache": 0, "cache of one document": 1} {
+		t.Run(name, func(t *testing.T) {
+			folder := t.TempDir()
+			database := open(t, opendivdb.Config{Path: folder, CacheLimit: limit})
+			users, people := database.Collection("Users"), database.Collection("People")
+			old := write(t, users, "bob", "old")
+			link(t, "Users", filepath.Join(folder, "People"))
+
+			write(t, people, "bob", "unseen")
+			expectRefused(t, folder, users, "bob", old, opendivdb.ErrChanged)
+			found := read(t, users, "bob")
+			if string(found.Data) != `"unseen"` {
+				t.Fatalf("reading again returned %s, want what was written through the link", found.Data)
+			}
+			saved := writeIfUnchanged(t, users, "bob", found, "seen")
+			expectDocument(t, open(t, opendivdb.Config{Path: folder}), saved)
+
+			if err := people.Delete("bob"); err != nil {
+				t.Fatal(err)
+			}
+			expectRefused(t, folder, users, "bob", saved, opendivdb.ErrChanged)
+			expectMissing(t, database, "Users", "bob")
+			writeIfUnchanged(t, users, "bob", opendivdb.Document{}, "created again")
+
+			writeFile(t, "damaged", folder, "Users", "bob")
+			expectRefused(t, folder, users, "bob", opendivdb.Document{}, opendivdb.ErrUnreadable)
+			if document, err := users.Document("bob"); !errors.Is(err, opendivdb.ErrUnreadable) {
+				t.Errorf("Document returned %+v, %v, want ErrUnreadable", document, err)
+			}
+		})
+	}
+}
+
+// The volume with the documents may not be connected. That does not mean that a document does not exist.
+func TestWriteIfUnchangedWithoutFolder(t *testing.T) {
+	parent := t.TempDir()
+	folder := filepath.Join(parent, "database")
+	users := open(t, opendivdb.Config{Path: folder}).Collection("Users")
+	bob := write(t, users, "bob", 1)
+	rename(t, folder, filepath.Join(parent, "elsewhere"))
+	for _, previous := range []opendivdb.Document{bob, {}} {
+		expectRefused(t, parent, users, "bob", previous, fs.ErrNotExist)
+		if _, err := users.WriteIfUnchanged("bob", previous, 2); errors.Is(err, opendivdb.ErrNotFound) || errors.Is(err, opendivdb.ErrChanged) {
+			t.Errorf("WriteIfUnchanged returned %v, which says something about the document", err)
+		}
+	}
+	rename(t, filepath.Join(parent, "elsewhere"), folder)
+	writeIfUnchanged(t, users, "bob", bob, 2)
+}
+
+func TestWriteIfUnchangedInCollectionThatLeadsNowhere(t *testing.T) {
+	folder := t.TempDir()
+	users := open(t, opendivdb.Config{Path: folder}).Collection("Users")
+	link(t, "nowhere", filepath.Join(folder, "Users"))
+	expectRefused(t, folder, users, "bob", opendivdb.Document{}, fs.ErrExist)
+}
+
 // Some disks have one file for both names and others have two. An unseen document must not be replaced on any of them.
 func TestWriteIfUnchangedWithSimilarID(t *testing.T) {
 	for disk, parent := range testFolders(t) {
 		for _, limit := range []int{0, 1} {
 			for _, names := range similarNames {
-				t.Run(disk, func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/cache limit %d/%+q", disk, limit, names), func(t *testing.T) {
 					folder, err := os.MkdirTemp(parent, "database")
 					if err != nil {
 						t.Fatal(err)
@@ -300,7 +359,7 @@ func TestWriteIfUnchangedWithSimilarID(t *testing.T) {
 					database := open(t, opendivdb.Config{Path: folder, CacheLimit: limit})
 					users := database.Collection("Users")
 					first := write(t, users, names[0], "first")
-					write(t, users, "somebody else", 1) // With a cache of one document, the file is compared.
+					write(t, users, "somebody else", 1) // With a cache of one document, the first one is not in memory any more.
 					found, err := users.Document(names[1])
 					if errors.Is(err, opendivdb.ErrNotFound) {
 						expectRefused(t, folder, users, names[1], first, opendivdb.ErrChanged)
