@@ -938,3 +938,42 @@ func TestFailedFlushOfReplacedFileRefusesChanges(t *testing.T) {
 		t.Errorf("there are the files %v, want only the first one", all)
 	}
 }
+
+// A follower of a missing data file has only a header until somebody writes, and a journal that is cut near its beginning says nothing.
+// That looks like a collection whose creation was interrupted, but it had documents.
+func TestCutJournalWithoutWritesIsNoNewCollection(t *testing.T) {
+	first, second := part.Part{}.Halves()
+	for name, prepare := range map[string]func(t *testing.T, d *simulated.Disk){
+		"recovered once":  func(t *testing.T, d *simulated.Disk) { open(t, d, plain()) },
+		"recovered twice": func(t *testing.T, d *simulated.Disk) { open(t, d, plain()); d.Restart(); open(t, d, plain()) },
+		"closed":          func(t *testing.T, d *simulated.Disk) { check(t, open(t, d, plain()).Close()) },
+	} {
+		for _, ids := range [][]string{idsIn(first, 5), idsIn(second, 5)} {
+			d := newDisk(t)
+			s := open(t, d, splitting())
+			for _, id := range ids {
+				write(t, s, id, "1")
+			}
+			if maintain(t, s); len(s.Parts()) != 2 { // One of the files is empty.
+				t.Fatalf("there are the files %v, want 2", s.Parts())
+			}
+			check(t, s.Close())
+			startJournal(t, d)
+			for _, path := range files(t, d, ".data") {
+				if len(d.Content(path)) > record.HeaderSize {
+					d.SetContent(path, nil)
+				}
+			}
+			prepare(t, d)
+			d.Restart()
+			eachCut(t, d, func(s *shelf.Shelf, length int) {
+				if s == nil {
+					return
+				}
+				if got := state(t, s, ids[0]); got != "unreadable" {
+					t.Errorf("%s, cut at %d, the document is %s", name, length, got)
+				}
+			})
+		}
+	}
+}

@@ -212,7 +212,9 @@ func (r *recovery) checkNeverUsed() error {
 		if err != nil {
 			return err
 		}
-		hasContent = hasContent || size > empty
+		// When it was created, that data file was on the drive already.
+		isFirst := slices.Contains(r.data, number-1)
+		hasContent = hasContent || size > empty || !isFirst
 	}
 	if hasContent {
 		return fmt.Errorf("%w: no journal has a list of the data files", record.ErrDamaged)
@@ -295,7 +297,7 @@ func (r *recovery) keepWrites() error {
 			r.state.start.Copied = one.Number
 		}
 	}
-	created, err := s.createJournal(r.state.start, records)
+	created, err := s.createJournal(s.journalNumber(), r.state.start, records)
 	if err != nil {
 		return err
 	}

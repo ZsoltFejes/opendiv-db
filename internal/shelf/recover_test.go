@@ -603,8 +603,7 @@ func withJournals(t *testing.T, journals map[uint64][]uint64) *simulated.Disk {
 func TestRecoveryKeepsEarliestWrites(t *testing.T) {
 	d := withJournals(t, map[uint64][]uint64{2: {2, 3}, 4: {4, 5}})
 	expect(t, open(t, d, plain()), map[string]string{"1": "1", "2": "1", "3": "1", "4": "1", "5": "1"})
-	content, err := journal.Read(d, folder, 15, encryption.Plain{})
-	check(t, err)
+	content := onlyJournal(t, d)
 	if content.Start == nil || content.Start.First != 2 || len(content.Records) != 5 {
 		t.Errorf("the new journal has the start %+v and %d records, want the writes from 2 to 5 and a list", content.Start, len(content.Records))
 	}

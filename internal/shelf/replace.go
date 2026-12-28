@@ -48,9 +48,16 @@ func (s *Shelf) removeMembers(unused []*member) error {
 	return errors.Join(problems...)
 }
 
+// journalNumber returns the number for a new journal of a collection that exists already. The number before it stays unused, because only
+// the journal that is created together with the collection follows its data file. So an empty collection cannot be mixed up with one that
+// lost its documents.
+func (s *Shelf) journalNumber() uint64 {
+	s.newNumber()
+	return s.newNumber()
+}
+
 // createJournal creates a journal with these records and flushes it, but not its name. It is called with structure held.
-func (s *Shelf) createJournal(start journal.Start, records []record.Record) (*journal.Journal, error) {
-	number := s.newNumber()
+func (s *Shelf) createJournal(number uint64, start journal.Start, records []record.Record) (*journal.Journal, error) {
 	created, err := journal.Create(s.disk, s.folder, number, s.settings.Keys, start)
 	if err != nil {
 		return nil, err

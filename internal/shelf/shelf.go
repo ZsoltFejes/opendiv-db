@@ -183,7 +183,7 @@ func (s *Shelf) create() error {
 		return err
 	}
 	s.next = 1
-	if s.journal, err = s.createJournal(journal.Start{First: s.next, Files: s.list()}, nil); err != nil {
+	if s.journal, err = s.createJournal(s.newNumber(), journal.Start{First: s.next, Files: s.list()}, nil); err != nil {
 		return err
 	}
 	return s.flushFolders()
