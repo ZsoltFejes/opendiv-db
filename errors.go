@@ -9,6 +9,8 @@ import (
 var (
 	// ErrNotFound reports that a document does not exist.
 	ErrNotFound = storage.ErrNotFound
+	// ErrChanged reports that a document is not the version any more that WriteIfUnchanged was given.
+	ErrChanged = errors.New("document was changed in the meantime")
 	// ErrInvalidName reports a collection name or document ID that is empty, "." or "..", contains a slash, backslash or
 	// zero byte, is too long for the disk, or is reserved.
 	ErrInvalidName = storage.ErrInvalidName

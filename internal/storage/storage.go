@@ -206,6 +206,17 @@ func (s *Store) HasNoFile(collection, id string) bool {
 	return err == nil && !info.Mode().IsRegular()
 }
 
+// IsFree reports whether there is nothing in the place of a document, not even a link that leads nowhere. Read returns
+// ErrNotFound for other things too, for example a folder.
+func (s *Store) IsFree(collection, id string) bool {
+	path, err := s.documentPath(collection, id)
+	if err != nil {
+		return false
+	}
+	_, err = os.Lstat(path)
+	return isMissing(err)
+}
+
 // HasNoFolder reports whether something that is not a folder is in the place of a collection.
 func (s *Store) HasNoFolder(collection string) bool {
 	info, err := os.Stat(filepath.Join(s.directory, collection))

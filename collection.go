@@ -20,11 +20,23 @@ func (c *Collection) Add(value any) (Document, error) {
 
 // Write stores value as the document called id and replaces what was there before. The value must be convertible to JSON.
 func (c *Collection) Write(id string, value any) (Document, error) {
-	data, err := json.Marshal(value)
+	data, err := c.encode(id, value)
 	if err != nil {
-		return Document{}, fmt.Errorf("converting value for document %s/%s: %w", c.name, id, err)
+		return Document{}, err
 	}
 	return c.repository.write(c.name, id, data)
+}
+
+// WriteIfUnchanged does the same as Write if the document is still the version previous, which an earlier call returned.
+// Otherwise, for example because it was deleted since, WriteIfUnchanged returns ErrChanged and changes nothing. An empty
+// previous means that the document must not exist yet. If its file cannot be read, or something else is in its place,
+// WriteIfUnchanged returns ErrUnreadable.
+func (c *Collection) WriteIfUnchanged(id string, previous Document, value any) (Document, error) {
+	data, err := c.encode(id, value)
+	if err != nil {
+		return Document{}, err
+	}
+	return c.repository.writeIfUnchanged(c.name, id, previous, data)
 }
 
 // Document returns the document called id, or ErrNotFound if it does not exist.
@@ -62,6 +74,14 @@ func (c *Collection) Limit(count int) *Query {
 // Subscribe returns a Subscription to all documents.
 func (c *Collection) Subscribe() (*Subscription, error) {
 	return c.all().Subscribe()
+}
+
+func (c *Collection) encode(id string, value any) (json.RawMessage, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, fmt.Errorf("converting value for document %s/%s: %w", c.name, id, err)
+	}
+	return data, nil
 }
 
 func (c *Collection) all() *Query {

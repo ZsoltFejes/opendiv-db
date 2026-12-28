@@ -108,7 +108,7 @@ func (s *Subscription) Unsubscribe() {
 }
 
 func sameVersion(first, second Document) bool {
-	return first.ID == second.ID && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
+	return first.Collection == second.Collection && first.ID == second.ID && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
 }
 
 // cloneDocuments never returns nil.

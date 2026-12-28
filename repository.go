@@ -128,10 +128,48 @@ func (r *repository) load(collection, id string) (Document, error) {
 }
 
 func (r *repository) write(collection, id string, data json.RawMessage) (Document, error) {
+	return r.writeIf(collection, id, data, func() error { return nil })
+}
+
+// writeIfUnchanged returns ErrChanged if the document is not the version previous any more. Both are empty if the document
+// does not exist.
+func (r *repository) writeIfUnchanged(collection, id string, previous Document, data json.RawMessage) (Document, error) {
+	return r.writeIf(collection, id, data, func() error {
+		current, err := r.current(collection, id)
+		if err != nil {
+			return err
+		}
+		if !sameVersion(current, previous) {
+			return fmt.Errorf("%w: %s/%s", ErrChanged, collection, id)
+		}
+		return nil
+	})
+}
+
+// current returns the document from the cache or its file, or an empty one if it does not exist. It is called with the lock
+// of the document held.
+func (r *repository) current(collection, id string) (Document, error) {
+	if document, found := r.cached(documentKey(collection, id), collection, id); found {
+		return document, nil
+	}
+	document, err := r.load(collection, id)
+	if !errors.Is(err, ErrNotFound) {
+		return document, err
+	}
+	// Writing would replace some of the things that are not documents, for example a link that leads nowhere.
+	if !r.store.IsFree(collection, id) {
+		return Document{}, fmt.Errorf("%w: %s/%s: something else is in the place of its file", ErrUnreadable, collection, id)
+	}
+	return Document{}, nil
+}
+
+// writeIf writes nothing if check returns an error. It calls check with the lock of the document held, so that nothing can
+// change between the check and the write.
+func (r *repository) writeIf(collection, id string, data json.RawMessage, check func() error) (Document, error) {
 	if err := r.mayChange(collection); err != nil {
 		return Document{}, fmt.Errorf("writing document %s/%s: %w", collection, id, err)
 	}
-	document, err := r.replace(collection, id, data)
+	document, err := r.replace(collection, id, data, check)
 	if err != nil {
 		return Document{}, err
 	}
@@ -139,11 +177,14 @@ func (r *repository) write(collection, id string, data json.RawMessage) (Documen
 	return document, nil
 }
 
-func (r *repository) replace(collection, id string, data json.RawMessage) (Document, error) {
+func (r *repository) replace(collection, id string, data json.RawMessage, check func() error) (Document, error) {
 	key := documentKey(collection, id)
 	lock := r.lockFor(key)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := check(); err != nil {
+		return Document{}, err
+	}
 	// The time is taken while holding the lock, so that a later write never has an earlier time.
 	document := Document{ID: id, Collection: collection, UpdatedAt: time.Now().UTC(), Data: data}
 	content, err := encodeDocument(document)

@@ -209,6 +209,25 @@ func TestMissingDocuments(t *testing.T) {
 	}
 }
 
+func TestIsFree(t *testing.T) {
+	directory := t.TempDir()
+	store := newStore(t, directory, encryption.None{})
+	write(t, store, "Fruits", "apple", "1")
+	if err := os.Mkdir(filepath.Join(directory, "Fruits", "folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]bool{"Fruits/pear": true, "Vegetables/leek": true, "Fruits/apple": false, "Fruits/folder": false}
+	if err := os.Symlink("nowhere", filepath.Join(directory, "Fruits", "link")); err == nil { // Some systems have no links.
+		expected["Fruits/link"] = false
+	}
+	for name, want := range expected {
+		collection, id, _ := strings.Cut(name, "/")
+		if got := store.IsFree(collection, id); got != want {
+			t.Errorf("IsFree(%s) returned %t, want %t", name, got, want)
+		}
+	}
+}
+
 func TestCollectionNameOfAFile(t *testing.T) {
 	directory := t.TempDir()
 	store := newStore(t, directory, encryption.None{})

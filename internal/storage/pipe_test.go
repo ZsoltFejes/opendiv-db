@@ -34,4 +34,7 @@ func TestNamedPipeIsNoDocument(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Read waits for the pipe")
 	}
+	if store.IsFree("Fruits", "pipe") {
+		t.Error("IsFree returned true for a pipe")
+	}
 }
