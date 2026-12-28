@@ -35,8 +35,8 @@ type Start struct {
 	// Damaged are the data files that recovery found damaged before it wrote the journal. They can have writes that got lost and whose
 	// numbers were used again.
 	Damaged []uint64 `json:",omitempty"`
-	// Copied is the last write that recovery took from older journals, or 0. They are removed only when all of these writes are on the
-	// drive in this journal.
+	// Copied is the last write except lists that recovery took from older journals, or 0. They are removed only when all of these writes
+	// are on the drive in this journal.
 	Copied uint64 `json:",omitempty"`
 }
 

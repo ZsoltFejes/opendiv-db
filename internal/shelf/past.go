@@ -36,10 +36,7 @@ func newPast(journals []journal.Content) (*past, error) {
 		replacements: make(map[uint64]journal.Replacement), files: make(map[uint64][]byte),
 		replaced: make(map[uint64]bool), damaged: make(map[uint64]bool),
 	}
-	if len(journals) == 1 && journals[0].Start != nil {
-		// While an older journal is there, the copies in the next one can be incomplete because recovery was interrupted.
-		p.flushed = journals[0].Start.Copied
-	}
+	p.flushed = copied(journals)
 	for _, content := range journals {
 		if content.Start != nil {
 			p.starts = append(p.starts, *content.Start)
@@ -64,6 +61,17 @@ func newPast(journals []journal.Content) (*past, error) {
 		}
 	}
 	return p, nil
+}
+
+// copied returns the last write that the journals must have because recovery copied it. While an older journal can be read, the copies in
+// the next one can be incomplete, because recovery was interrupted. If the older one cannot be read, it was damaged, and the writes that
+// it had are missing.
+func copied(journals []journal.Content) uint64 {
+	first := slices.IndexFunc(journals, func(content journal.Content) bool { return content.Start != nil })
+	if first < 0 || first == 0 && len(journals) > 1 {
+		return 0
+	}
+	return journals[first].Start.Copied
 }
 
 func (p *past) describe(files []journal.FileInfo) {

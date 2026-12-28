@@ -214,6 +214,72 @@ func TestCutInCopiedPartIsNoticed(t *testing.T) {
 	expectNewOrRefused(t, d, "apple", "2")
 }
 
+// A list that recovery copied is no write of a document. If only lists are missing behind a cut, the data files have everything.
+func TestCutBeforeCopiedList(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, flushing())
+	write(t, s, "apple", "1")
+	write(t, s, "pear", "1")
+	written := countRecords(d, files(t, d, ".journal")[0]) // The new journals begin with the same records.
+	for range 2 {
+		d.Restart()
+		open(t, d, flushing())
+	}
+	d.Restart()
+	path := files(t, d, ".journal")[0]
+	before := allFiles(t, d)
+	content := before[path]
+	cuts := recordEnds([]byte(content))[2*written:] // There are two places for each record.
+	for place := cuts[0]; place < len(content); place += 61 {
+		cuts = append(cuts, place)
+	}
+	for _, place := range cuts {
+		restoreFiles(t, d, before)
+		d.SetContent(path, []byte(content[:place]))
+		s, err := shelf.Open(d, folder, plain())
+		if err != nil {
+			t.Fatalf("cut at %d of %d: %v", place, len(content), err)
+		}
+		expectStates(t, s, map[string]string{"apple": "1", "pear": "1"})
+		d.Restart()
+	}
+}
+
+// The power fails while recovery copies, and then the old journal is cut so short that nothing in it can be read. The start of the new
+// journal still says which writes there were.
+func TestStartOfIncompleteCopyIsUsed(t *testing.T) {
+	cut := 0
+	for operation, isComplete := 0, false; !isComplete; operation++ {
+		for seed := range uint64(40) {
+			d := newDisk(t).Clone(rand.New(rand.NewPCG(seed, uint64(operation))))
+			s := open(t, d, flushing())
+			write(t, s, "apple", "1")
+			write(t, s, "apple", "2")
+			d.FailPower()
+			d.StopAfter(operation)
+			_, err := shelf.Open(d, folder, plain())
+			isComplete = err == nil
+			d.FailPower()
+			journals := files(t, d, ".journal")
+			if len(journals) != 2 || journalOf(t, d, journals[1]).Start == nil {
+				continue
+			}
+			cut++
+			d.SetContent(journals[0], d.Content(journals[0])[:100])
+			if s, err = shelf.Open(d, folder, plain()); err != nil {
+				if !errors.Is(err, shelf.ErrUnavailable) {
+					t.Fatalf("stopped at operation %d with seed %d, Open returned %v", operation, seed, err)
+				}
+			} else if got := state(t, s, "apple"); got != "2" {
+				t.Fatalf("stopped at operation %d with seed %d, the document is %s, want 2", operation, seed, got)
+			}
+		}
+	}
+	if cut == 0 {
+		t.Error("no recovery was stopped while both journals were there")
+	}
+}
+
 // Recovery ends when the new journal has everything and the old one is still there. A power failure takes the last write from the old
 // journal and from the data file. The new journal has the only copy, and says so.
 func TestDamageOfOnlyCopyIsNoticed(t *testing.T) {

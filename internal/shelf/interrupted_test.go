@@ -136,11 +136,16 @@ func TestDamageAfterInterruptedRecovery(t *testing.T) {
 			changed[place] ^= 1
 			expectNotOld(fmt.Sprintf("with byte %d of %d changed", place, len(content)), string(changed))
 		}
-		if !isPowerFailure { // Otherwise, the end of the data file can be lost too, so nothing says what a cut journal had.
-			for place := 0; place < len(content); place += 13 {
-				expectNotOld(fmt.Sprintf("cut at %d of %d", place, len(content)), content[:place])
-			}
-			for _, place := range recordEnds([]byte(content)) {
+		first := 0
+		if isPowerFailure {
+			// The end of the data file can be lost too, and then only the start of the journal says what a cut journal had.
+			first = recordEnds([]byte(content))[2] // There are two places for each record.
+		}
+		for place := first; place < len(content); place += 13 {
+			expectNotOld(fmt.Sprintf("cut at %d of %d", place, len(content)), content[:place])
+		}
+		for _, place := range recordEnds([]byte(content)) {
+			if place >= first {
 				expectNotOld(fmt.Sprintf("cut behind a record at %d of %d", place, len(content)), content[:place])
 			}
 		}

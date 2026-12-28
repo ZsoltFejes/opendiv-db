@@ -273,8 +273,14 @@ func (r *recovery) openMembers() error {
 // because they can have records with numbers that are used again.
 func (r *recovery) keepWrites() error {
 	s := r.shelf
-	r.state.start.Copied = r.state.last
-	created, err := s.createJournal(r.state.start, r.past.between(r.state.start.First-1, r.state.last))
+	records := r.past.between(r.state.start.First-1, r.state.last)
+	r.state.start.Copied = 0
+	for _, one := range records {
+		if one.Kind != record.List { // Nothing is lost with a list if the writes before it are there.
+			r.state.start.Copied = one.Number
+		}
+	}
+	created, err := s.createJournal(r.state.start, records)
 	if err != nil {
 		return err
 	}
