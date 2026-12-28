@@ -46,7 +46,8 @@ func (f *follower) follow(ctx context.Context) error {
 		f.session = answer.Session
 		f.startOver(answer.Last, time.Now())
 	}
-	// The first answer comes at once, so that Status soon says that all is well again.
+	// The first answer comes at once, so that Status soon says that all is well again. A request that waits also tells the server
+	// that no comparison is running, so one must never wait during a comparison.
 	wait := false
 	for {
 		if f.comparison == nil && !time.Now().Before(f.nextComparison) {

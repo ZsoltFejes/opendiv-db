@@ -49,6 +49,8 @@ type Server struct {
 	tls     *tls.Config
 	limits  limits
 	running atomic.Bool
+	// current is the session while the server runs, and nil otherwise.
+	current atomic.Pointer[session]
 }
 
 // NewServer returns a Server for the database. Backups need the same key, which must have at least 26 characters and should be
@@ -93,6 +95,32 @@ func (s *Server) ListenAndServe(ctx context.Context, address string) error {
 	return s.serve(ctx, listener)
 }
 
+var errNotServing = errors.New("the server does not run")
+
+// WaitForBackup waits until a backup has stored every change made so far. Call it before the main copy stops for good, while
+// ListenAndServe still runs, so that the backup can take its place without losing anything.
+//
+// A change was made so far if the Write or Delete had returned before WaitForBackup was called. Others can go on writing: if a
+// document is written again meanwhile, the backup has this version or a later one. Other later changes are not waited for.
+//
+// One backup that has everything is enough. It counts only after it has compared all documents once since the server started,
+// and once more if it was too slow for all changes, because only then nothing from before is missing. It can have disconnected
+// since, because what it has stored stays there, but then it does not get later changes. Documents that cannot be copied, which Status of the backup reports, do not
+// keep WaitForBackup from returning nil, and changes that another program made are not noticed.
+//
+// It returns an error at once if the server does not run, as soon as the server ends, and at the latest when ctx ends. The
+// error says what was missing. The backup can have everything nevertheless, for example if it could not say so any more.
+func (s *Server) WaitForBackup(ctx context.Context) error {
+	err := errNotServing
+	if session := s.current.Load(); session != nil {
+		err = session.waitForBackup(ctx)
+	}
+	if err != nil {
+		return fmt.Errorf("waiting for the backup: %w", err)
+	}
+	return nil
+}
+
 var errRunning = errors.New("replication: this is running already")
 
 // serve closes the listener.
@@ -104,8 +132,17 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 	defer s.running.Store(false)
 	ctx, cancel := context.WithCancel(ctx)
 
-	session := &session{Server: s, id: rand.Text(), changeLog: newChangeLog(s.limits.rememberedChanges)}
 	changes := s.database.WatchChanges()
+	session := &session{
+		Server:    s,
+		id:        rand.Text(),
+		ended:     ctx.Done(),
+		collected: changes,
+		changeLog: newChangeLog(s.limits.rememberedChanges),
+		arrivals:  newArrivals(),
+	}
+	s.current.Store(session)
+	defer s.current.Store(nil)
 	var started sync.WaitGroup // the goroutine below and all connections
 	started.Go(func() {
 		defer changes.Stop()
@@ -122,6 +159,7 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 	web := &http.Server{
 		Handler:           session.handler(),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ConnContext:       withAskingBackup,
 		ReadHeaderTimeout: longestGreeting,
 		// Strangers can connect as often as they like, and a library does not print.
 		ErrorLog: log.New(io.Discard, "", 0),

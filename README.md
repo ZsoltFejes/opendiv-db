@@ -185,6 +185,16 @@ if err := opendivdb.Promote("backup"); err != nil {
 
 After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more.
 
+If you change over on purpose, nothing has to be lost. In the program with the main copy, stop everything that writes, and call `WaitForBackup` before you end `ListenAndServe`:
+
+```go
+if err := server.WaitForBackup(ctx); err != nil {
+	return err // The backup may not have everything.
+}
+```
+
+It returns nil when a backup has stored every change made so far, and an error at the latest when `ctx` ends. It needs a backup that has compared all documents since the server was started, so check first that `UpToDate` in its `Status` is recent. Documents that the backup reports as not copied are still missing there.
+
 ### Containers and Kubernetes
 
 - Put the folder on a volume, and run the program as a user who can write to it.
@@ -194,7 +204,7 @@ After that, `Open` opens it like any database, and it can have a backup itself. 
 
 ### Limits
 
-- The last changes before the main copy breaks can be missing in the backup.
+- The last changes before the main copy breaks can be missing in the backup. `WaitForBackup` prevents that only for a planned end.
 - Documents that the main copy loses in a power failure are removed from the backup too. With `FlushWrites`, these are at most the very last ones.
 - If a single collection of the main copy is restored to an earlier state, the backup follows it.
 - If the disk of the backup ignores letter case and that of the main copy does not, only one of `Apple` and `apple` can be copied. The other is reported.

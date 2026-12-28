@@ -804,3 +804,380 @@ func TestNumbersInAnswersAreExact(t *testing.T) {
 		}
 	})
 }
+
+// waitForBackup starts to wait and returns the channel that gets the error of WaitForBackup.
+func waitForBackup(ctx context.Context, server *Server) <-chan error {
+	ended := make(chan error, 1)
+	go func() { ended <- server.WaitForBackup(ctx) }()
+	return ended
+}
+
+func expectStillWaiting(t testing.TB, ended <-chan error, when string) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-ended:
+		t.Fatalf("WaitForBackup returned %v %s", err, when)
+	default:
+	}
+}
+
+func expectWaited(t testing.TB, ended <-chan error, when string) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Errorf("WaitForBackup returned %v %s", err, when)
+		}
+	default:
+		t.Errorf("WaitForBackup still waits %s", when)
+	}
+}
+
+func slowly(bytesPerSecond int) func(net.Conn) net.Conn {
+	return func(fast net.Conn) net.Conn { return testnetwork.Slow(fast, bytesPerSecond) }
+}
+
+func TestWaitForBackup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.connection.ChangeConnections(slowly(20_000))
+		both.start(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		if err := both.server.WaitForBackup(ctx); err != nil {
+			t.Fatalf("without documents, WaitForBackup returned %v", err)
+		}
+		for number := range 1000 {
+			write(t, both.database, "Fruits", fmt.Sprint(number), number)
+		}
+		started := time.Now()
+		if err := both.server.WaitForBackup(ctx); err != nil {
+			t.Fatalf("WaitForBackup returned %v", err)
+		}
+		expectEqualCopies(t, both.database, both.backup)
+		if time.Since(started) < 3*time.Second {
+			t.Errorf("the slow connection had everything after %v", time.Since(started))
+		}
+		started = time.Now()
+		remove(t, both.database, "Fruits", "1")
+		if err := both.server.WaitForBackup(ctx); err != nil {
+			t.Fatalf("after deleting, WaitForBackup returned %v", err)
+		}
+		expectEqualCopies(t, both.database, both.backup)
+		if err := both.server.WaitForBackup(ctx); err != nil {
+			t.Fatalf("without a change since, WaitForBackup returned %v", err)
+		}
+		// The next request, and not a pause of some length, has to end the waiting.
+		if duration := time.Since(started); duration > 10*time.Second {
+			t.Errorf("a single change took %v", duration)
+		}
+	})
+}
+
+// A backup that still compares asks for the latest changes although it does not have all documents from before.
+func TestWaitForBackupThatStillCompares(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.fill(t, 500)
+		both.connection.ChangeConnections(slowly(5000))
+		stopServer, _ := both.start(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		if err := both.server.WaitForBackup(ctx); err != nil {
+			t.Fatalf("during the first copy, WaitForBackup returned %v", err)
+		}
+		expectEqualCopies(t, both.database, both.backup)
+
+		if err := stopServer(); err != nil {
+			t.Fatal(err)
+		}
+		for number := range 200 {
+			write(t, both.database, "Fruits", fmt.Sprint(number), "written while the server did not run")
+		}
+		both.connection.start(t, both.server)
+		synctest.Wait()
+		if err := both.server.WaitForBackup(ctx); err != nil {
+			t.Fatalf("after the server started again, WaitForBackup returned %v", err)
+		}
+		expectEqualCopies(t, both.database, both.backup)
+	})
+}
+
+// A comparison that a complete backup repeats from time to time does not make anything missing.
+func TestWaitForBackupThatComparesAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := openDatabase(t, opendivdb.Config{})
+		server := newServer(t, database)
+		_, client := connected(t, server)
+		askAfter(t, client, 0, true, true)
+		if _, err := client.collections(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		write(t, database, "Fruits", "apple", 1)
+		ended := waitForBackup(t.Context(), server)
+		expectStillWaiting(t, ended, "before the backup had the change")
+		askAfter(t, client, 0, false, true)
+		expectStillWaiting(t, ended, "before the backup said that it stored the change")
+		askAfter(t, client, 1, false, true)
+		expectWaited(t, ended, "after the backup said that it stored the change")
+	})
+}
+
+func TestWaitWithoutBackup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := openDatabase(t, opendivdb.Config{})
+		server := newServer(t, database)
+		expectError := func(when, want string, wantDuration time.Duration, wait func(ctx context.Context) error) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			started := time.Now()
+			err := wait(ctx)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s, WaitForBackup returned %v, want %q", when, err, want)
+			}
+			if wantDuration > 0 && !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s, WaitForBackup returned %v, want DeadlineExceeded", when, err)
+			}
+			if duration := time.Since(started); duration != wantDuration {
+				t.Errorf("%s, WaitForBackup took %v, want %v", when, duration, wantDuration)
+			}
+		}
+		expectError("before the start", "the server does not run", 0, server.WaitForBackup)
+		connection := &network{}
+		stop := connection.start(t, server)
+		synctest.Wait()
+		expectError("without a backup", "no backup has connected", time.Minute, server.WaitForBackup)
+		write(t, database, "Fruits", "apple", 1)
+
+		client := connection.client(t, testKey)
+		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Fatal(err)
+		}
+		askAfter(t, client, 1, false, true)
+		expectError("with a backup that compares", "no backup has compared all documents", time.Minute, server.WaitForBackup)
+		askAfter(t, client, 0, true, true)
+		expectError("with a backup that has not all", "no backup has stored the latest changes", time.Minute, server.WaitForBackup)
+
+		expectError("while the server ends", "the server ended", 0, func(ctx context.Context) error {
+			ended := waitForBackup(ctx, server)
+			expectStillWaiting(t, ended, "before the server ended")
+			if err := stop(); err != nil {
+				t.Error(err)
+			}
+			return <-ended
+		})
+		expectError("after the end", "the server does not run", 0, server.WaitForBackup)
+	})
+}
+
+// askAfter asks for changes like a backup that has stored everything up to a number.
+func askAfter(t testing.TB, client *client, after uint64, wait, wantKnown bool) changesAnswer {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	answer, err := client.changes(ctx, after, wait)
+	if err != nil || answer.Known != wantKnown {
+		t.Fatalf("changes after %d returned %+v, %v, want known %t", after, answer, err, wantKnown)
+	}
+	return answer
+}
+
+func TestNumbersThatDoNotCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := openDatabase(t, opendivdb.Config{})
+		server, connection := newServer(t, database), &network{}
+		stop := connection.start(t, server)
+		client := connection.client(t, testKey)
+		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Fatal(err)
+		}
+		write(t, database, "Fruits", "apple", 1)
+		synctest.Wait()
+		askAfter(t, client, 1, true, true)
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+
+		connection.start(t, server)
+		synctest.Wait()
+		write(t, database, "Fruits", "apple", 2)
+		ended := waitForBackup(t.Context(), server)
+		if _, err := client.changes(t.Context(), 1, true); !errors.Is(err, errUnknownSession) {
+			t.Errorf("a number of the earlier session returned %v, want errUnknownSession", err)
+		}
+		expectStillWaiting(t, ended, "after a number of an earlier session")
+		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Fatal(err)
+		}
+		askAfter(t, client, 0, true, true)
+		askAfter(t, client, 2, true, false)
+		expectStillWaiting(t, ended, "after a number that does not exist yet")
+	})
+}
+
+// A backup that missed changes goes on with the latest number at once, but compares only a minute later. Until then, it asks
+// like one that has everything, also after connecting again.
+func TestWaitForBackupThatMissedChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := openDatabase(t, opendivdb.Config{})
+		server := newServer(t, database)
+		server.limits.rememberedChanges = 2
+		connection, first := connected(t, server)
+		other := connection.client(t, testKey)
+		if _, err := other.connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Fatal(err)
+		}
+		askAfter(t, first, 0, true, true)
+		for number := range 4 {
+			write(t, database, "Fruits", fmt.Sprint(number), number)
+		}
+		ended := waitForBackup(t.Context(), server)
+		synctest.Wait()
+		askAfter(t, first, 0, true, false)
+		askAfter(t, first, 4, false, true)
+		askAfter(t, first, 4, true, true)
+		expectStillWaiting(t, ended, "before the backup compared")
+		again := connection.client(t, testKey)
+		if _, err := again.connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Fatal(err)
+		}
+		askAfter(t, again, 4, false, true)
+		askAfter(t, again, 4, true, true)
+		expectStillWaiting(t, ended, "before the backup compared, after connecting again")
+		// The comparison of another backup says nothing about this one.
+		if _, err := other.collections(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		askAfter(t, again, 4, true, true)
+		expectStillWaiting(t, ended, "after another backup began to compare")
+		if _, err := again.collections(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		askAfter(t, again, 4, false, true)
+		expectStillWaiting(t, ended, "while the backup compared")
+		askAfter(t, again, 4, true, true)
+		expectWaited(t, ended, "after the backup compared")
+	})
+}
+
+// The same with a real backup.
+func TestWaitForBackupAfterForgottenNumber(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.server.limits.rememberedChanges = 10
+		both.start(t)
+		both.expectEqual(t)
+		both.connection.Interrupt()
+		for number := range 20 {
+			write(t, both.database, "Fruits", fmt.Sprint(number), number)
+		}
+		if err := both.server.WaitForBackup(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		expectEqualCopies(t, both.database, both.backup)
+	})
+}
+
+// A document that changes again while the backup is on its way must not be passed by.
+func TestWaitForDocumentThatChangesAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := openDatabase(t, opendivdb.Config{})
+		server := newServer(t, database)
+		server.limits.answerDocuments = 1
+		_, client := connected(t, server)
+		for _, id := range []string{"apple", "pear", "plum"} {
+			write(t, database, "Fruits", id, "before")
+			synctest.Wait() // Changes that are noticed together have no order.
+		}
+		ended := waitForBackup(t.Context(), server)
+		synctest.Wait()
+		write(t, database, "Fruits", "apple", "again")
+		remove(t, database, "Fruits", "pear")
+		synctest.Wait()
+		var items []item
+		for number := range uint64(3) {
+			items = append(items, askAfter(t, client, number, true, true).Items...)
+			expectStillWaiting(t, ended, "before the backup stored everything")
+		}
+		askAfter(t, client, 3, true, true)
+		expectWaited(t, ended, "after the backup stored everything")
+		expectItems(t, items, `Fruits/apple="again"`, "Fruits/pear deleted", `Fruits/plum="before"`)
+	})
+}
+
+func TestWaitWhileWritesGoOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.server.limits.answerDocuments = 10
+		both.connection.ChangeConnections(slowly(2000))
+		both.start(t)
+		for number := range 100 {
+			write(t, both.database, "Fruits", fmt.Sprint(number), "before")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		ended := waitForBackup(ctx, both.server)
+		for number := 0; ; number++ {
+			select {
+			case err := <-ended:
+				if err != nil {
+					t.Errorf("WaitForBackup returned %v", err)
+				}
+				copied := contentsOf(t, both.backup.Database())
+				for number := range 100 {
+					if copied[fmt.Sprint("Fruits/", number)] == "" {
+						t.Errorf("the backup does not have document %d", number)
+					}
+				}
+				if len(copied) == number+100 {
+					t.Error("the backup was not behind")
+				}
+				return
+			case <-time.After(100 * time.Millisecond):
+				write(t, both.database, "Fruits", fmt.Sprint(number%100), "again")
+				write(t, both.database, "Herbs", fmt.Sprint(number), "later")
+			}
+		}
+	})
+}
+
+// What a backup has stored stays there when it leaves, but it does not get later changes.
+func TestWaitForBackupThatLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		_, stopBackup := both.start(t)
+		write(t, both.database, "Fruits", "apple", 1)
+		synctest.Wait()
+		if err := stopBackup(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		expectWaited(t, waitForBackup(t.Context(), both.server), "for changes that the backup has")
+		write(t, both.database, "Fruits", "apple", 2)
+		ended := waitForBackup(t.Context(), both.server)
+		time.Sleep(time.Hour)
+		expectStillWaiting(t, ended, "without a backup that could have the change")
+		run(t, both.backup)
+		expectWaited(t, ended, "after the backup came back")
+		expectEqualCopies(t, both.database, both.backup)
+	})
+}
+
+func TestOneOfSeveralBackupsIsEnough(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.start(t)
+		behind := both.connection.client(t, testKey)
+		if _, err := behind.connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Fatal(err)
+		}
+		askAfter(t, behind, 0, true, true)
+		write(t, both.database, "Fruits", "apple", 1)
+		ended := waitForBackup(t.Context(), both.server)
+		expectWaited(t, ended, "although one backup has everything")
+		expectEqualCopies(t, both.database, both.backup)
+	})
+}

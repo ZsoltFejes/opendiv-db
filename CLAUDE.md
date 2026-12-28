@@ -57,7 +57,7 @@ The core starts no goroutines, so there is no `Close`.
 
 ### `replication`
 
-`Server` (`server.go`, `answers.go`, `changelog.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
+`Server` (`server.go`, `answers.go`, `changelog.go`, `arrivals.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
 
 - A backup follows the numbered changes of a **session**, which is one run of the server. After a new session or too many changes, only a **comparison** finds what it missed.
 - `ListenAndServe` ends everything that it started before it returns. `Run` closes its connection, but the goroutines of Go's HTTP client for it can end a moment later.
@@ -72,6 +72,7 @@ The core starts no goroutines, so there is no `Close`.
 - **The counter in the identity file** recognises a main copy that was restored to an earlier state. The server reads the documents of an answer first and then calls `Source.Advance`; the backup calls `Replica.Follow` before it stores them. In any other order, a restored main copy could go unnoticed.
 - **Two things delete documents in a backup, and nothing else.** One is a change with `Change.Deleted`, which only a call of `Delete` sets; a changed document without a file was lost. The other is `comparison.removeMissing`. It asks about each document again, because one that is not in a list may only have been missed, waits until all changes were copied, and then decides for the whole collection whether it is a loss. A collection with a loss is recorded with `Replica.Keep` until nothing is missing in it any more.
 - **The server checks the identity file after reading**, so that an empty folder in the place of the database is an error and not a database without documents.
+- **`Server.WaitForBackup` must never say too early** that a backup has everything. A number in `changesRequest.After` is not enough for that: during a comparison, a backup already asks for the latest changes although documents are missing. So the server counts it only after a request with `Wait`, which a backup never sends while it compares, and after an answer with `Known` false only once it has begun to compare on the same connection (`arrivals.go`). While somebody waits, `changeLog.hold` keeps documents that change again from moving past the backup.
 - **A changed message or meaning** needs a new version in `pathPrefix` (`protocol.go`), because both programs are not updated at the same time.
 - **Numbers in filters** (`number.go`): integers are compared exactly, because `float64` confuses large ones. Floats are compared as `float64`, because the file holds their shortest text and not their exact value.
 
