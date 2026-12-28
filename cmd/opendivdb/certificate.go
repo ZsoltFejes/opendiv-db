@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -188,11 +189,14 @@ func (f certificateFiles) create(names []string) error {
 	// If the key exists, another program was faster. But it can also be the key from here, because some network drives carry out a
 	// request twice and return the error of the second time. So finish must still find the certificate from here.
 	defer os.Remove(unfinishedCertificate)
-	if errors.Is(err, fs.ErrExist) {
+	switch {
+	case errors.Is(err, fs.ErrExist):
 		return f.finish()
+	case errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EPERM): // Linux returns EPERM for FAT32.
+		return fmt.Errorf("the disk of self_signed_folder cannot be used, because files cannot have a second name there (hard link). "+
+			"Choose another folder, or set certificate and certificate_key: %w", withoutPath(err))
 	}
-	return fmt.Errorf("the disk of self_signed_folder cannot be used, because files cannot have a second name there (hard link). "+
-		"Choose another folder, or set certificate and certificate_key: %w", withoutPath(err))
+	return fmt.Errorf("creating %s: %w", keyFileName, withoutPath(err))
 }
 
 // finish looks for the certificate of a key that is already there, which another program may be creating at this moment, or

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"unicode"
 )
 
 // secretSource says where a secret comes from: from the file that a setting names, or from an environment variable. Its errors
@@ -25,16 +26,16 @@ var (
 	backupKeySource     = secretSource{name: "the key of the backup", setting: "backup.key_file", variable: "OPENDIVDB_BACKUP_KEY"}
 )
 
-// read returns an empty text if there is neither a file nor a variable. A file or a variable that is there but has nothing or only
-// white space in it is an error, because somebody wanted a secret and would not notice that there is none. One line break at the
-// end of the file is ignored, because editors add it. Everything else counts, also spaces and what is in the variable.
+// read returns an empty text if there is neither a file nor a variable. A file or a variable that is there but blank is an
+// error, because somebody wanted a secret and would not notice that there is none. One line break at the end of the file is
+// ignored, because editors add it. Everything else counts, also spaces and what is in the variable.
 func (s secretSource) read(file string, environment func(string) (string, bool)) (string, error) {
 	secret, inVariable := environment(s.variable)
 	switch {
 	case file != "" && inVariable:
 		return "", fmt.Errorf("%s comes from both %s and the variable %s, and only one is allowed", s.name, s.setting, s.variable)
-	case inVariable && strings.TrimSpace(secret) == "":
-		return "", fmt.Errorf("the variable %s is empty or has only white space", s.variable)
+	case inVariable && isBlank(secret):
+		return "", fmt.Errorf("the variable %s is empty, or nothing in it can be seen", s.variable)
 	case inVariable || file == "":
 		return secret, nil
 	}
@@ -42,13 +43,21 @@ func (s secretSource) read(file string, environment func(string) (string, bool))
 	if err != nil {
 		return "", err
 	}
-	if len(bytes.TrimSpace(content)) == 0 {
-		return "", fmt.Errorf("the file named in %s is empty or has only white space", s.setting)
+	if isBlank(string(content)) {
+		return "", fmt.Errorf("the file named in %s is empty, or nothing in it can be seen", s.setting)
 	}
 	if line, found := bytes.CutSuffix(content, []byte("\n")); found {
 		content = bytes.TrimSuffix(line, []byte("\r"))
 	}
 	return string(content), nil
+}
+
+// isBlank returns whether a text has nothing but characters that cannot be seen, such as spaces, zero bytes and the byte order mark
+// that some editors write. Bytes that are not text do not count as such.
+func isBlank(text string) bool {
+	return !strings.ContainsFunc(text, func(character rune) bool {
+		return !unicode.In(character, unicode.White_Space, unicode.Cc, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+	})
 }
 
 // missing returns the error for a secret that is needed and not there.

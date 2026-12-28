@@ -93,6 +93,26 @@ func TestWrongSecrets(t *testing.T) {
 	}
 }
 
+func TestInvisibleSecrets(t *testing.T) {
+	const byteOrderMark = "\ufeff"
+	for _, blank := range []string{
+		byteOrderMark, byteOrderMark + "\r\n", "\u200b", " \u200b\t\u2060\n", "\x00\x00\x00", "\x1b\x7f", "\u00ad", "\u00a0\u3000", "\u3164", "\ufe0f",
+	} {
+		_, fileErr := testSecret.read(writeFile(t, blank, t.TempDir(), "secret"), environment())
+		checkError(t, fileErr, "secret_file", "empty")
+		_, variableErr := testSecret.read("", environment("TEST_SECRET", blank))
+		checkError(t, variableErr, "TEST_SECRET", "empty")
+	}
+	// One visible character is enough, and nothing is removed around it. Bytes that are not text also count.
+	for _, kept := range []string{byteOrderMark + "x", "\u200bx\u200b", "\x00x\x00", "é", "\xff\x00"} {
+		fromFile, fileErr := testSecret.read(writeFile(t, kept, t.TempDir(), "secret"), environment())
+		fromVariable, variableErr := testSecret.read("", environment("TEST_SECRET", kept))
+		if err := errors.Join(fileErr, variableErr); err != nil || fromFile != kept || fromVariable != kept {
+			t.Errorf("%q is read as %q and %q, %v", kept, fromFile, fromVariable, err)
+		}
+	}
+}
+
 // Somebody can write the secret itself where the name of its file belongs.
 func TestSecretInsteadOfFile(t *testing.T) {
 	_, err := testSecret.read(filepath.Join(t.TempDir(), testPassword), environment())

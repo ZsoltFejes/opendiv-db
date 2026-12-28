@@ -239,20 +239,31 @@ func TestProgramsStartAtTheSameTime(t *testing.T) {
 	}
 }
 
-// Some disks cannot link files, for example those of memory cards.
-func TestDiskCannotLink(t *testing.T) {
-	folder := t.TempDir()
-	files := certificateFiles{folder: folder, link: func(string, string) error {
-		return &os.LinkError{Op: "link", Old: folder, New: folder, Err: syscall.EPERM}
-	}}
-	err := files.ensure(nil)
-	checkError(t, err, "disk", "self_signed_folder", "another folder", "certificate_key")
-	checkNotShown(t, err, folder)
-	if !errors.Is(err, syscall.EPERM) {
-		t.Errorf("the reason is missing: %v", err)
-	}
-	if left := content(t, folder); len(left) > 0 {
-		t.Errorf("%d files were left behind", len(left))
+func TestLinkFails(t *testing.T) {
+	for reason, disk := range map[syscall.Errno]bool{
+		// Some disks cannot link files, for example those of memory cards.
+		syscall.EPERM: true, syscall.ENOTSUP: true, syscall.ENOSYS: true,
+		syscall.ENOSPC: false, syscall.EACCES: false, syscall.EROFS: false, syscall.EIO: false,
+	} {
+		folder := t.TempDir()
+		files := certificateFiles{folder: folder, link: func(string, string) error {
+			return &os.LinkError{Op: "link", Old: folder, New: folder, Err: reason}
+		}}
+		err := files.ensure(nil)
+		if !errors.Is(err, reason) {
+			t.Errorf("the reason %v is missing: %v", reason, err)
+			continue
+		}
+		if disk {
+			checkError(t, err, "disk", "self_signed_folder", "another folder", "certificate_key")
+		} else {
+			checkError(t, err, "creating "+keyFileName)
+			checkNotShown(t, err, "second name")
+		}
+		checkNotShown(t, err, folder)
+		if left := content(t, folder); len(left) > 0 {
+			t.Errorf("%v: %d files were left behind", reason, len(left))
+		}
 	}
 }
 
