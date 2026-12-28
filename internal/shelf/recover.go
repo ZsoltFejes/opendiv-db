@@ -3,8 +3,10 @@ package shelf
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
+	"syscall"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
@@ -99,21 +101,19 @@ func (r *recovery) search(isWhole bool) (isStarted bool, err error) {
 }
 
 // readDataFiles reads data files behind the part that is known to be flushed, or as a whole. Those that are in no list are always read
-// as a whole, because they can show that something is missing. A file that others took the place of is read only while it is in the list:
-// if a write from before that is missing, the state is an earlier one, which has the file. It reports whether there was anything to read.
+// as a whole, because they can show that something is missing. A file that others took the place of is only read as a whole. All of its
+// writes were on the drive in the journal too, so if one is missing there, it was damaged, and then only this file can still have it. It
+// reports whether there was anything to read.
 func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 	flushed := make(map[uint64]int64)
 	for _, info := range r.state.files {
 		flushed[info.Number] = info.Length
 	}
 	for _, number := range r.data {
-		if r.past.damaged[number] {
+		if r.past.damaged[number] || r.past.replaced[number] && !isWhole {
 			continue
 		}
 		position, isListed := flushed[number]
-		if r.past.replaced[number] && !isListed {
-			continue
-		}
 		// Before a missing write, the journals have everything that the flushed part of the files has.
 		neededFrom := uint64(0)
 		if !isListed || isWhole {
@@ -227,6 +227,15 @@ func (r *recovery) sizeOf(name string) (int64, error) {
 	}
 	size, err := file.Size()
 	return size, errors.Join(err, file.Close())
+}
+
+// isWithoutRecords reports whether a data file has no complete header. A program that ends while it creates one leaves that.
+func (r *recovery) isWithoutRecords(number uint64) (bool, error) {
+	size, err := r.sizeOf(datafile.Name(number))
+	if errors.Is(err, syscall.EIO) || errors.Is(err, fs.ErrNotExist) {
+		return false, nil // The content cannot be read, so nobody knows it.
+	}
+	return size < record.HeaderSize, err
 }
 
 // startAgain removes what is left over from creating the collection, and creates it.
@@ -386,13 +395,13 @@ func (r *recovery) removeLeftovers() error {
 	s.replaced = replaced
 	for _, number := range leftover {
 		_, isRead := r.readFrom[number]
-		size, err := r.sizeOf(datafile.Name(number))
-		if err != nil {
-			return err
+		isRemovable := isRead && !r.unreadable[number]
+		if !isRemovable {
+			if isRemovable, err = r.isWithoutRecords(number); err != nil {
+				return err
+			}
 		}
-		// A file without a complete header has no records. A program that ends while it creates one leaves that.
-		isEmpty := size < record.HeaderSize
-		if (isEmpty || isRead && !r.unreadable[number]) && !r.isDamaged {
+		if isRemovable && !r.isDamaged {
 			if err := s.removeFiles(datafile.Name, []uint64{number}); err != nil {
 				return err
 			}

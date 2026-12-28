@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math/rand/v2"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
@@ -761,6 +763,56 @@ func TestCleaningKeepsDeletionsAfterDamage(t *testing.T) {
 		for number := range 8 {
 			write(t, s, "new", fmt.Sprint(number))
 		}
+	}
+}
+
+// A file that follows a damaged one was cleaned. Only the journal and the cleaned file have a version that was not copied. If it is damaged
+// in the journal, the other one must be found, because the damaged file cannot show that nothing is missing.
+func TestReplacedFollowerHasSecondCopies(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, cleaning())
+	write(t, s, "old", "1")
+	check(t, s.Close())
+	s = open(t, d, cleaning())
+	write(t, s, "pear", "superseded")
+	write(t, s, "pear", "newer")
+	damageRecord(t, d, files(t, d, ".data")[0], 0)
+	expectStates(t, s, map[string]string{"pear": "newer"}) // The follower is there now.
+	for number := range 8 {
+		write(t, s, "pear", fmt.Sprint(number))
+	}
+	if gone := maintain(t, s); len(gone) != 1 {
+		t.Fatalf("the files %v were replaced, want the follower", gone)
+	}
+	d.Restart()
+	damageBody(t, d, files(t, d, ".journal")[0], "superseded")
+	expectStates(t, open(t, d, plain()), map[string]string{"old": "1", "pear": "7"})
+}
+
+// badFile is a drive that cannot open one file.
+type badFile struct {
+	disk.Disk
+	path string
+}
+
+func (b badFile) Open(path string) (disk.File, error) {
+	if path == b.path {
+		return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.EIO}
+	}
+	return b.Disk.Open(path)
+}
+
+// Nobody needs a file that an interrupted split left over, so it must not stop the collection. What is in it is not known.
+func TestLeftoverThatCannotBeOpenedIsSetAside(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "apple", "1")
+	d.Restart()
+	path := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "apple", Body: []byte("1")})
+	before := d.Content(path)
+	expectStates(t, open(t, badFile{d, path}, plain()), map[string]string{"apple": "1"})
+	if after := d.Content(path + ".damaged"); !bytes.Equal(after, before) || d.Content(path) != nil {
+		t.Errorf("%d of %d bytes were set aside, and the file still has %d", len(after), len(before), len(d.Content(path)))
 	}
 }
 

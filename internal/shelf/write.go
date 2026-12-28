@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
@@ -237,10 +238,7 @@ func (s *Shelf) waitFor(number uint64) error {
 	target, current := s.next-1, s.journal
 	s.isFlushNeeded = false
 	s.writing.Unlock()
-	err := current.Flush()
-	if err == nil {
-		err = s.checkFolder()
-	}
+	err := s.flushJournal(current)
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	if err != nil {
@@ -253,16 +251,20 @@ func (s *Shelf) waitFor(number uint64) error {
 
 // flushAll flushes the journal while nobody can write to it. It is called with flushing and writing held.
 func (s *Shelf) flushAll() error {
-	err := s.journal.Flush()
-	if err == nil {
-		err = s.checkFolder()
-	}
-	if err != nil {
+	if err := s.flushJournal(s.journal); err != nil {
 		s.fail(err)
 		return s.failure
 	}
 	s.proven, s.isFlushNeeded = s.next-1, false
 	return nil
+}
+
+// flushJournal returns an error too if the journal is no longer in its folder.
+func (s *Shelf) flushJournal(flushed *journal.Journal) error {
+	if err := flushed.Flush(); err != nil {
+		return err
+	}
+	return s.checkFolder()
 }
 
 // fail refuses all changes from now on. It is called with writing held.
