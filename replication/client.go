@@ -49,6 +49,9 @@ func (c *client) connect(ctx context.Context, position opendivdb.Position) (conn
 	return answer, err
 }
 
+// errWrongAnswer reports an answer that does not fit its request, so nothing in it can be used.
+var errWrongAnswer = errors.New("the main copy sent an answer that does not fit the question")
+
 func (c *client) changes(ctx context.Context, after uint64, wait bool) (changesAnswer, error) {
 	return ask[changesAnswer](ctx, c, changesPath, changesRequest{Session: c.session, After: after, Wait: wait})
 }
@@ -58,11 +61,32 @@ func (c *client) collections(ctx context.Context) (collectionsAnswer, error) {
 }
 
 func (c *client) list(ctx context.Context, collection, after string) (listAnswer, error) {
-	return ask[listAnswer](ctx, c, listPath, listRequest{Session: c.session, Collection: collection, After: after})
+	answer, err := ask[listAnswer](ctx, c, listPath, listRequest{Session: c.session, Collection: collection, After: after})
+	if err != nil {
+		return listAnswer{}, err
+	}
+	// Without an entry, the next request would be the same again.
+	isStuck := len(answer.Entries) == 0 && !answer.End
+	if answer.After != after || answer.Count != len(answer.Entries) || isStuck {
+		return listAnswer{}, errWrongAnswer
+	}
+	return answer, nil
 }
 
+// fetch asks for documents. The answer has an item for the first ones, in the same order, and for at least one of them.
 func (c *client) fetch(ctx context.Context, wanted []wantedDocument) (fetchAnswer, error) {
-	return ask[fetchAnswer](ctx, c, fetchPath, fetchRequest{Session: c.session, Wanted: wanted})
+	answer, err := ask[fetchAnswer](ctx, c, fetchPath, fetchRequest{Session: c.session, Wanted: wanted})
+	if err != nil {
+		return fetchAnswer{}, err
+	}
+	isWrong := answer.Answered != len(answer.Items) || len(answer.Items) == 0 || len(answer.Items) > len(wanted)
+	for index := 0; index < len(answer.Items) && !isWrong; index++ {
+		isWrong = answer.Items[index].Collection != wanted[index].Collection || answer.Items[index].ID != wanted[index].ID
+	}
+	if isWrong {
+		return fetchAnswer{}, errWrongAnswer
+	}
+	return answer, nil
 }
 
 func ask[Answer any](ctx context.Context, client *client, path string, message any) (Answer, error) {

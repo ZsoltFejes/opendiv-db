@@ -20,6 +20,7 @@ type network struct {
 	// change replaces the backup's end of each new connection, for example by one that breaks. It can be nil.
 	change func(connection net.Conn) net.Conn
 	dialed int
+	latest net.Conn // the backup's end of the latest connection
 }
 
 // memoryListener accepts what dial connects.
@@ -62,6 +63,9 @@ func (n *network) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 		return nil, syscall.ECONNREFUSED
 	}
 	backupEnd, mainEnd := net.Pipe()
+	n.mutex.Lock()
+	n.latest = backupEnd
+	n.mutex.Unlock()
 	select {
 	case listener.connections <- mainEnd:
 	case <-listener.closed:
@@ -79,6 +83,22 @@ func (n *network) changeConnections(change func(connection net.Conn) net.Conn) {
 	n.mutex.Lock()
 	defer n.mutex.Unlock()
 	n.change = change
+}
+
+// interrupt breaks the latest connection.
+func (n *network) interrupt() {
+	n.mutex.Lock()
+	defer n.mutex.Unlock()
+	n.latest.Close()
+}
+
+func (n *network) expectClosed(t testing.TB) {
+	t.Helper()
+	n.mutex.Lock()
+	defer n.mutex.Unlock()
+	if err := n.latest.SetDeadline(time.Time{}); err == nil {
+		t.Error("the connection is still open")
+	}
 }
 
 // cutConnection breaks after a number of bytes in both directions together.
@@ -116,11 +136,26 @@ func (c *cutConnection) use(count int) int {
 type slowConnection struct {
 	net.Conn
 	bytesPerSecond int
+	closed         chan struct{}
+	closeOnce      sync.Once
 }
 
-func (c slowConnection) Read(buffer []byte) (int, error) {
-	time.Sleep(time.Second)
-	return c.Conn.Read(buffer[:min(len(buffer), c.bytesPerSecond)])
+func slow(fast net.Conn, bytesPerSecond int) net.Conn {
+	return &slowConnection{Conn: fast, bytesPerSecond: bytesPerSecond, closed: make(chan struct{})}
+}
+
+func (c *slowConnection) Read(buffer []byte) (int, error) {
+	select {
+	case <-time.After(time.Second):
+		return c.Conn.Read(buffer[:min(len(buffer), c.bytesPerSecond)])
+	case <-c.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *slowConnection) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 func newServer(t testing.TB, database *opendivdb.Database) *Server {

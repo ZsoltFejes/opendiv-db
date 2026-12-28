@@ -192,8 +192,12 @@ func TestChangesWait(t *testing.T) {
 		remove(t, database, "Fruits", "pear")
 		synctest.Wait()
 		expect(1, true, 0, "Fruits/apple=2", "Fruits/pear deleted")
-		if answer, err := client.changes(t.Context(), 5, true); err != nil || answer.Known {
-			t.Errorf("changes after a number of the future returned %+v, %v", answer, err)
+		latest, err := client.connect(t.Context(), opendivdb.Position{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if answer, err := client.changes(t.Context(), latest.Last+1, true); err != nil || answer.Known || answer.Last != latest.Last {
+			t.Errorf("changes after a number of the future returned %+v, %v, want the number %d", answer, err, latest.Last)
 		}
 	})
 }
@@ -208,7 +212,10 @@ func TestAnswerLimits(t *testing.T) {
 		server.limits.answerDocuments, server.limits.answerBytes = 3, 1000
 		_, client := connected(t, server)
 		var wanted []wantedDocument
-		want := func(id string) { wanted = append(wanted, wantedDocument{Collection: "Fruits", FileName: id, ID: id}) }
+		want := func(id string) {
+			wanted = append(wanted, wantedDocument{Collection: "Fruits", FileName: id, ID: id})
+			synctest.Wait() // Changes that are noticed together have no order.
+		}
 		for number := range 4 {
 			id := fmt.Sprint(number)
 			write(t, database, "Fruits", id, number)
@@ -219,7 +226,6 @@ func TestAnswerLimits(t *testing.T) {
 		want("large")
 		write(t, database, "Fruits", "small", 1)
 		want("small")
-		synctest.Wait()
 
 		sizes := func(items []item) []int {
 			var sizes []int
@@ -372,6 +378,7 @@ func TestMissingIdentityFile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		folder := t.TempDir()
 		database := openDatabase(t, opendivdb.Config{Path: folder})
+		write(t, database, "Fruits", "apple", 1)
 		_, client := connected(t, newServer(t, database))
 		if err := os.Remove(filepath.Join(folder, ".opendivdb-identity")); err != nil {
 			t.Fatal(err)
@@ -380,9 +387,11 @@ func TestMissingIdentityFile(t *testing.T) {
 		_, changesErr := client.changes(t.Context(), 0, false)
 		_, collectionsErr := client.collections(t.Context())
 		_, listErr := client.list(t.Context(), "Fruits", "")
+		_, emptyListErr := client.list(t.Context(), "Herbs", "")
 		_, fetchErr := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", FileName: "apple", ID: "apple"}})
 		for name, err := range map[string]error{
-			"connect": connectErr, "changes": changesErr, "collections": collectionsErr, "list": listErr, "fetch": fetchErr,
+			"connect": connectErr, "changes": changesErr, "collections": collectionsErr, "fetch": fetchErr,
+			"list": listErr, "list of a missing collection": emptyListErr,
 		} {
 			if err == nil || !strings.Contains(err.Error(), opendivdb.ErrIdentity.Error()) {
 				t.Errorf("%s returned %v, want the reason", name, err)
@@ -421,8 +430,7 @@ func TestFetchTellsReasonsApart(t *testing.T) {
 			"fruits/apple deleted", "Herbs/mint deleted", "Secret/apple unreadable")
 
 		collections, err := client.collections(t.Context())
-		if err != nil || len(collections.Collections) != 2 || collections.Collections[0] != (collectionEntry{Name: "Fruits"}) ||
-			collections.Collections[1].Name != "Secret" || collections.Collections[1].Problem == "" {
+		if err != nil || !slices.Equal(collections.Names, []string{"Fruits", "Secret"}) {
 			t.Errorf("the collections are %+v, %v", collections, err)
 		}
 		if list, err := client.list(t.Context(), "Secret", ""); err != nil || list.Problem == "" {
@@ -500,7 +508,7 @@ func TestSlowConnection(t *testing.T) {
 		write(t, database, "Fruits", "apple", strings.Repeat("x", 60_000))
 		synctest.Wait()
 		client.http.CloseIdleConnections()
-		connection.changeConnections(func(fast net.Conn) net.Conn { return slowConnection{Conn: fast, bytesPerSecond: 100} })
+		connection.changeConnections(func(fast net.Conn) net.Conn { return slow(fast, 100) })
 		started := time.Now()
 		answer, err := client.changes(t.Context(), 0, false)
 		if err != nil || len(answer.Items) != 1 {
@@ -509,8 +517,6 @@ func TestSlowConnection(t *testing.T) {
 		if duration := time.Since(started); duration < 10*time.Minute {
 			t.Errorf("60,000 bytes took only %v", duration)
 		}
-		client.http.CloseIdleConnections()
-		time.Sleep(time.Second) // The connection sleeps before it notices that it was closed.
 	})
 }
 

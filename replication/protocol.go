@@ -43,8 +43,8 @@ type changesRequest struct {
 	Wait    bool
 }
 
-// changesAnswer has the current version of each document that changed after a number. If the number is not known any more,
-// Known is false and there are no items.
+// changesAnswer has the current version of each document that changed after a number, and Last is the number of the last one in
+// it. If the names after the number are not known any more, Known is false, there are no items, and Last is the latest number.
 type changesAnswer struct {
 	Known    bool
 	Items    []item
@@ -57,13 +57,9 @@ type collectionsRequest struct {
 	Session string
 }
 
+// collectionsAnswer has the names of all collections, also of those that cannot be read.
 type collectionsAnswer struct {
-	Collections []collectionEntry
-}
-
-// collectionEntry is a collection. Problem says why it cannot be read, or is empty.
-type collectionEntry struct {
-	Name, Problem string
+	Names []string
 }
 
 type listRequest struct {

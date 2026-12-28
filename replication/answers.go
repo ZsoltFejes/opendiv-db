@@ -3,7 +3,9 @@ package replication
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
@@ -77,6 +79,9 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 		names, more, known = s.changeLog.after(request.After, s.limits.answerDocuments)
 	}
 	answer := changesAnswer{Known: known, Last: request.After, More: more}
+	if !known {
+		answer.Last = s.changeLog.latest()
+	}
 	size := 0
 	for _, change := range names {
 		if size >= s.limits.answerBytes {
@@ -89,9 +94,35 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 		}
 		answer.Last = change.number
 	}
+	if err := s.keepLost(answer.Items); err != nil {
+		return changesAnswer{}, err
+	}
 	var err error
 	answer.Position, err = s.finish(len(answer.Items) > 0)
 	return answer, err
+}
+
+// keepLost changes deleted items to unreadable ones if the folder of their collection is gone or not available, so that the
+// backup keeps the documents. Deleting documents through the library never removes the folder.
+func (s *session) keepLost(items []item) error {
+	isDeleted := func(item item) bool { return item.State == deleted }
+	if !slices.ContainsFunc(items, isDeleted) {
+		return nil
+	}
+	problems, err := s.problems()
+	if err != nil {
+		return err
+	}
+	for index, item := range items {
+		problem, found := problems[item.Collection]
+		if !found {
+			problem = "the folder of the collection is gone"
+		}
+		if isDeleted(item) && problem != "" {
+			items[index] = unreadableItem(item.Collection, item.ID, problem)
+		}
+	}
+	return nil
 }
 
 // changedItems returns what is in the file of a changed document. The name comes from the library, so it is spelled right. But
@@ -114,37 +145,27 @@ func (s *session) collections(_ context.Context, request collectionsRequest) (co
 	if request.Session != s.id {
 		return collectionsAnswer{}, errUnknownSession
 	}
-	entries, err := s.collectionEntries()
+	problems, err := s.problems()
 	if err != nil {
 		return collectionsAnswer{}, err
 	}
-	return collectionsAnswer{Collections: entries}, s.source.Check()
-}
-
-func (s *session) collectionEntries() ([]collectionEntry, error) {
-	collections, err := s.database.Collections()
-	if err != nil {
-		return nil, err
-	}
-	entries := make([]collectionEntry, 0, len(collections))
-	for _, collection := range collections {
-		entry := collectionEntry{Name: collection.Name}
-		if collection.Err != nil {
-			entry.Problem = collection.Err.Error()
-		}
-		entries = append(entries, entry)
-	}
-	return entries, nil
+	return collectionsAnswer{Names: slices.Sorted(maps.Keys(problems))}, s.source.Check()
 }
 
 // problems returns the exact names of all collections, and for each the reason why it cannot be read, or an empty text.
 func (s *session) problems() (map[string]string, error) {
-	entries, err := s.collectionEntries()
-	problems := make(map[string]string, len(entries))
-	for _, entry := range entries {
-		problems[entry.Name] = entry.Problem
+	collections, err := s.database.Collections()
+	if err != nil {
+		return nil, err
 	}
-	return problems, err
+	problems := make(map[string]string, len(collections))
+	for _, collection := range collections {
+		problems[collection.Name] = ""
+		if collection.Err != nil {
+			problems[collection.Name] = collection.Err.Error()
+		}
+	}
+	return problems, nil
 }
 
 func (s *session) list(ctx context.Context, request listRequest) (listAnswer, error) {
@@ -162,11 +183,15 @@ func (s *session) list(ctx context.Context, request listRequest) (listAnswer, er
 		answer.Problem = problem
 		return answer, s.source.Check()
 	}
-	started := time.Now()
+	var started time.Time
 	for document, err := range s.database.Collection(request.Collection).AllAfter(request.After) {
 		if err != nil && document.FileName == "" {
 			answer.Problem = err.Error()
 			break
+		}
+		// The time starts with the first document, because finding the files of a large collection can take longer.
+		if len(answer.Entries) == 0 {
+			started = time.Now()
 		}
 		full := len(answer.Entries) == s.limits.listNames || len(answer.Entries) > 0 && time.Since(started) > s.limits.listTime
 		if full || ctx.Err() != nil {
