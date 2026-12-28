@@ -223,3 +223,7 @@ go test -run '^$' -bench . -benchmem ./...
         - Use tags for access
 - Add REST functions
     - Make sure permissions is enforced
+- Change single fields of a document without replacing the rest
+    - Set or remove a field, for example `Name`
+    - Add values to a list or remove them, for example in `Members`
+    - Two programs that change the same document at the same time must not undo each other's change
