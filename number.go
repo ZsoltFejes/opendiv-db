@@ -9,9 +9,9 @@ import (
 	"strconv"
 )
 
-// integerPrecision is the number of bits used to compare numbers without rounding them to float64. The largest integers
+// exactPrecision is the number of bits used to compare numbers without rounding them to float64. The largest integers
 // need 64; the rest is for digits after the decimal point in the field.
-const integerPrecision = 512
+const exactPrecision = 512
 
 // number is a number to compare fields to.
 type number struct {
@@ -35,26 +35,28 @@ func newNumber(value reflect.Value) (number, bool) {
 	return number{}, false
 }
 
-// exactNumber returns field, a JSON value, without rounding it to a float64, and false if it is not a number. Numbers with
-// an exponent that is out of range become infinite or zero.
-func exactNumber(field string) (*big.Float, bool) {
+// roundedNumber returns field, a JSON value, as a float64, and false if it is not a number. A number out of range becomes
+// infinite or zero, which has the right order.
+func roundedNumber(field string) (float64, bool) {
 	rounded, err := strconv.ParseFloat(field, 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		return nil, false
-	}
-	exact, _, err := big.ParseFloat(field, 10, integerPrecision, big.ToNearestEven)
+	return rounded, err == nil || errors.Is(err, strconv.ErrRange)
+}
+
+// exactNumber returns field without the rounding. If its exponent is too large or too small for big.Float, it returns
+// rounded, the result of roundedNumber, which is infinite or zero then.
+func exactNumber(field string, rounded float64) *big.Float {
+	exact, _, err := big.ParseFloat(field, 10, exactPrecision, big.ToNearestEven)
 	if err != nil {
-		return big.NewFloat(rounded), true
+		return big.NewFloat(rounded)
 	}
-	return exact, true
+	return exact
 }
 
 // compareNumber returns the order of field, a JSON value, and value like cmp.Compare. It returns false if field is not a
 // number.
 func compareNumber(field string, value number) (int, bool) {
-	// A number out of range becomes infinite, which has the right order.
-	rounded, err := strconv.ParseFloat(field, 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
+	rounded, valid := roundedNumber(field)
+	if !valid {
 		return 0, false
 	}
 	comparison := cmp.Compare(rounded, value.rounded)
@@ -62,9 +64,5 @@ func compareNumber(field string, value number) (int, bool) {
 		return comparison, true
 	}
 	// Rounding can make different large integers equal, so they are compared again without it.
-	exact, _, err := big.ParseFloat(field, 10, integerPrecision, big.ToNearestEven)
-	if err != nil {
-		return 0, true // The exponent is too small for big.Float, so the field is zero for every purpose.
-	}
-	return exact.Cmp(value.exact), true
+	return exactNumber(field, rounded).Cmp(value.exact), true
 }

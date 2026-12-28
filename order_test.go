@@ -284,6 +284,20 @@ func TestAfterDecidesWhetherTextsAreTimes(t *testing.T) {
 	expectIDs(t, ascending, "a", "b")
 }
 
+func TestSubscriptionReturnsNewOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		messages := open(t, opendivdb.Config{}).Collection("Messages")
+		writeValues(t, messages, map[string]string{
+			"a": `"2024-05-01T10:00:00Z"`, "b": `"2024-05-01T10:00:00.5Z"`, "c": `"2024-05-01T10:00:01Z"`,
+		})
+		subscription := subscribe(t, messages.OrderBy("Value", opendivdb.Ascending).Limit(2))
+		expectResult(t, subscription, "a", "b")
+		// Now one text is not a time, so all are compared as text.
+		writeValues(t, messages, map[string]string{"c": `"later"`})
+		expectResult(t, subscription, "b", "a")
+	})
+}
+
 func TestSubscribeToLatest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		messages := open(t, opendivdb.Config{}).Collection("Messages")

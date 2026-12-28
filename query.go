@@ -25,8 +25,8 @@ type Query struct {
 // null in it, are left out. Those with the same value are sorted by ID, always ascending. The last call counts.
 //
 // Numbers are compared exactly, up to about 150 digits, and false comes before true. Texts are compared as times if all
-// of them are times in RFC 3339 format. If the documents have different types in the field, or an object or a list, the query returns
-// ErrInvalidFilter.
+// of them are times in RFC 3339 format. If the documents have different types in the field, or an object or a list, the
+// query returns ErrInvalidFilter.
 func (q *Query) OrderBy(field string, direction Direction) *Query {
 	changed := *q
 	changed.arrangement.order = &order{field: field, direction: direction}

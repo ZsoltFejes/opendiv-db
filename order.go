@@ -166,8 +166,8 @@ func sortableValue(field json.RawMessage) (any, bool) {
 	if flag, valid := parseField[bool](field); valid {
 		return flag, true
 	}
-	if exact, valid := exactNumber(string(field)); valid {
-		return exact, true
+	if rounded, valid := roundedNumber(string(field)); valid {
+		return exactNumber(string(field), rounded), true
 	}
 	return nil, false
 }
