@@ -9,8 +9,8 @@ import (
 	"slices"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/names"
 )
 
 const (

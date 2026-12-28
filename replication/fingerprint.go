@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // fingerprint tells two versions of a document in a collection apart. It is the same on both sides after a document was

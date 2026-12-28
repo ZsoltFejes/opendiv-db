@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/encryption"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
 )
 
 func TestNamedPipeIsNoDocument(t *testing.T) {

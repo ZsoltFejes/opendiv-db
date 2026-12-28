@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/names"
 )
 
 // Document is a stored value and what the database knows about it.

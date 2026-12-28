@@ -8,7 +8,7 @@ import (
 	"io"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // Each request is a POST to pathPrefix and the name of the request. The number is the version of the protocol. The body is one

@@ -13,7 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 var storedAt = time.Date(2020, time.February, 29, 12, 30, 15, 123456789, time.UTC)
@@ -349,7 +349,7 @@ func TestStoreRefusesIDThatChanges(t *testing.T) {
 	}
 }
 
-// Some systems lead from another name to the same file, for example Windows from "apple." to "apple".
+// A link leads from another name to the same file.
 func TestOtherNameOfTheSameFile(t *testing.T) {
 	folder := t.TempDir()
 	replica := openReplica(t, opendivdb.Config{Path: folder})

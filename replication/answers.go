@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // errUnknownSession reports that the server was started again since the backup connected, so that its numbers mean nothing now.

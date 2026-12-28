@@ -4,7 +4,7 @@ import (
 	"container/list"
 	"sync"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // changeLog numbers changes in their order. It has each document once, with the number of its latest change, and forgets the

@@ -11,7 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // changeOnDisk replaces the data "memory" of a document with "disk", so that a test can see where a document comes from.

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 )
 
 // folderGuard keeps a program from changing documents after its folder became a replica. That can only happen while the folder

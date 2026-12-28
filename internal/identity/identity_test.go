@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"testing"
 )
@@ -505,7 +504,7 @@ func TestRealFlushesAreUsed(t *testing.T) {
 	if err := file.flushFile(closed); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("flushing a closed file returned %v, want ErrClosed", err)
 	}
-	if err := file.flushFolder(filepath.Join(file.folder, "nothing")); runtime.GOOS != "windows" && !errors.Is(err, os.ErrNotExist) {
+	if err := file.flushFolder(filepath.Join(file.folder, "nothing")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("flushing a missing folder returned %v, want ErrNotExist", err)
 	}
 }

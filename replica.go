@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
 )
 
 // Replica is a database that only follows another one. Its documents change through its own methods and in no other way. It

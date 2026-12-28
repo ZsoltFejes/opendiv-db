@@ -17,7 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 func (n *network) backup(t testing.TB, config opendivdb.Config, key string) *Backup {

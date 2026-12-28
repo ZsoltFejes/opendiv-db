@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // mostNamed is how many documents that were not copied a Status names.

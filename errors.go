@@ -3,7 +3,7 @@ package opendivdb
 import (
 	"errors"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
 )
 
 var (

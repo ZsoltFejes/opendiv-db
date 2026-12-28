@@ -16,7 +16,7 @@ Every change to this project follows the SOLID principles and the Go standards (
 
 ## What this is
 
-A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v3`; the only `main` is the test program in `test/docker`) that stores JSON documents on disk: a collection is a folder, a document is one file, optionally encrypted. The package `replication` keeps a live backup of a database in a second program. `README.md` describes the public API and its behaviour.
+A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v4`; the only `main` is the test program in `test/docker`) for Linux and macOS that stores JSON documents on disk: a collection is a folder, a document is one file, optionally encrypted. The package `replication` keeps a live backup of a database in a second program. `README.md` describes the public API and its behaviour.
 
 ## Commands
 

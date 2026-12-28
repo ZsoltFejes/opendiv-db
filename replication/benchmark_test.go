@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // Both copies are on the same computer here, so with a backup it also does the work of that.

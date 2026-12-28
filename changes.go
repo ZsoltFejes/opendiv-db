@@ -3,7 +3,7 @@ package opendivdb
 import (
 	"sync"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/names"
 )
 
 // changeNotices tells listeners that a document of a collection was written or deleted.

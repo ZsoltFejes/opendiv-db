@@ -7,7 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/cache"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/cache"
 )
 
 func expectValue(t *testing.T, values *cache.Cache[int], key string, want int) {

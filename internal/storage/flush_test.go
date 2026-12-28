@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/encryption"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
 )
 
 func newFlushStore(t *testing.T, flushWrites bool) *Store {

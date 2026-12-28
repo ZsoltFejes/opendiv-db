@@ -3,7 +3,7 @@ package opendivdb
 import (
 	"strings"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/names"
 )
 
 func documentKey(collection, id string) string {

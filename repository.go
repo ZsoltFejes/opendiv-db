@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/cache"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/cache"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
 )
 
 const (
@@ -105,8 +105,8 @@ func (r *repository) read(collection, id string) (Document, error) {
 	return document, nil
 }
 
-// loadUncached reads a document from its file, whatever the cache has. It holds the lock while it does so, because Windows
-// refuses to replace or delete a file that is being read.
+// loadUncached reads a document from its file, whatever the cache has. It holds the lock while it does so, so that nothing
+// replaces the document in between.
 func (r *repository) loadUncached(collection, id string) (Document, error) {
 	lock := r.lockFor(documentKey(collection, id))
 	lock.Lock()
@@ -232,8 +232,8 @@ func (r *repository) occupant(document, current Document, loadErr error) (id str
 	if loadErr == nil {
 		return current.ID, current.ID != document.ID
 	}
-	// The names are not similar, but some systems lead from both to the same file, for example Windows from "apple." and
-	// "apple". Otherwise the file is a copy of another one and does not belong here.
+	// The names are not similar, but both can lead to the same file, for example through a link. Otherwise the file is a copy
+	// of another one and does not belong here.
 	var misnamed *misnamedError
 	if errors.As(loadErr, &misnamed) && r.store.SameFile(document.Collection, misnamed.id, document.ID) {
 		return misnamed.id, true

@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"strings"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // longestProblem is how much of the text of a problem is read.

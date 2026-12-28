@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"testing"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 func fruits(ids ...string) []opendivdb.Change {

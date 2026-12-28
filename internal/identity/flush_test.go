@@ -14,7 +14,7 @@ func TestFlushFolder(t *testing.T) {
 	if err := flushFolder(folder); err != nil {
 		t.Errorf("flushFolder: %v", err)
 	}
-	if err := flushFolder(filepath.Join(folder, "nothing")); runtime.GOOS != "windows" && !errors.Is(err, fs.ErrNotExist) {
+	if err := flushFolder(filepath.Join(folder, "nothing")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("flushFolder of a missing folder returned %v, want ErrNotExist", err)
 	}
 }

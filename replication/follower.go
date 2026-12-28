@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // follower is one call of Backup.Run. It does one thing at a time in the goroutine of that call.

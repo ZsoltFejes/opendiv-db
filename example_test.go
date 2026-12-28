@@ -6,7 +6,7 @@ import (
 	"log"
 	"os"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 func Example() {

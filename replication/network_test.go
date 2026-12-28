@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // network connects both sides in memory with real encryption, so that tests can run in a synctest bubble, where waiting takes

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 )
 
 // runLimit is the number of runs that a database remembers.

@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"testing"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 )
 
 func advance(t testing.TB, source *opendivdb.Source) opendivdb.Position {

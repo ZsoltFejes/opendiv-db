@@ -3,10 +3,10 @@
 A document database for use inside one Go program. A collection is a folder, and a document is one JSON file in it. Documents can be encrypted.
 
 ```
-go get github.com/ZsoltFejes/opendiv-db/v3
+go get github.com/ZsoltFejes/opendiv-db/v4
 ```
 
-It needs Go 1.26 or newer.
+It needs Go 1.27 or newer, and Linux or macOS.
 
 ## Usage
 
@@ -203,7 +203,6 @@ After that, `Open` opens it like any database, and it can have a backup itself. 
 - The server accepts 100 connections at a time, so that strangers cannot use up the files that the main program may open. They can still keep backups from connecting, so do not offer the port to the internet.
 - The main copy has a file `.opendivdb-identity` in its folder, by which the backup recognises it. Without the file, it is a different database.
 - The server needs to write a little to the drive before it sends documents, so a full drive can also stop the copying.
-- On Windows, a power failure just after the first backup connected can lead to `ErrSafetyStop` although nothing is wrong.
 - The top folder of a macOS volume cannot be used for a backup, because it has hidden folders. Use a folder inside it.
 
 ## Testing

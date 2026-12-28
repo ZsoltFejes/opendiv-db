@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/encryption"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
 )
 
 // Database gives access to the collections in one folder. It is safe for concurrent use. Only one Database may use a

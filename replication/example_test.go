@@ -8,8 +8,8 @@ import (
 	"syscall"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/replication"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/replication"
 )
 
 // The program with the main copy offers it to backups and uses the database as before.

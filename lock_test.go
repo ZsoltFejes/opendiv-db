@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
 )
 
 // callingCipher does not encrypt. It calls decrypting while a document is read.
@@ -19,7 +19,7 @@ func (c callingCipher) Decrypt(stored []byte) ([]byte, error) {
 	return stored, nil
 }
 
-// Windows refuses to replace or delete a file while it is read, so a write has to wait.
+// A write has to wait while a document is read.
 func TestReadingForBackupHoldsTheLock(t *testing.T) {
 	var documents *repository
 	reads, unlocked := 0, 0

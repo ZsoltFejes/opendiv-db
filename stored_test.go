@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // fileNames collects what All or AllAfter returns: the names of the files, those of unreadable ones with a question mark.

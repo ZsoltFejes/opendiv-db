@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"syscall"
 	"time"
@@ -358,12 +357,9 @@ func describe(action, name string, err error) error {
 // refusesName reports whether err says that the disk cannot have a file with this name: it is too long, not valid UTF-8, or
 // has a character that the disk does not allow.
 func refusesName(err error) bool {
-	const windowsInvalidName = syscall.Errno(123)
 	switch {
 	case errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.EILSEQ):
 		return true
-	case runtime.GOOS == "windows":
-		return errors.Is(err, windowsInvalidName)
 	case !errors.Is(err, syscall.EINVAL):
 		return false
 	}
