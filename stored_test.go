@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
 )
@@ -53,13 +52,6 @@ func openSource(t testing.TB, database *opendivdb.Database) *opendivdb.Source {
 		t.Fatalf("Source: %v", err)
 	}
 	return source
-}
-
-func expectMarked(t testing.TB, source *opendivdb.Source, collection string, want bool) {
-	t.Helper()
-	if marked, err := source.MarkCollection(collection); err != nil || marked != want {
-		t.Fatalf("MarkCollection(%s) returned %t, %v, want %t", collection, marked, err, want)
-	}
 }
 
 func expectStored(t testing.TB, collection *opendivdb.Collection, fileName string, want error) {
@@ -145,47 +137,11 @@ func TestStoredTellsReasonsApart(t *testing.T) {
 	fruits := database.Collection("Fruits")
 	write(t, fruits, "apple", 1)
 	writeFile(t, "damaged", folder, "Fruits", "banana")
-	expectStored(t, fruits, "nothing", opendivdb.ErrNotFound) // Without marks, there is no other way to see it.
-	source := openSource(t, database)
-	expectMarked(t, source, "Fruits", true)
 	expectStored(t, fruits, "apple", nil)
 	expectStored(t, fruits, "banana", opendivdb.ErrUnreadable)
 	expectStored(t, fruits, "nothing", opendivdb.ErrNotFound)
 	expectStored(t, fruits, "..", opendivdb.ErrInvalidName)
 	expectStored(t, database.Collection("Vegetables"), "leek", opendivdb.ErrNotFound)
-
-	path, elsewhere := filepath.Join(folder, "Fruits"), filepath.Join(t.TempDir(), "Fruits")
-	unavailable := func(situation string) {
-		t.Helper()
-		expectStored(t, fruits, "apple", opendivdb.ErrUnavailable)
-		if err := source.CheckCollection("Fruits"); !errors.Is(err, opendivdb.ErrUnavailable) {
-			t.Errorf("%s: CheckCollection returned %v, want ErrUnavailable", situation, err)
-		}
-		states, err := database.Collections()
-		if err != nil || len(states) != 1 || states[0].Name != "Fruits" || !errors.Is(states[0].Err, opendivdb.ErrUnavailable) {
-			t.Errorf("%s: Collections returned %v, %v", situation, states, err)
-		}
-	}
-	rename(t, path, elsewhere)
-	unavailable("the folder is gone")
-	if err := os.Mkdir(path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	unavailable("the folder is empty")
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	link(t, filepath.Join(elsewhere, "nothing"), path)
-	unavailable("the link leads nowhere")
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	link(t, elsewhere, path)
-	expectStored(t, fruits, "apple", nil)
-	expectStored(t, fruits, "nothing", opendivdb.ErrNotFound)
-	if err := source.CheckCollection("Fruits"); err != nil {
-		t.Errorf("CheckCollection with the folder back: %v", err)
-	}
 }
 
 func TestCollections(t *testing.T) {
@@ -232,105 +188,6 @@ func TestFolderWithoutPermission(t *testing.T) {
 	}
 }
 
-// A program that writes while the volume of a collection is missing creates a new folder in its place.
-func TestMarkIsNeverReplaced(t *testing.T) {
-	folder := t.TempDir()
-	config := opendivdb.Config{Path: folder}
-	database := open(t, config)
-	fruits := database.Collection("Fruits")
-	write(t, fruits, "apple", 1)
-	source := openSource(t, database)
-	expectMarked(t, source, "Fruits", true)
-	path, elsewhere := filepath.Join(folder, "Fruits"), filepath.Join(t.TempDir(), "Fruits")
-	rename(t, path, elsewhere)
-	write(t, fruits, "pear", 1)
-	expectMarked(t, source, "Fruits", true)
-	expectStored(t, fruits, "pear", nil)
-	expectStored(t, fruits, "apple", opendivdb.ErrUnavailable)
-
-	reopened := open(t, config)
-	expectMarked(t, openSource(t, reopened), "Fruits", true)
-	expectStored(t, reopened.Collection("Fruits"), "apple", opendivdb.ErrUnavailable)
-
-	rename(t, path, elsewhere+" of the missing volume")
-	rename(t, elsewhere, path)
-	expectStored(t, fruits, "apple", nil)
-	expectStored(t, fruits, "pear", opendivdb.ErrNotFound)
-}
-
-// Open removes old files that interrupted writes left behind, and so do earlier versions of the library.
-func TestMarkSurvivesOpen(t *testing.T) {
-	folder := t.TempDir()
-	config := opendivdb.Config{Path: folder}
-	database := open(t, config)
-	write(t, database.Collection("Fruits"), "apple", 1)
-	expectMarked(t, openSource(t, database), "Fruits", true)
-	old := time.Now().Add(-2 * time.Hour)
-	for path := range contents(t, folder) {
-		if err := os.Chtimes(path, old, old); err != nil {
-			t.Fatal(err)
-		}
-	}
-	reopened := open(t, config)
-	if err := openSource(t, reopened).CheckCollection("Fruits"); err != nil {
-		t.Errorf("CheckCollection after opening again: %v", err)
-	}
-}
-
-func TestEmptyCollectionGetsNoMark(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	source := openSource(t, database)
-	writeFile(t, "of the operating system", folder, "Fruits", ".DS_Store")
-	before := contents(t, folder)
-	expectMarked(t, source, "Fruits", false)
-	expectMarked(t, source, "Vegetables", false)
-	expectUnchanged(t, folder, before)
-	write(t, database.Collection("Fruits"), ".hidden", 1)
-	expectMarked(t, source, "Fruits", true)
-	if _, err := source.MarkCollection(".."); !errors.Is(err, opendivdb.ErrInvalidName) {
-		t.Errorf("MarkCollection(..) returned %v, want ErrInvalidName", err)
-	}
-}
-
-func TestMarkThatCannotBeWrittenIsNotRecorded(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	source := openSource(t, database)
-	write(t, database.Collection("Fruits"), "apple", 1)
-	inTheWay := filepath.Join(folder, "Fruits", ".opendivdb", "mark")
-	writeFile(t, "", inTheWay)
-	if marked, err := source.MarkCollection("Fruits"); err == nil || marked {
-		t.Errorf("MarkCollection returned %t, %v, want an error", marked, err)
-	}
-	expectStored(t, database.Collection("Fruits"), "nothing", opendivdb.ErrNotFound)
-	if err := os.Remove(inTheWay); err != nil {
-		t.Fatal(err)
-	}
-	expectMarked(t, source, "Fruits", true)
-}
-
-func TestTwoSpellingsShareMark(t *testing.T) {
-	folder := t.TempDir()
-	if !ignoresCase(t, folder) {
-		t.Skip("this disk does not ignore case")
-	}
-	database := open(t, opendivdb.Config{Path: folder})
-	source := openSource(t, database)
-	write(t, database.Collection("Fruits"), "apple", 1)
-	for _, collection := range []string{"Fruits", "fruits"} {
-		expectMarked(t, source, collection, true)
-	}
-	for _, collection := range []string{"Fruits", "fruits"} {
-		if err := source.CheckCollection(collection); err != nil {
-			t.Errorf("CheckCollection(%s): %v", collection, err)
-		}
-	}
-	if states, err := database.Collections(); err != nil || len(states) != 1 || states[0].Name != "Fruits" {
-		t.Errorf("Collections returned %v, %v, want the folder once", states, err)
-	}
-}
-
 func TestSource(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir()}
 	database := open(t, config)
@@ -361,89 +218,6 @@ func TestSourceOfOtherFolders(t *testing.T) {
 	writeFile(t, "damaged", damaged.Path, identityFile)
 	if _, err := open(t, damaged).Source(); !errors.Is(err, opendivdb.ErrIdentity) {
 		t.Errorf("Source with a damaged identity file returned %v, want ErrIdentity", err)
-	}
-}
-
-// The marks count as soon as the database is open, whether or not somebody copies it.
-func TestMarksCountWithoutSource(t *testing.T) {
-	folder := t.TempDir()
-	config := opendivdb.Config{Path: folder}
-	database := open(t, config)
-	write(t, database.Collection("Fruits"), "apple", 1)
-	expectMarked(t, openSource(t, database), "Fruits", true)
-	rename(t, filepath.Join(folder, "Fruits"), filepath.Join(t.TempDir(), "Fruits"))
-	expectStored(t, open(t, config).Collection("Fruits"), "apple", opendivdb.ErrUnavailable)
-}
-
-func TestFolderOfAnotherCollection(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	source := openSource(t, database)
-	for _, collection := range []string{"Fruits", "Vegetables"} {
-		write(t, database.Collection(collection), "apple", 1)
-		expectMarked(t, source, collection, true)
-	}
-	fruits, vegetables, between := filepath.Join(folder, "Fruits"), filepath.Join(folder, "Vegetables"), filepath.Join(t.TempDir(), "between")
-	rename(t, fruits, between)
-	rename(t, vegetables, fruits)
-	rename(t, between, vegetables)
-	for _, collection := range []string{"Fruits", "Vegetables"} {
-		expectStored(t, database.Collection(collection), "pear", opendivdb.ErrUnavailable)
-	}
-}
-
-func TestDocumentBehindBrokenLink(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	fruits := database.Collection("Fruits")
-	write(t, fruits, "apple", 1)
-	expectMarked(t, openSource(t, database), "Fruits", true)
-	link(t, filepath.Join(folder, "nothing"), filepath.Join(folder, "Fruits", "pear"))
-	expectStored(t, fruits, "pear", opendivdb.ErrUnreadable)
-	expectStored(t, fruits, "cherry", opendivdb.ErrNotFound)
-}
-
-func TestUnmarkedCollectionThatCannotBeRead(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	source := openSource(t, database)
-	link(t, filepath.Join(folder, "nothing"), filepath.Join(folder, "Fruits"))
-	expectStored(t, database.Collection("Fruits"), "apple", opendivdb.ErrUnavailable)
-	if err := source.CheckCollection("Fruits"); !errors.Is(err, opendivdb.ErrUnavailable) {
-		t.Errorf("CheckCollection returned %v, want ErrUnavailable", err)
-	}
-}
-
-// Folders such as .git are listed as collections, but they are none.
-func TestFolderOfAnotherProgramGetsNoMark(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	source := openSource(t, database)
-	writeFile(t, "ref: refs/heads/main", folder, ".git", "HEAD")
-	expectMarked(t, source, ".git", false)
-	write(t, database.Collection(".hidden"), "apple", 1)
-	expectMarked(t, source, ".hidden", true)
-}
-
-func TestCollectionsAreSorted(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	source := openSource(t, database)
-	for _, collection := range []string{"Berries", "Fruits", "Vegetables"} {
-		write(t, database.Collection(collection), "apple", 1)
-		expectMarked(t, source, collection, true)
-	}
-	rename(t, filepath.Join(folder, "Berries"), filepath.Join(t.TempDir(), "Berries"))
-	states, err := database.Collections()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, state := range states {
-		names = append(names, state.Name)
-	}
-	if !slices.Equal(names, []string{"Berries", "Fruits", "Vegetables"}) {
-		t.Errorf("Collections returned %v", names)
 	}
 }
 

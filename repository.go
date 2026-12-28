@@ -25,7 +25,6 @@ type repository struct {
 	store     *storage.Store
 	documents *cache.Cache[Document]
 	changes   *changeNotices
-	marks     *collectionMarks
 	locks     [lockCount]sync.Mutex
 	lockSeed  maphash.Seed
 	// mayChange returns an error if write and delete must not touch a collection.
@@ -37,7 +36,6 @@ func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Durat
 		store:     store,
 		documents: cache.New[Document](cacheLimit, cacheTimeout),
 		changes:   newChangeNotices(),
-		marks:     newCollectionMarks(store),
 		lockSeed:  maphash.MakeSeed(),
 		mayChange: mayChange,
 	}
@@ -319,20 +317,6 @@ func (r *repository) list(collection string, ended func() error) ([]Document, er
 // document: it was deleted since, or the file belongs to somebody else.
 func isNoDocument(fileName string, err error) bool {
 	return errors.Is(err, ErrNotFound) || mayBeOtherFile(fileName) && errors.Is(err, ErrUnreadable)
-}
-
-func (r *repository) hasDocuments(collection string) (bool, error) {
-	names, err := r.store.IDs(collection)
-	if err != nil {
-		return false, err
-	}
-	return slices.ContainsFunc(names, func(name string) bool {
-		if !mayBeOtherFile(collection) && !mayBeOtherFile(name) {
-			return true
-		}
-		_, err := r.loadUncached(collection, name)
-		return err == nil
-	}), nil
 }
 
 // listen returns ErrInvalidName if no collection can have this name. See changeNotices for the results.

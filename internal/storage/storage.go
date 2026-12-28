@@ -13,8 +13,6 @@ import (
 	"runtime"
 	"syscall"
 	"time"
-
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/drive"
 )
 
 const (
@@ -48,9 +46,6 @@ type Store struct {
 	cipher    Cipher
 	// flush makes sure that the content of a file is on the drive, or does nothing.
 	flush func(file *os.File) error
-	// flushMark and flushFolder do the same for marks, whatever the setting for documents is.
-	flushMark   func(file *os.File) error
-	flushFolder func(folder string) error
 }
 
 // New returns a Store for directory and creates the folder if it does not exist. It also removes what interrupted writes
@@ -66,11 +61,9 @@ func New(directory string, cipher Cipher, flushWrites bool) (*Store, error) {
 		return nil, fmt.Errorf("creating database folder: %w", err)
 	}
 	store := &Store{
-		directory:   absolute,
-		cipher:      cipher,
-		flush:       func(*os.File) error { return nil },
-		flushMark:   (*os.File).Sync,
-		flushFolder: drive.FlushFolder,
+		directory: absolute,
+		cipher:    cipher,
+		flush:     func(*os.File) error { return nil },
 	}
 	if flushWrites {
 		store.flush = (*os.File).Sync
@@ -215,15 +208,6 @@ func (s *Store) HasNoFolder(collection string) bool {
 	return err == nil && !info.IsDir()
 }
 
-// LeadsNowhere reports whether the file of a document is a link to something that is missing.
-func (s *Store) LeadsNowhere(collection, id string) bool {
-	if _, err := s.stat(collection, id); !isMissing(err) {
-		return false
-	}
-	link, err := os.Lstat(filepath.Join(s.directory, collection, id))
-	return err == nil && link.Mode()&fs.ModeSymlink != 0
-}
-
 func (s *Store) stat(collection, id string) (fs.FileInfo, error) {
 	path, err := s.documentPath(collection, id)
 	if err != nil {
@@ -283,24 +267,16 @@ func (s *Store) Folders() ([]Folder, error) {
 		if entry.Type().IsRegular() || CheckCollection(entry.Name()) != nil {
 			continue
 		}
-		if info, err := os.Stat(filepath.Join(s.directory, entry.Name())); err == nil && !info.IsDir() {
+		path := filepath.Join(s.directory, entry.Name())
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
 			continue
 		}
-		folders = append(folders, Folder{Name: entry.Name(), Err: s.CheckFolder(entry.Name())})
+		folders = append(folders, Folder{Name: entry.Name(), Err: tryListing(path)})
 	}
 	return folders, nil
 }
 
-// CheckFolder returns an error if the folder of a collection is there but cannot be read, or if it is a link that leads
-// nowhere. A missing folder is not an error.
-func (s *Store) CheckFolder(collection string) error {
-	if err := CheckCollection(collection); err != nil {
-		return err
-	}
-	path := filepath.Join(s.directory, collection)
-	if _, err := os.Lstat(path); isMissing(err) {
-		return nil
-	}
+func tryListing(path string) error {
 	folder, err := os.Open(path)
 	if err != nil {
 		return err

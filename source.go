@@ -22,10 +22,9 @@ type Position struct {
 
 // Source is what a program needs to know about a database to copy it to a replica. It is safe for concurrent use.
 type Source struct {
-	repository *repository
-	identity   *identity.File
+	identity *identity.File
 
-	// mutex is held while a collection is marked or the position changes.
+	// mutex is held while the position changes.
 	mutex sync.Mutex
 	// run is the ID of the run of this Source. It is empty before the first call of Advance.
 	run string
@@ -49,8 +48,7 @@ func (d *Database) Source() (*Source, error) {
 	if file.State().Role != identity.Main {
 		return nil, fmt.Errorf("copying database: %w: %s", ErrReplica, d.folder)
 	}
-	d.repository.marks.load(file)
-	d.source = &Source{repository: d.repository, identity: file}
+	d.source = &Source{identity: file}
 	return d.source, nil
 }
 
@@ -60,7 +58,7 @@ func (s *Source) ID() string {
 }
 
 // Check returns ErrIdentity if the folder is no longer the one that was opened, for example because its volume was
-// disconnected. It does not look at the collections, see CheckCollection.
+// disconnected.
 func (s *Source) Check() error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -72,32 +70,9 @@ func (s *Source) Check() error {
 func (s *Source) check() error {
 	err := s.identity.Check()
 	if errors.Is(err, identity.ErrReplaced) {
-		if err = s.identity.Reload(); err == nil {
-			s.repository.marks.load(s.identity)
-		}
+		err = s.identity.Reload()
 	}
 	return identityError(err)
-}
-
-// MarkCollection puts a mark into the folder of a collection that has documents, unless one is already recorded for it. It
-// reports whether the collection has a recorded mark now. From then on, a missing document of the collection counts as
-// deleted only if the folder still has the mark.
-func (s *Source) MarkCollection(name string) (marked bool, err error) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	if _, recorded := s.repository.marks.of(name); recorded {
-		return true, nil
-	}
-	if err := s.check(); err != nil {
-		return false, err
-	}
-	return s.repository.marks.put(name, s.identity, func() (bool, error) { return s.repository.hasDocuments(name) })
-}
-
-// CheckCollection returns ErrUnavailable if the folder of the collection does not have the recorded mark, for example because
-// the volume of a linked collection is not connected, or if the folder is there but cannot be read.
-func (s *Source) CheckCollection(name string) error {
-	return s.repository.marks.check(name)
 }
 
 // Advance returns a new position, which is on the drive before Advance returns. Whoever sends documents to a replica must read

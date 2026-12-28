@@ -8,7 +8,6 @@ import (
 	"sync"
 
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/encryption"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
 )
 
@@ -40,10 +39,6 @@ func Open(config Config) (*Database, error) {
 	database, err := newDatabase(config, guard.mayChange)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
-	}
-	// Without the file or with a damaged one, there are no marks. Source returns the error if it is needed.
-	if file, err := identity.Load(config.Path); err == nil {
-		database.repository.marks.load(file)
 	}
 	return database, nil
 }

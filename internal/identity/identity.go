@@ -10,14 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"syscall"
-
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/drive"
 )
 
 // FileName is the name of the file in the folder of a database.
@@ -71,13 +68,10 @@ type State struct {
 	Source string
 	// Runs are the runs of a main copy from first to last, or the last run that a backup heard of.
 	Runs []Run
-	// Marks are the marks that a main copy put into the folders of its collections, by the names of the folders.
-	Marks map[string]string
 }
 
 func (s State) clone() State {
 	s.Runs = slices.Clone(s.Runs)
-	s.Marks = maps.Clone(s.Marks)
 	return s
 }
 
@@ -100,7 +94,7 @@ type File struct {
 }
 
 func newFile(folder string) *File {
-	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: drive.FlushFolder}
+	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: flushFolder}
 }
 
 // Create writes the file for a folder that has none.
@@ -152,11 +146,6 @@ func (f *File) Reload() error {
 func (s State) follows(earlier State) bool {
 	if s.ID != earlier.ID || s.Role != earlier.Role {
 		return false
-	}
-	for collection, mark := range earlier.Marks {
-		if s.Marks[collection] != mark {
-			return false
-		}
 	}
 	return len(earlier.Runs) == 0 || slices.ContainsFunc(s.Runs, func(run Run) bool {
 		last := earlier.Runs[len(earlier.Runs)-1]
@@ -343,7 +332,7 @@ func isMissing(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
-// body is what follows the checksum. It is not JSON, because JSON cannot hold file names that are not valid UTF-8.
+// body is what follows the checksum.
 type body struct {
 	Version int
 	State   State

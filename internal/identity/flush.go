@@ -1,5 +1,4 @@
-// Package drive makes sure that changes to folders are on the drive.
-package drive
+package identity
 
 import (
 	"errors"
@@ -8,9 +7,9 @@ import (
 	"syscall"
 )
 
-// FlushFolder waits until the names in a folder are on the drive, so that a power failure cannot undo creating or renaming a
+// flushFolder waits until the names in a folder are on the drive, so that a power failure cannot undo creating or renaming a
 // file in it. It does nothing where folders cannot be flushed: on Windows and with some file systems.
-func FlushFolder(folder string) error {
+func flushFolder(folder string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}

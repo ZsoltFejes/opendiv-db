@@ -12,10 +12,9 @@ import (
 )
 
 var mainState = State{
-	ID:    "main copy",
-	Role:  Main,
-	Runs:  []Run{{ID: "first", Count: 12}, {ID: "second", Count: 6}},
-	Marks: map[string]string{"Fruits": "a mark", "\xff": "a name that is not valid UTF-8"},
+	ID:   "main copy",
+	Role: Main,
+	Runs: []Run{{ID: "first", Count: 12}, {ID: "second", Count: 6}},
 }
 
 func create(t *testing.T, folder string, state State) *File {
@@ -63,7 +62,7 @@ func loadedCount(t *testing.T, folder string) uint64 {
 func TestStateSurvivesReload(t *testing.T) {
 	folder := t.TempDir()
 	file := create(t, folder, mainState)
-	if err := file.Change(func(state *State) { state.Marks["Vegetables"] = "another mark" }); err != nil {
+	if err := file.Change(func(state *State) { state.Source = "another main copy" }); err != nil {
 		t.Fatalf("Change: %v", err)
 	}
 	setCount(t, file, 7)
@@ -72,7 +71,7 @@ func TestStateSurvivesReload(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	want := mainState.clone()
-	want.Marks["Vegetables"] = "another mark"
+	want.Source = "another main copy"
 	want.Runs[1].Count = 7
 	if got := loaded.State(); !reflect.DeepEqual(got, want) {
 		t.Errorf("Load returned %+v, want %+v", got, want)
@@ -85,7 +84,7 @@ func TestStateSurvivesReload(t *testing.T) {
 func TestStateIsACopy(t *testing.T) {
 	file := create(t, t.TempDir(), mainState)
 	state := file.State()
-	state.Marks["Fruits"] = "changed"
+	state.Runs[0].ID = "changed"
 	state.Runs[0].Count = 99
 	if got := file.State(); !reflect.DeepEqual(got, mainState) {
 		t.Errorf("changing the returned state changed the file to %+v", got)
@@ -441,7 +440,6 @@ func TestReload(t *testing.T) {
 	setCount(t, first, 9)
 	if err := first.Change(func(state *State) {
 		state.Runs = append(state.Runs, Run{ID: "third", Count: 1})
-		state.Marks["Herbs"] = "a new mark"
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -455,12 +453,10 @@ func TestReload(t *testing.T) {
 
 	current := readContent(t, path)
 	for name, change := range map[string]func(state *State){
-		"another ID":     func(state *State) { state.ID = "another" },
-		"another role":   func(state *State) { state.Role = Backup },
-		"a missing run":  func(state *State) { state.Runs = state.Runs[:2] },
-		"a lower count":  func(state *State) { state.Runs[2].Count = 1 },
-		"a missing mark": func(state *State) { delete(state.Marks, "Fruits") },
-		"another mark":   func(state *State) { state.Marks["Fruits"] = "changed" },
+		"another ID":    func(state *State) { state.ID = "another" },
+		"another role":  func(state *State) { state.Role = Backup },
+		"a missing run": func(state *State) { state.Runs = state.Runs[:2] },
+		"a lower count": func(state *State) { state.Runs[2].Count = 1 },
 	} {
 		state := second.State()
 		change(&state)
