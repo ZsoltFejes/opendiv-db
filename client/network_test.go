@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -118,6 +119,61 @@ func (s *setup) serveForeign(t testing.TB, handler http.HandlerFunc, change func
 		}
 	})
 	t.Cleanup(s.stop)
+}
+
+// acceptOnly starts a server that accepts connections and says nothing.
+func (s *setup) acceptOnly(t testing.TB) {
+	listener := s.Listen()
+	go func() {
+		for {
+			if _, err := listener.Accept(); err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { listener.Close() })
+}
+
+// refuseRequests starts a server that answers every request with the HTTP/2 error for one that it has not looked at.
+func (s *setup) refuseRequests(t testing.TB) (refused *atomic.Int32) {
+	refused = new(atomic.Int32)
+	listener := s.Listen()
+	config := &tls.Config{Certificates: []tls.Certificate{s.certificate}, NextProtos: []string{"h2"}}
+	go func() {
+		for {
+			plain, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go refuse(tls.Server(plain, config), refused)
+		}
+	}()
+	t.Cleanup(func() { listener.Close() })
+	return refused
+}
+
+func refuse(connection net.Conn, refused *atomic.Int32) {
+	defer connection.Close()
+	const headers, reset, settings, headerLength, refusedStream = 1, 3, 4, 9, 7
+	if _, err := io.CopyN(io.Discard, connection, int64(len("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))); err != nil {
+		return
+	}
+	_, _ = connection.Write([]byte{0, 0, 0, settings, 0, 0, 0, 0, 0})
+	for {
+		header := make([]byte, headerLength)
+		if _, err := io.ReadFull(connection, header); err != nil {
+			return
+		}
+		length := int64(header[0])<<16 | int64(header[1])<<8 | int64(header[2])
+		if _, err := io.CopyN(io.Discard, connection, length); err != nil {
+			return
+		}
+		if header[3] == headers {
+			refused.Add(1)
+			answer := append([]byte{0, 0, 4, reset, 0}, header[5:]...) // The end of the header says which request it is.
+			_, _ = connection.Write(append(answer, 0, 0, 0, refusedStream))
+		}
+	}
 }
 
 // open connects without sending anything yet.

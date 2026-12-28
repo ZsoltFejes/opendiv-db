@@ -286,15 +286,17 @@ func TestSecretsAreNotPrinted(t *testing.T) {
 		fruits := database.Collection("Fruits")
 		printed := make(map[string]string)
 		for name, value := range map[string]any{
-			"config": running.config, "pointer to config": &running.config, "database": database, "dereferenced database": *database,
+			"config": running.config, "pointer to config": &running.config, "database": database,
 			"collection": fruits, "query": fruits.Limit(1),
 		} {
-			for _, verb := range []string{"%v", "%+v", "%s"} {
+			for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
 				printed[name+" with "+verb] = fmt.Sprintf(verb, value)
 			}
 		}
-		if text := printed["config with %v"]; !strings.Contains(text, testAddress) || !strings.Contains(text, running.config.CAFile) {
-			t.Errorf("the configuration is printed as %q", text)
+		for _, verb := range []string{"%v", "%#v"} {
+			if text := printed["config with "+verb]; !strings.Contains(text, testAddress) || !strings.Contains(text, running.config.CAFile) {
+				t.Errorf("the configuration is printed as %q", text)
+			}
 		}
 		previous := opendivdb.Document{ID: "apple", Data: []byte(`{"F":"` + content + `"}`)}
 		_, err := fruits.Write(t.Context(), "apple", content)

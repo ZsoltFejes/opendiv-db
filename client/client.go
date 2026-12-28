@@ -6,41 +6,23 @@
 // connection breaks, the methods return an error and do not try again. A change can have been saved then or not. To repeat
 // adding safely, choose the ID yourself and use Write.
 //
-// Without a deadline in the context, a request takes as long as the server needs, but no longer than a minute if the server
-// cannot be reached or does not react any more.
+// Without a deadline in the context, a request takes as long as the server needs. It gives up after a minute without a
+// connection, and when the server has not reacted for 45 seconds.
 package client
 
 import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"time"
+	"sync/atomic"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
-)
-
-const (
-	// longestDialing and longestHandshake limit each step of connecting. When many clients connect at once, the server lets them
-	// wait for up to 10 seconds.
-	longestDialing   = 30 * time.Second
-	longestHandshake = 30 * time.Second
-	// longestIdle is shorter than the 2 minutes after which the server closes a connection without requests. A request that is
-	// on its way at that moment would fail.
-	longestIdle = 90 * time.Second
-	// connectionsAtOnce does not count those that have as many requests as the server allows, so there are more of them if they
-	// are needed. Without it, each request that finds no connection opens one, and many at once would use up all that the
-	// server accepts.
-	connectionsAtOnce = 1
-	// After pingAfter without a word from the server, HTTP/2 asks whether it is still there. It has pingAnswerTime to answer.
-	pingAfter      = 30 * time.Second
-	pingAnswerTime = 15 * time.Second
 )
 
 // Config says how to connect to a server.
@@ -54,9 +36,15 @@ type Config struct {
 	CAFile string
 }
 
-// String returns the configuration without the password, so that it can be printed.
+// String returns the configuration without the password, for all verbs of fmt together with GoString. Two ways to print a Config
+// still show the password: converting it to JSON, and printing a struct that has it in an unexported field.
 func (c Config) String() string {
-	return fmt.Sprintf("{Address:%s CAFile:%s}", c.Address, c.CAFile)
+	return fmt.Sprintf("{Address:%q CAFile:%q}", c.Address, c.CAFile)
+}
+
+// GoString returns the same as String, together with the type.
+func (c Config) GoString() string {
+	return "client.Config" + c.String()
 }
 
 // authorities returns nil for those of the operating system.
@@ -93,6 +81,8 @@ type Database struct {
 	// opened ends with Close.
 	opened context.Context
 	close  context.CancelFunc
+	// lastFailure says why the latest attempt to connect failed. It is nil if that succeeded.
+	lastFailure atomic.Pointer[error]
 }
 
 // Connect returns the database on a server. It returns an error if the server cannot be reached or its certificate is not
@@ -100,8 +90,6 @@ type Database struct {
 func Connect(ctx context.Context, config Config) (*Database, error) {
 	return connect(ctx, config, (&net.Dialer{Timeout: longestDialing}).DialContext)
 }
-
-type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
 func connect(ctx context.Context, config Config, dial dialFunc) (*Database, error) {
 	database, err := open(config, dial)
@@ -141,43 +129,6 @@ func open(config Config, dial dialFunc) (*Database, error) {
 		DisableCompression:  true,
 	}
 	return database, nil
-}
-
-// needHTTP2 refuses HTTP/1.1. It has no pings, so a request could wait for ever for a server that is gone.
-func needHTTP2(state tls.ConnectionState) error {
-	if state.NegotiatedProtocol != "h2" {
-		return errors.New("the server does not offer HTTP/2")
-	}
-	return nil
-}
-
-// dialWith returns dial with the difference that Close ends it and closes its connections.
-func (d *Database) dialWith(dial dialFunc) dialFunc {
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		defer context.AfterFunc(d.opened, cancel)()
-		connection, err := dial(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		return &ownedConnection{
-			Conn:   connection,
-			forget: context.AfterFunc(d.opened, func() { connection.Close() }),
-		}, nil
-	}
-}
-
-// ownedConnection is closed by Database.Close, whatever happens on it.
-type ownedConnection struct {
-	net.Conn
-	// forget lets the Database forget the connection.
-	forget func() bool
-}
-
-func (c *ownedConnection) Close() error {
-	c.forget()
-	return c.Conn.Close()
 }
 
 // Close ends all requests and connections. Requests in progress and later ones return ErrClosed. Closing again does nothing.

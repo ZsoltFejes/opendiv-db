@@ -227,6 +227,162 @@ func TestHandshakeHasLimit(t *testing.T) {
 	})
 }
 
+// Go tries to connect for one request after the other, so the last one could wait for a very long time.
+func TestManyRequestsWithoutConnection(t *testing.T) {
+	const count = 100
+	for name, test := range map[string]struct {
+		dial   func(t *testing.T, running *setup) dialFunc
+		reason string
+	}{
+		"unreachable": {func(*testing.T, *setup) dialFunc {
+			return func(ctx context.Context, _, _ string) (net.Conn, error) {
+				select {
+				case <-time.After(longestDialing):
+					// The error of net.Dialer also is a context.DeadlineExceeded.
+					return nil, fmt.Errorf("dial tcp: i/o timeout%w", hidden{context.DeadlineExceeded})
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}, "i/o timeout"},
+		"silent handshake": {func(t *testing.T, running *setup) dialFunc {
+			running.acceptOnly(t)
+			return running.Dial
+		}, "TLS handshake timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				running := newSetup(t)
+				database, err := open(running.config, test.dial(t, running))
+				if err != nil {
+					t.Fatal(err)
+				}
+				started, ended := time.Now(), make(chan error)
+				for range count {
+					go func() {
+						_, err := database.Collection("Fruits").Add(context.Background(), 1)
+						ended <- err
+					}()
+				}
+				unreachable := 0
+				for range count {
+					err := <-ended
+					if err == nil || !strings.Contains(err.Error(), test.reason) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+						t.Errorf("Add returned %v", err)
+					}
+					if errors.Is(err, errUnreachable) {
+						unreachable++
+					}
+				}
+				if took := time.Since(started); took > time.Minute || unreachable < count-2 {
+					t.Errorf("after %v, %d requests said that the server cannot be reached", took, unreachable)
+				}
+
+				// The own context of a request still counts.
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				if _, err := database.Collections(ctx); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errUnreachable) {
+					t.Errorf("with a deadline, Collections returned %v", err)
+				}
+				database.Close()
+			})
+		})
+	}
+}
+
+// The first connection has room for only one request, and there is no other one.
+func TestWaitingForRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := foreign(t, func(_ http.ResponseWriter, request *http.Request) { <-request.Context().Done() }, func(web *http.Server) {
+			web.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 1}
+		})
+		database := running.open(t)
+		first := make(chan error, 1)
+		go func() { first <- database.ping(context.Background()) }()
+		synctest.Wait()
+		running.acceptOnly(t)
+		started, ended := time.Now(), make(chan error)
+		for range 20 {
+			go func() { ended <- database.ping(context.Background()) }()
+		}
+		for range 20 {
+			if err := <-ended; err == nil || time.Since(started) > time.Minute {
+				t.Errorf("a request without room ended with %v after %v", err, time.Since(started))
+			}
+		}
+		select {
+		case err := <-first:
+			t.Errorf("the request with a connection ended with %v", err)
+		default:
+		}
+		database.Close()
+		<-first
+	})
+}
+
+// Each connection comes late and has room for only 100 requests, so the others wait for the next one.
+func TestWaitingWhileOthersGetConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := foreign(t, func(_ http.ResponseWriter, request *http.Request) { <-request.Context().Done() }, func(web *http.Server) {
+			web.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 100}
+		})
+		database, err := open(running.config, func(ctx context.Context, network, address string) (net.Conn, error) {
+			time.Sleep(25 * time.Second)
+			return running.Dial(ctx, network, address)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const count = 1000
+		ended := make(chan error, count)
+		for range count {
+			go func() { ended <- database.ping(context.Background()) }()
+		}
+		time.Sleep(longestWait + time.Second)
+		if len(ended) != count-200 {
+			t.Errorf("%d requests have ended, want all but the 200 with a connection", len(ended))
+		}
+		database.Close()
+		for range count {
+			if err := <-ended; !errors.Is(err, errUnreachable) && !errors.Is(err, ErrClosed) {
+				t.Errorf("a request ended with %v", err)
+			}
+		}
+		time.Sleep(time.Minute) // The last attempt to connect does not look at its context.
+	})
+}
+
+// A request that was refused needs a connection again, and then the time counts again.
+func TestWaitingAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := newSetup(t)
+		refused := running.refuseRequests(t)
+		database := running.open(t)
+		ended := make(chan error)
+		for range 20 {
+			go func() { ended <- database.ping(context.Background()) }()
+		}
+		time.Sleep(time.Second)
+		if refused.Load() < 20 {
+			t.Errorf("the server refused only %d requests", refused.Load())
+		}
+		running.acceptOnly(t)
+		running.Interrupt()
+		started := time.Now()
+		for range 20 {
+			if err := <-ended; err == nil || time.Since(started) > 70*time.Second {
+				t.Errorf("a request ended with %v after %v", err, time.Since(started))
+			}
+		}
+	})
+}
+
+// hidden is an error without a text.
+type hidden struct{ error }
+
+func (hidden) Error() string   { return "" }
+func (e hidden) Unwrap() error { return e.error }
+
 func TestContextEndsRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		running := foreign(t, func(_ http.ResponseWriter, request *http.Request) { <-request.Context().Done() }, nil)
@@ -383,6 +539,9 @@ func TestServerRestarts(t *testing.T) {
 		if _, err := fruits.Write(t.Context(), "apple", 2); err != nil {
 			t.Errorf("after the restart, Write returned %v", err)
 		}
+		if text := fruits.database.unreachable().Error(); strings.Contains(text, syscall.ECONNREFUSED.Error()) {
+			t.Errorf("after the restart, the last attempt still counts as failed: %s", text)
+		}
 		running.expectData(t, "Fruits", "apple", "2")
 	})
 }
@@ -446,6 +605,26 @@ func TestClose(t *testing.T) {
 		}
 		if running.Dialed() != dialed {
 			t.Error("a request after Close connected again")
+		}
+	})
+}
+
+// If the server refuses a request, net/http tries it again after a while.
+func TestCloseWhileRequestIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := newSetup(t)
+		refused := running.refuseRequests(t)
+		database := running.open(t)
+		ended := make(chan error, 1)
+		go func() { ended <- database.ping(context.Background()) }()
+		time.Sleep(10 * time.Second)
+		if count := refused.Load(); count < 3 {
+			t.Fatalf("the server refused only %d requests", count)
+		}
+		closed := time.Now()
+		database.Close()
+		if err := <-ended; !errors.Is(err, ErrClosed) || time.Since(closed) != 0 {
+			t.Errorf("the request ended with %v after %v, want ErrClosed", err, time.Since(closed))
 		}
 	})
 }

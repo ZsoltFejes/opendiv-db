@@ -37,7 +37,9 @@ func (d *Database) ask(ctx context.Context, request request, answer any) error {
 	if d.opened.Err() != nil || ctx.Err() != nil {
 		return d.interrupted(ctx, ctx.Err())
 	}
-	message, err := http.NewRequestWithContext(ctx, request.method, "https://"+d.address+request.path, bytes.NewReader(request.body))
+	running, release := d.forRequest(ctx)
+	defer release()
+	message, err := http.NewRequestWithContext(running, request.method, "https://"+d.address+request.path, bytes.NewReader(request.body))
 	if err != nil {
 		return err
 	}
@@ -48,6 +50,9 @@ func (d *Database) ask(ctx context.Context, request request, answer any) error {
 	d.authorize(message)
 	response, err := d.transport.RoundTrip(message)
 	if err != nil {
+		if cause := context.Cause(running); errors.Is(cause, errUnreachable) {
+			err = cause
+		}
 		return d.interrupted(ctx, err)
 	}
 	defer response.Body.Close()
@@ -100,13 +105,16 @@ func (d *Database) unreadable(ctx context.Context, response *http.Response, err 
 }
 
 // interrupted returns the error for a request that ended without an answer because of err. If the context has ended, the error
-// always says so, also if the connection broke at the same moment.
+// always says so, also if the connection broke at the same moment. If it has not, the error never says so, although a failed
+// attempt to connect can be a context.DeadlineExceeded.
 func (d *Database) interrupted(ctx context.Context, err error) error {
 	switch ended := ctx.Err(); {
 	case d.opened.Err() != nil:
 		return ErrClosed
 	case ended != nil && !errors.Is(err, ended):
 		return fmt.Errorf("%w: %w", ended, err)
+	case ended == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+		return errors.New(err.Error())
 	}
 	return err
 }
