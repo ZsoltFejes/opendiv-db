@@ -1,0 +1,252 @@
+package simulated_test
+
+import (
+	"bytes"
+	"errors"
+	"io/fs"
+	"math/rand/v2"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
+)
+
+const runs = 1000
+
+func newDisk(t *testing.T, seed uint64) *simulated.Disk {
+	t.Helper()
+	d := simulated.New(rand.New(rand.NewPCG(seed, 1)))
+	check(t, d.CreateFolder("db"))
+	check(t, d.FlushFolder(""))
+	return d
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func create(t *testing.T, d *simulated.Disk, path, content string) disk.File {
+	t.Helper()
+	file, err := d.Create(path)
+	check(t, err)
+	_, err = file.WriteAt([]byte(content), 0)
+	check(t, err)
+	return file
+}
+
+func TestFlushedContentSurvives(t *testing.T) {
+	lost, kept, torn := 0, 0, 0
+	for seed := range uint64(runs) {
+		d := newDisk(t, seed)
+		file := create(t, d, "db/file", "flushed")
+		check(t, file.Flush())
+		check(t, d.FlushFolder("db"))
+		_, err := file.WriteAt([]byte("unflushed"), 7)
+		check(t, err)
+		d.FailPower()
+		content := string(d.Content("db/file"))
+		if !strings.HasPrefix(content, "flushed") {
+			t.Fatalf("seed %d: flushed content became %q", seed, content)
+		}
+		switch content {
+		case "flushed":
+			lost++
+		case "flushedunflushed":
+			kept++
+		default:
+			torn++
+		}
+	}
+	if lost == 0 || kept == 0 || torn == 0 {
+		t.Errorf("unflushed content was lost %d, kept %d and torn %d times, want each of them", lost, kept, torn)
+	}
+}
+
+func TestUnflushedNamesCanGetLost(t *testing.T) {
+	lost, removedAgain, renamed := 0, 0, 0
+	for seed := range uint64(runs) {
+		d := newDisk(t, seed)
+		check(t, create(t, d, "db/old", "old").Flush())
+		check(t, create(t, d, "db/moved", "moved").Flush())
+		check(t, d.FlushFolder("db"))
+		check(t, create(t, d, "db/new", "new").Flush())
+		check(t, d.Remove("db/old"))
+		check(t, d.Rename("db/moved", "db/target"))
+		d.FailPower()
+		if d.Content("db/new") == nil {
+			lost++
+		} else if got := string(d.Content("db/new")); got != "new" {
+			t.Fatalf("seed %d: the file is there and has %q", seed, got)
+		}
+		if d.Content("db/old") == nil {
+			removedAgain++
+		}
+		if d.Content("db/target") != nil {
+			renamed++
+		}
+		if (d.Content("db/moved") == nil) == (d.Content("db/target") == nil) {
+			t.Fatalf("seed %d: the renamed file is there twice or not at all", seed)
+		}
+	}
+	for name, count := range map[string]int{"the new name was lost": lost, "the name stayed removed": removedAgain, "the file stayed renamed": renamed} {
+		if count == 0 || count == runs {
+			t.Errorf("%s %d times in %d runs", name, count, runs)
+		}
+	}
+}
+
+func TestUnflushedFolderCanGetLost(t *testing.T) {
+	lost := 0
+	for seed := range uint64(100) {
+		d := newDisk(t, seed)
+		check(t, d.CreateFolder("db/Fruits"))
+		check(t, create(t, d, "db/Fruits/file", "content").Flush())
+		check(t, d.FlushFolder("db/Fruits"))
+		d.FailPower()
+		if _, err := d.Entries("db/Fruits"); errors.Is(err, fs.ErrNotExist) {
+			lost++
+		} else if string(d.Content("db/Fruits/file")) != "content" {
+			t.Fatalf("seed %d: the folder is there without its flushed file", seed)
+		}
+	}
+	if lost == 0 || lost == 100 {
+		t.Errorf("the folder was lost %d times in 100 runs", lost)
+	}
+}
+
+// Linux reports a failed flush once and forgets what it could not write.
+func TestFailedFlushForgets(t *testing.T) {
+	missing := 0
+	for seed := range uint64(runs) {
+		d := newDisk(t, seed)
+		file := create(t, d, "db/file", "content")
+		check(t, d.FlushFolder("db"))
+		d.SetFailures(1)
+		if err := file.Flush(); err == nil {
+			t.Fatal("the flush did not fail")
+		}
+		d.SetFailures(0)
+		check(t, file.Flush())
+		if got := string(d.Content("db/file")); got != "content" {
+			t.Fatalf("before the power failure, the file has %q", got)
+		}
+		d.FailPower()
+		if string(d.Content("db/file")) != "content" {
+			missing++
+		}
+	}
+	if missing == 0 || missing == runs {
+		t.Errorf("the content was missing %d times in %d runs", missing, runs)
+	}
+}
+
+func TestFailedWriteLeavesAPart(t *testing.T) {
+	d := newDisk(t, 1)
+	file := create(t, d, "db/file", "")
+	d.SetFailures(1)
+	parts := 0
+	for range 100 {
+		count, err := file.WriteAt([]byte("content"), 0)
+		if err == nil {
+			t.Fatal("the write did not fail")
+		}
+		if count > 0 {
+			parts++
+		}
+	}
+	if parts == 0 {
+		t.Error("no failed write left a part")
+	}
+}
+
+func TestStop(t *testing.T) {
+	d := newDisk(t, 1)
+	file := create(t, d, "db/file", "content")
+	before := d.Operations()
+	d.StopAfter(1)
+	_, err := file.WriteAt([]byte("C"), 0)
+	check(t, err)
+	_, writeErr := file.WriteAt([]byte("X"), 0)
+	_, readErr := file.ReadAt(make([]byte, 1), 0)
+	_, createErr := d.Create("db/other")
+	_, entriesErr := d.Entries("db")
+	for _, err := range []error{writeErr, readErr, createErr, entriesErr, file.Flush(), d.Remove("db/file")} {
+		if !errors.Is(err, simulated.ErrStopped) {
+			t.Errorf("after the stop, an operation returned %v", err)
+		}
+	}
+	if done := d.Operations() - before; done != 1 {
+		t.Errorf("%d operations were counted, want 1", done)
+	}
+	d.Restart()
+	if got := string(d.Content("db/file")); got != "Content" {
+		t.Errorf("after the stop, the file has %q", got)
+	}
+}
+
+func TestRestart(t *testing.T) {
+	d := newDisk(t, 1)
+	file := create(t, d, "db/file", "content")
+	_, err := d.Lock("db/lock")
+	check(t, err)
+	d.Restart()
+	if got := string(d.Content("db/file")); got != "content" {
+		t.Errorf("the file has %q", got)
+	}
+	// Whatever still runs of the old program must not touch the files of the new one.
+	if _, err := file.WriteAt([]byte("X"), 0); !errors.Is(err, simulated.ErrStopped) {
+		t.Errorf("writing with a file of the old program returned %v", err)
+	}
+	lock, err := d.Lock("db/lock")
+	if err != nil {
+		t.Fatalf("the lock of the old program is still there: %v", err)
+	}
+	check(t, lock.Close())
+}
+
+func TestSpace(t *testing.T) {
+	d := newDisk(t, 1)
+	file := create(t, d, "db/file", "12345")
+	d.SetSpace(8)
+	if _, err := file.WriteAt([]byte("6789"), 5); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("writing 9 bytes returned %v, want ENOSPC", err)
+	}
+	check(t, file.Truncate(5))
+	_, err := file.WriteAt([]byte("ABCDEFGH"), 0)
+	if err != nil {
+		t.Errorf("writing 8 bytes returned %v", err)
+	}
+	d.SetSpace(-1)
+	_, err = file.WriteAt([]byte("much more than that"), 0)
+	check(t, err)
+}
+
+func TestDamage(t *testing.T) {
+	d := newDisk(t, 1)
+	file := create(t, d, "db/file", "content")
+	d.FailReads("db/file", 3, 5)
+	part := make([]byte, 3)
+	if _, err := file.ReadAt(part, 0); err != nil || string(part) != "con" {
+		t.Errorf("reading before the bad part returned %q, %v", part, err)
+	}
+	if _, err := file.ReadAt(part, 2); !errors.Is(err, syscall.EIO) {
+		t.Errorf("reading the bad part returned %v, want EIO", err)
+	}
+	if got := d.BytesRead("db/file"); got != 3 {
+		t.Errorf("%d bytes were read, want 3", got)
+	}
+	d.SetContent("db/file", []byte("damaged"))
+	d.FailPower()
+	if got := d.Content("db/file"); !bytes.Equal(got, []byte("damaged")) && got != nil {
+		t.Errorf("the damaged file has %q", got)
+	}
+	d.SetContent("db/file", nil)
+	if d.Content("db/file") != nil {
+		t.Error("the file is still there")
+	}
+}

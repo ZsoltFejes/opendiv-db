@@ -15,6 +15,8 @@ import (
 	"slices"
 	"sync"
 	"syscall"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 )
 
 // FileName is the name of the file in the folder of a database.
@@ -96,7 +98,7 @@ type File struct {
 }
 
 func newFile(folder string) *File {
-	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: flushFolder}
+	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: disk.System{}.FlushFolder}
 }
 
 // Create writes the file for a folder that has none.
