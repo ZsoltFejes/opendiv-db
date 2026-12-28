@@ -17,8 +17,8 @@ const mostNamed = 100
 type Status struct {
 	// Connected says whether the main copy answers.
 	Connected bool
-	// UpToDate is when the backup last heard that it has every change. While it is connected, that is at most about 30 s ago.
-	// It is zero until everything was compared for the first time.
+	// UpToDate is when the backup last heard that it has every change. While all is well, that is at most about 30 s ago. After
+	// the main copy was started again, it stays as it is until both copies were compared. In a new Backup, it is zero until then.
 	UpToDate time.Time
 	// Problem is why nothing is copied at the moment, or nil. Run keeps trying unless it returned.
 	Problem error

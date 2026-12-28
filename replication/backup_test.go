@@ -612,6 +612,23 @@ func TestWrongAnswers(t *testing.T) {
 	}
 }
 
+// JSON can hold this time, but Go writes no years after 9999 in UTC.
+func TestDocumentThatCannotBeWritten(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		writeFile(t, both.mainFolder, "Fruits", "apple", `{"ID":"apple","Collection":"Fruits","Updated_at":"9999-12-31T23:59:59-01:00","Data":1}`)
+		write(t, both.database, "Fruits", "pear", 1)
+		both.start(t)
+		if contents := contentsOf(t, both.backup.Database()); len(contents) != 1 || contents["Fruits/pear"] == "" {
+			t.Errorf("the backup has %v, want the pear", contents)
+		}
+		status := both.backup.Status()
+		if status.Problem != nil || status.UpToDate.IsZero() || status.NotCopiedCount != 1 || status.NotCopied[0].ID != "apple" {
+			t.Errorf("the status is %+v, want only the apple in it", status)
+		}
+	})
+}
+
 func TestPromotedFolder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		database, connection, folder := openDatabase(t, opendivdb.Config{}), &network{}, t.TempDir()

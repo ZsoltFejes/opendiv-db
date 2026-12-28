@@ -22,6 +22,8 @@ const (
 	longestWait = 30 * time.Second
 	// longestSilence is how long a connection may move nothing. Waiting for changes is no problem of the connection.
 	longestSilence = longestWait + 60*time.Second
+	// longestGreeting is how long the other side has for proving that it has the key, and for each beginning of a request.
+	longestGreeting = 30 * time.Second
 )
 
 // limits keep single answers small. An answer has at least one document, however large that is. requestBytes is far more than
@@ -33,9 +35,12 @@ type limits struct {
 	listTime          time.Duration
 	answerDocuments   int
 	answerBytes       int
+	// connections are for all backups together. Each is an open file, of which the main program must not run out.
+	connections int64
 }
 
-// Server lets backups copy a database. The database can be used as usual meanwhile, and its writes never wait for a backup.
+// Server lets backups copy a database. The database can be used as usual meanwhile, and its writes never wait for
+// the network.
 type Server struct {
 	database *opendivdb.Database
 	source   *opendivdb.Source
@@ -70,6 +75,7 @@ func NewServer(database *opendivdb.Database, key string) (*Server, error) {
 			listTime:          500 * time.Millisecond,
 			answerDocuments:   1000,
 			answerBytes:       8 << 20,
+			connections:       100,
 		},
 	}, nil
 }
@@ -78,6 +84,9 @@ func NewServer(database *opendivdb.Database, key string) (*Server, error) {
 // straight away if it cannot use the address. Everything that it started has ended when it returns.
 func (s *Server) ListenAndServe(ctx context.Context, address string) error {
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
+	if ctx.Err() != nil && err != nil {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("replication server: %w", err)
 	}
@@ -101,25 +110,30 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 	started.Go(func() {
 		defer changes.Stop()
 		for {
-			names, err := changes.Next(ctx)
+			changed, err := changes.Next(ctx)
 			if err != nil {
 				return // ctx has ended.
 			}
-			session.changeLog.add(names)
+			session.changeLog.add(changed)
 		}
 	})
 
+	var open atomic.Int64
 	web := &http.Server{
 		Handler:           session.handler(),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: longestSilence,
+		ReadHeaderTimeout: longestGreeting,
 		// Strangers can connect as often as they like, and a library does not print.
 		ErrorLog: log.New(io.Discard, "", 0),
-		ConnState: func(_ net.Conn, state http.ConnState) {
+		ConnState: func(connection net.Conn, state http.ConnState) {
 			switch state {
 			case http.StateNew:
 				started.Add(1)
+				if open.Add(1) > s.limits.connections {
+					connection.Close()
+				}
 			case http.StateClosed:
+				open.Add(-1)
 				started.Done()
 			}
 		},

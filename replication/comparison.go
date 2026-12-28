@@ -10,6 +10,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
 )
 
 const (
@@ -54,9 +55,14 @@ type comparison struct {
 	listedThrough string
 	// wanted are the documents to fetch before the next part of the list.
 	wanted []wantedDocument
+	// damaged has the keys of the names of files that the main copy cannot read, by collection. The backup keeps documents with
+	// similar names, because such a file can have another spelling than its document.
+	damaged map[string]map[string]bool
 
-	// unsettled are the collections with documents that were in no list.
+	// unsettled are the collections with documents that were in no list, and missing are those of the first collection that the
+	// main copy does not have.
 	unsettled []string
+	missing   []string
 }
 
 func newComparison(follower *follower) *comparison {
@@ -64,6 +70,7 @@ func newComparison(follower *follower) *comparison {
 		follower: follower,
 		own:      make(map[string]map[string]shortFingerprint),
 		counts:   make(map[string]int),
+		damaged:  make(map[string]map[string]bool),
 	}
 	created.next = created.findOwnCollections
 	follower.board.startRound()
@@ -75,15 +82,14 @@ func (c *comparison) findOwnCollections(context.Context) error {
 	if err != nil {
 		return err
 	}
-	var names []string
+	c.unread = nil
 	for _, collection := range collections {
 		if collection.Err != nil {
 			return collection.Err
 		}
-		names = append(names, collection.Name)
+		c.unread = append(c.unread, collection.Name)
 		c.own[collection.Name] = make(map[string]shortFingerprint)
 	}
-	c.unread = names
 	c.next = c.readOwnDocuments
 	return nil
 }
@@ -167,9 +173,11 @@ func (c *comparison) list(ctx context.Context) error {
 	own := c.own[collection]
 	for _, entry := range answer.Entries {
 		if entry.Problem != "" {
-			// The backup keeps the version that it has.
 			c.follower.board.reportNotCopied(opendivdb.DocumentName{Collection: collection, ID: entry.FileName}, errors.New(entry.Problem))
-			delete(own, entry.FileName)
+			if c.damaged[collection] == nil {
+				c.damaged[collection] = make(map[string]bool)
+			}
+			c.damaged[collection][names.Key(entry.FileName)] = true
 			continue
 		}
 		if found, ok := own[entry.ID]; ok && found == shorten(entry.Fingerprint) {
@@ -190,93 +198,134 @@ func (c *comparison) fetch(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := c.follower.apply(ctx, answer.Items, answer.Position); err != nil {
+	count := len(answer.Items)
+	// What disappeared since the list was made may be a loss, so removeMissing decides about it.
+	present := slices.DeleteFunc(answer.Items, func(item item) bool { return item.State == deleted })
+	if err := c.follower.apply(ctx, present, answer.Position); err != nil {
 		return err
 	}
-	c.wanted = c.wanted[len(answer.Items):]
+	c.wanted = c.wanted[count:]
 	return nil
 }
 
-// settle asks the main copy about the documents of one collection that were in no list, and removes those that it does not
-// have, unless they look like a loss. It fetches no changes in between, so a document that is created again meanwhile comes
-// back with the next changes.
+// settle finds out which documents of a collection the main copy does not have, among those that were in no list.
 func (c *comparison) settle(ctx context.Context) error {
 	if len(c.unsettled) == 0 {
-		c.follower.board.endRound()
-		c.next = nil
+		return c.finish()
+	}
+	missing, err := c.findMissing(ctx, c.unsettled[0])
+	if err != nil {
+		return err
+	}
+	c.missing, c.next = missing, c.removeMissing
+	return nil
+}
+
+// findMissing returns the IDs of the documents that the main copy does not have. If it has some of them after all, they are
+// copied.
+func (c *comparison) findMissing(ctx context.Context, collection string) ([]string, error) {
+	var asked []wantedDocument
+	for _, id := range slices.Sorted(maps.Keys(c.own[collection])) {
+		if !c.damaged[collection][names.Key(id)] {
+			asked = append(asked, wantedDocument{Collection: collection, FileName: id, ID: id})
+		}
+	}
+	var missing []string
+	for len(asked) > 0 {
+		answer, err := c.follower.client.fetch(ctx, asked[:min(len(asked), mostWanted)])
+		if err != nil {
+			return nil, err
+		}
+		asked = asked[len(answer.Items):]
+		var others []item
+		for _, item := range answer.Items {
+			if item.State == deleted {
+				missing = append(missing, item.ID)
+			} else {
+				others = append(others, item)
+			}
+		}
+		if err := c.follower.apply(ctx, others, answer.Position); err != nil {
+			return nil, err
+		}
+	}
+	return missing, nil
+}
+
+// removeMissing removes what settle found, unless it looks like a loss. It waits until all changes were copied, because documents
+// that were deleted through the library are no loss, and others can have been created again.
+func (c *comparison) removeMissing(ctx context.Context) error {
+	if c.follower.behind {
 		return nil
 	}
 	collection := c.unsettled[0]
-	missing, position, err := c.findMissing(ctx, collection)
+	c.missing = slices.DeleteFunc(c.missing, func(id string) bool {
+		_, found := c.own[collection][id]
+		return !found
+	})
+	loss, err := c.findLoss(ctx, collection)
 	if err != nil {
 		return err
 	}
-	isLoss, err := c.isLoss(ctx, collection, len(missing))
-	if err != nil {
-		return err
-	}
-	if !isLoss {
-		if err := c.follower.apply(ctx, missing, position); err != nil {
+	if loss != "" {
+		if err := c.follower.replica.Keep(collection); err != nil {
 			return err
 		}
+		c.skip(collection, loss+". "+keptText)
+	} else {
+		for _, id := range c.missing {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := c.follower.remove(opendivdb.DocumentName{Collection: collection, ID: id}); err != nil {
+				return err
+			}
+		}
 	}
-	c.unsettled = c.unsettled[1:]
+	c.unsettled, c.next = c.unsettled[1:], c.settle
 	return nil
 }
 
-// isLoss says whether documents are more likely to be missing on the main copy because of a mistake than because they were
-// deleted on purpose, and reports the collection then.
-func (c *comparison) isLoss(ctx context.Context, collection string, missing int) (bool, error) {
+// findLoss describes what is missing if that is more likely a mistake than deleted on purpose. Once documents of a collection
+// were kept, it goes on until the owner decides, because new documents can make the loss look small.
+func (c *comparison) findLoss(ctx context.Context, collection string) (string, error) {
+	missing, count := len(c.missing), c.counts[collection]
 	if missing == 0 {
-		return false, nil
+		return "", nil
 	}
 	// The folder can have disappeared since the comparison started.
 	answer, err := c.follower.client.collections(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	count := c.counts[collection]
 	switch {
 	case !slices.Contains(answer.Names, collection):
-		c.skip(collection, fmt.Sprintf("the folder of the collection is gone on the main copy, with %d of %d documents. %s", missing, count, keptText))
-	case missing > fewMissing && 2*missing > count:
-		c.skip(collection, fmt.Sprintf("%d of %d documents are missing on the main copy. %s", missing, count, keptText))
-	default:
-		return false, nil
+		return fmt.Sprintf("the folder of the collection is gone on the main copy, with %d of %d documents", missing, count), nil
+	case missing > fewMissing && 2*missing > count, slices.Contains(c.follower.replica.Kept(), collection):
+		return fmt.Sprintf("%d of %d documents are missing on the main copy", missing, count), nil
 	}
-	return true, nil
+	return "", nil
 }
 
 // keptText tells the owner what to do.
 const keptText = "The backup keeps them. If they were lost, copy the files from the folder of the backup to the main copy. " +
 	"If they were deleted on purpose, stop the backup and delete the folder of the collection there"
 
-// findMissing returns the documents that the main copy does not have, and its latest position. If it has some of them after
-// all, they are copied.
-func (c *comparison) findMissing(ctx context.Context, collection string) (missing []item, position opendivdb.Position, err error) {
-	var asked []wantedDocument
-	for _, id := range slices.Sorted(maps.Keys(c.own[collection])) {
-		asked = append(asked, wantedDocument{Collection: collection, FileName: id, ID: id})
+// finish forgets that documents were kept in collections where nothing is missing any more: either the main copy has them again,
+// or the owner removed them here. Collections that could not be compared stay as they are.
+func (c *comparison) finish() error {
+	for _, collection := range c.follower.replica.Kept() {
+		unsettled, compared := c.own[collection]
+		if c.counts[collection] > 0 && (!compared || len(unsettled) > 0) {
+			continue
+		}
+		if err := c.follower.replica.Release(collection); err != nil {
+			return err
+		}
 	}
-	for len(asked) > 0 {
-		answer, err := c.follower.client.fetch(ctx, asked[:min(len(asked), mostWanted)])
-		if err != nil {
-			return nil, opendivdb.Position{}, err
-		}
-		var others []item
-		for _, item := range answer.Items {
-			if item.State == deleted {
-				missing = append(missing, item)
-			} else {
-				others = append(others, item)
-			}
-		}
-		if err := c.follower.apply(ctx, others, answer.Position); err != nil {
-			return nil, opendivdb.Position{}, err
-		}
-		asked, position = asked[len(answer.Items):], answer.Position
-	}
-	return missing, position, nil
+	c.follower.board.endRound()
+	c.next = nil
+	return nil
 }
 
 // stored is told about each document that the backup stored.

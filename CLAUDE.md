@@ -48,8 +48,9 @@ Dependencies point one way: `replication` → the public API → `repository` �
 - **`internal/storage`** maps names to files and checks the names. It works with bytes and defines the `Cipher` interface.
 - **`internal/encryption`** has the two implementations of `Cipher`: `AESGCM` and `None`.
 - **`internal/cache`** is a generic least-recently-used cache. It has no goroutine: expired values are dropped when the cache is used.
-- **`internal/identity`** is the file `.opendivdb-identity`, which says which database a folder belongs to, whether it is a main copy or a backup, and how far copying got.
-- **`source.go`, `replica.go`, `stored.go`, `watch.go`** are what the core offers for copying: `Source` for the main copy, `Replica` for the backup, reading past the cache, and the names of changed documents. They know nothing about networks.
+- **`internal/names`** has the key by which similar names are recognised.
+- **`internal/identity`** is the file `.opendivdb-identity`, which says which database a folder belongs to, whether it is a main copy or a backup, how far copying got, and in which collections a backup keeps lost documents.
+- **`source.go`, `replica.go`, `stored.go`, `watch.go`** are what the core offers for copying: `Source` for the main copy, `Replica` for the backup, reading past the cache, and what was written or deleted. They know nothing about networks.
 
 The core starts no goroutines, so there is no `Close`.
 
@@ -58,17 +59,18 @@ The core starts no goroutines, so there is no `Close`.
 `Server` (`server.go`, `answers.go`, `changelog.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
 
 - A backup follows the numbered changes of a **session**, which is one run of the server. After a new session or too many changes, only a **comparison** finds what it missed.
-- `ListenAndServe` and `Run` end everything that they started before they return.
+- `ListenAndServe` ends everything that it started before it returns. `Run` closes its connection, but the goroutines of Go's HTTP client for it can end a moment later.
 
 ## Rules that are easy to break
 
 - **Document locks** are a fixed set, shared between documents by a hash of the name. Never take a second one while holding one: both names can share a lock. The file and the cache entry of a document change only while its lock is held.
 - **Change notices** are sent after the lock is released. A notice only sets a flag (a channel with room for one value). `Subscription.Next` runs the query itself and compares the result with the previous one.
-- **Similar names** can be the same file, depending on the disk: names that differ only in letter case or in how Unicode builds the letters. Everything kept per document or collection is found by `nameKey` (`names.go`), never by the plain name, and a cached document counts only if its names match exactly.
+- **Similar names** can be the same file, depending on the disk: names that differ only in letter case or in how Unicode builds the letters. Everything kept per document or collection is found by `names.Key` (`internal/names`), never by the plain name, and a cached document counts only if its names match exactly.
 - **Writes** go to a temporary file in `<collection>/.opendivdb`, which is then renamed into place, so readers never see half a document. With `Config.FlushWrites`, the file is flushed before the rename; the folder is not, so a power failure can undo the last writes but not damage a document. The folder is inside the collection because a collection can be a link to another volume. `Open` removes temporary files older than an hour; younger ones can belong to a program that is still running.
 - **Files that may not be documents** (`mayBeOtherFile`: names that start with `.` or end in `.tmp`) are skipped unless they contain a document with that ID. If one is readable, `Open` takes the key as right, but unreadable ones do not make it wrong. Any other file that is not the document its name says is reported as `ErrUnreadable`.
 - **The counter in the identity file** recognises a main copy that was restored to an earlier state. The server reads the documents of an answer first and then calls `Source.Advance`; the backup calls `Replica.Follow` before it stores them. In any other order, a restored main copy could go unnoticed.
-- **Nothing is deleted in a backup without an answer about exactly this document.** A document that is not in a list may only have been missed. The server checks the identity file after reading, so that an empty folder in the place of the database is an error and not a database without documents. While a comparison settles what is missing, no changes are fetched, so a document that is created again comes back with the next ones.
+- **Two things delete documents in a backup, and nothing else.** One is a change with `Change.Deleted`, which only a call of `Delete` sets; a changed document without a file was lost. The other is `comparison.removeMissing`. It asks about each document again, because one that is not in a list may only have been missed, waits until all changes were copied, and then decides for the whole collection whether it is a loss. A collection with a loss is recorded with `Replica.Keep` until nothing is missing in it any more.
+- **The server checks the identity file after reading**, so that an empty folder in the place of the database is an error and not a database without documents.
 - **A changed message or meaning** needs a new version in `pathPrefix` (`protocol.go`), because both programs are not updated at the same time.
 - **Numbers in filters** (`number.go`): integers are compared exactly, because `float64` confuses large ones. Floats are compared as `float64`, because the file holds their shortest text and not their exact value.
 

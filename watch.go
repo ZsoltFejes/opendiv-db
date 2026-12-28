@@ -10,7 +10,15 @@ type DocumentName struct {
 	Collection, ID string
 }
 
-// Changes collects the names of all documents that are written or deleted. It is safe for concurrent use.
+// Change is a document that was written or deleted. Deleted says that the last thing that happened to it was a call of Delete,
+// so a document that is missing although Deleted is false was lost in another way. If goroutines write and delete the same
+// document at the same time, or name its collection in different ways, Deleted can also be false after a call of Delete.
+type Change struct {
+	DocumentName
+	Deleted bool
+}
+
+// Changes collects all documents that are written or deleted. It is safe for concurrent use.
 type Changes struct {
 	repository *repository
 	// changed holds a value if there may be names that Next has not returned.
@@ -19,54 +27,54 @@ type Changes struct {
 	stopOnce sync.Once
 
 	mutex sync.Mutex
-	// names has the names since the last call of Next. They are kept as they are and not by nameKey, because documents with
-	// similar names can both have changed.
-	names map[DocumentName]struct{}
+	// deleted has the changes since the last call of Next, with the names as they are and not by their keys, because documents
+	// with similar names can both have changed.
+	deleted map[DocumentName]bool
 }
 
-// WatchChanges starts to collect the names of changed documents. Writing never waits for the caller of Next, but the names
-// need memory until Next returns them. Stop must be called when they are no longer needed.
+// WatchChanges starts to collect changed documents. Writing never waits for the caller of Next, but the changes need memory
+// until Next returns them. Stop must be called when they are no longer needed.
 func (d *Database) WatchChanges() *Changes {
 	changes := &Changes{
 		repository: d.repository,
 		changed:    make(chan struct{}, 1),
 		stopped:    make(chan struct{}),
-		names:      make(map[DocumentName]struct{}),
+		deleted:    make(map[DocumentName]bool),
 	}
 	d.repository.changes.watch(changes)
 	return changes
 }
 
-func (c *Changes) add(name DocumentName) {
+func (c *Changes) add(change Change) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.names[name] = struct{}{}
+	c.deleted[change.DocumentName] = change.Deleted
 	setFlag(c.changed)
 }
 
-func (c *Changes) take() map[DocumentName]struct{} {
+func (c *Changes) take() map[DocumentName]bool {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	names := c.names
-	c.names = make(map[DocumentName]struct{})
-	return names
+	deleted := c.deleted
+	c.deleted = make(map[DocumentName]bool)
+	return deleted
 }
 
-// Next waits until there are changes and returns the names of the changed documents, each once and in no particular order.
+// Next waits until there are changes and returns them, each document once and in no particular order.
 // Whoever reads a document afterwards gets this change or a later one. Collections have the names of their folders, which can
 // differ from the name used for writing in letter case or in how Unicode builds the letters. If the folder is missing, the
 // collection has the name used for writing.
 //
 // Next returns the error of ctx when ctx ends, and ErrSubscriptionClosed after Stop.
-func (c *Changes) Next(ctx context.Context) ([]DocumentName, error) {
+func (c *Changes) Next(ctx context.Context) ([]Change, error) {
 	for {
 		if err := c.ended(ctx); err != nil {
 			return nil, err
 		}
 		select {
 		case <-c.changed:
-			if names := c.take(); len(names) > 0 {
-				return c.spelledAsFolders(names), nil
+			if deleted := c.take(); len(deleted) > 0 {
+				return c.spelledAsFolders(deleted), nil
 			}
 		case <-c.stopped:
 		case <-ctx.Done():
@@ -83,11 +91,11 @@ func (c *Changes) ended(ctx context.Context) error {
 	}
 }
 
-func (c *Changes) spelledAsFolders(names map[DocumentName]struct{}) []DocumentName {
+func (c *Changes) spelledAsFolders(deleted map[DocumentName]bool) []Change {
 	folders := make(map[string]string)
-	seen := make(map[DocumentName]struct{}, len(names))
-	spelled := make([]DocumentName, 0, len(names))
-	for name := range names {
+	places := make(map[DocumentName]int, len(deleted))
+	changes := make([]Change, 0, len(deleted))
+	for name, isDeleted := range deleted {
 		folder, known := folders[name.Collection]
 		if !known {
 			var err error
@@ -97,12 +105,14 @@ func (c *Changes) spelledAsFolders(names map[DocumentName]struct{}) []DocumentNa
 			folders[name.Collection] = folder
 		}
 		name.Collection = folder
-		if _, found := seen[name]; !found {
-			seen[name] = struct{}{}
-			spelled = append(spelled, name)
+		if place, found := places[name]; found {
+			changes[place].Deleted = changes[place].Deleted && isDeleted
+			continue
 		}
+		places[name] = len(changes)
+		changes = append(changes, Change{DocumentName: name, Deleted: isDeleted})
 	}
-	return spelled
+	return changes
 }
 
 // Stop ends collecting and every waiting call of Next. It can be called more than once.

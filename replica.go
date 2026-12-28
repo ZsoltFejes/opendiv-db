@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -19,7 +20,7 @@ type Replica struct {
 	database *Database
 	identity *identity.File
 
-	// mutex is held while a document is stored or removed.
+	// mutex is held while something in the folder changes.
 	mutex sync.Mutex
 	// exactCollections has the collections that have a folder with exactly the same name.
 	exactCollections map[string]struct{}
@@ -115,6 +116,40 @@ func (r *Replica) Follow(source string, position Position) error {
 		state.Source = source
 		state.Runs = []identity.Run{{ID: position.Run, Count: position.Count}}
 	}))
+}
+
+// Keep records that the replica has documents of a collection that the main copy lost, so that this is still known after the
+// program was started again. It changes nothing else: Remove still removes documents of the collection.
+func (r *Replica) Keep(collection string) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	kept := r.Kept()
+	place, found := slices.BinarySearch(kept, collection)
+	if found {
+		return nil
+	}
+	return r.setKept(slices.Insert(kept, place, collection))
+}
+
+// Release takes back Keep. It is no error if the collection is not recorded.
+func (r *Replica) Release(collection string) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	kept := r.Kept()
+	place, found := slices.BinarySearch(kept, collection)
+	if !found {
+		return nil
+	}
+	return r.setKept(slices.Delete(kept, place, place+1))
+}
+
+// Kept returns the collections that Keep recorded, in alphabetical order.
+func (r *Replica) Kept() []string {
+	return r.identity.State().Kept
+}
+
+func (r *Replica) setKept(collections []string) error {
+	return identityError(r.identity.Change(func(state *identity.State) { state.Kept = collections }))
 }
 
 // Check returns ErrIdentity if the folder is no longer the one that was opened, for example because its volume was

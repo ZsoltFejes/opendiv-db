@@ -171,6 +171,25 @@ func TestCollections(t *testing.T) {
 	}
 }
 
+func TestCheckCollection(t *testing.T) {
+	folder := t.TempDir()
+	database := open(t, opendivdb.Config{Path: folder})
+	write(t, database.Collection("Fruits"), "apple", 1)
+	if err := os.WriteFile(filepath.Join(folder, "a file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]error{"Fruits": nil, "fruits": opendivdb.ErrNotFound, "Herbs": opendivdb.ErrNotFound,
+		"a file": opendivdb.ErrNotFound, "..": opendivdb.ErrInvalidName}
+	if err := os.Symlink(filepath.Join(folder, "nowhere"), filepath.Join(folder, "Link")); err == nil {
+		want["Link"] = opendivdb.ErrUnavailable
+	}
+	for collection, wantErr := range want {
+		if err := database.Collection(collection).Check(); !errors.Is(err, wantErr) {
+			t.Errorf("Check of %q returned %v, want %v", collection, err, wantErr)
+		}
+	}
+}
+
 func TestFolderWithoutPermission(t *testing.T) {
 	folder := t.TempDir()
 	database := open(t, opendivdb.Config{Path: folder})
@@ -185,6 +204,9 @@ func TestFolderWithoutPermission(t *testing.T) {
 	}
 	if states, err := database.Collections(); err != nil || len(states) != 1 || !errors.Is(states[0].Err, opendivdb.ErrUnavailable) {
 		t.Errorf("Collections returned %v, %v, want one that cannot be used", states, err)
+	}
+	if err := database.Collection("Fruits").Check(); !errors.Is(err, opendivdb.ErrUnavailable) {
+		t.Errorf("Check returned %v, want ErrUnavailable", err)
 	}
 }
 

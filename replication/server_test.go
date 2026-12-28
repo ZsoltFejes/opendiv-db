@@ -81,6 +81,17 @@ func TestPortInUse(t *testing.T) {
 	}
 }
 
+func TestListenAfterTheEnd(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	server := newServer(t, openDatabase(t, opendivdb.Config{}))
+	for _, address := range []string{"127.0.0.1:0", "localhost:0"} {
+		if err := server.ListenAndServe(ctx, address); err != nil {
+			t.Errorf("ListenAndServe(%q) returned %v, want nil", address, err)
+		}
+	}
+}
+
 func TestNewServerRefuses(t *testing.T) {
 	if _, err := NewServer(openDatabase(t, opendivdb.Config{}), "too short"); err == nil {
 		t.Error("a short key was accepted")
@@ -442,6 +453,26 @@ func TestFetchTellsReasonsApart(t *testing.T) {
 	})
 }
 
+// The volume with a collection can disappear while its documents are being read.
+func TestFetchChecksCollectionsAfterReading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		folder, volume := t.TempDir(), t.TempDir()
+		if err := os.Symlink(volume, filepath.Join(folder, "Fruits")); err != nil {
+			t.Skip(err)
+		}
+		database := openDatabase(t, opendivdb.Config{Path: folder})
+		session := &session{Server: newServer(t, database)}
+		write(t, database, "Fruits", "apple", 1)
+		items := []item{session.wantedItem(wantedDocument{Collection: "Fruits", FileName: "apple", ID: "apple"})}
+		if err := os.RemoveAll(volume); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, session.wantedItem(wantedDocument{Collection: "Fruits", FileName: "pear", ID: "pear"}))
+		session.checkCollections(items)
+		expectItems(t, items, "Fruits/apple=1", "Fruits/pear unreadable")
+	})
+}
+
 // On a disk that ignores letter case, writing Apple replaces apple.
 func TestReplacedByOtherSpelling(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -695,6 +726,57 @@ func TestStrangerPrintsNothing(t *testing.T) {
 	if printed.Len() > 0 {
 		t.Errorf("the library printed %s", printed.String())
 	}
+}
+
+// Every connection is an open file of the main program, so those who never prove that they have the key must not keep them.
+func TestSilentStrangers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connection := &network{}
+		server := newServer(t, openDatabase(t, opendivdb.Config{}))
+		server.limits.connections = 3
+		connection.start(t, server)
+		client := connection.client(t, testKey)
+		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Fatal(err)
+		}
+		var strangers []net.Conn
+		for range 5 {
+			stranger, err := connection.dial(t.Context(), "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stranger.Close()
+			strangers = append(strangers, stranger)
+		}
+		countOpen := func() int {
+			synctest.Wait()
+			open := 0
+			for _, stranger := range strangers {
+				_ = stranger.SetReadDeadline(time.Now().Add(time.Millisecond)) // This fails if the connection is closed.
+				if _, err := stranger.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
+					open++
+				}
+			}
+			return open
+		}
+		if open := countOpen(); open != 2 {
+			t.Errorf("%d strangers are connected, want 2", open)
+		}
+		time.Sleep(longestGreeting)
+		if open := countOpen(); open != 0 {
+			t.Errorf("after 30 s, %d strangers are still connected", open)
+		}
+		// Those with the key stay, and new ones get in again.
+		if _, err := client.collections(t.Context()); err != nil {
+			t.Errorf("the backup lost its connection: %v", err)
+		}
+		if connection.dialed != 6 {
+			t.Errorf("there were %d connections, want 6", connection.dialed)
+		}
+		if _, err := connection.client(t, testKey).connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Errorf("another backup cannot connect: %v", err)
+		}
+	})
 }
 
 func TestWrongKey(t *testing.T) {

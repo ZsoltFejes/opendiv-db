@@ -1,6 +1,7 @@
 package opendivdb
 
 import (
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -16,6 +17,20 @@ type CollectionState struct {
 // nowhere, and folders without permission to read them. Their error is ErrUnavailable.
 func (d *Database) Collections() ([]CollectionState, error) {
 	return d.repository.collections()
+}
+
+// Check returns nil if the collection has a folder with exactly this name that can be read. Otherwise it returns ErrNotFound or
+// ErrUnavailable.
+func (c *Collection) Check() error {
+	err := c.repository.store.TryCollection(c.name)
+	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidName) {
+		return err
+	}
+	return unavailable(c.name, err)
+}
+
+func unavailable(collection string, reason error) error {
+	return fmt.Errorf("%w: %s: %w", ErrUnavailable, collection, reason)
 }
 
 // StoredDocument is a document together with the name of its file. The name can differ from the ID in letter case or in how
@@ -77,7 +92,7 @@ func (r *repository) collections() ([]CollectionState, error) {
 			if mayBeOtherFile(folder.Name) {
 				continue // Programs use links that lead nowhere as locks, and operating systems have protected folders.
 			}
-			state.Err = fmt.Errorf("%w: %s: %w", ErrUnavailable, folder.Name, folder.Err)
+			state.Err = unavailable(folder.Name, folder.Err)
 		}
 		states = append(states, state)
 	}

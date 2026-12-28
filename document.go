@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
 )
 
 // Document is a stored value and what the database knows about it.
@@ -58,7 +60,7 @@ func decodeDocument(collection, id string, content []byte) (Document, error) {
 	if document.ID == "" || document.Data == nil {
 		return Document{}, errors.New("not a document")
 	}
-	if nameKey(document.ID) != nameKey(id) {
+	if names.Key(document.ID) != names.Key(id) {
 		return Document{}, &misnamedError{id: document.ID}
 	}
 	var data bytes.Buffer

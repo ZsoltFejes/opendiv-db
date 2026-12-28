@@ -575,7 +575,7 @@ func TestUnusualNames(t *testing.T) {
 		both := newPair(t)
 		names := []string{
 			" ", "  two  ", "new\nline", "tab\t", "quote\"'`", "100%2F", "?a=b&c=d#e", "CON", "a:b", "trailing.", "caf\u00e9", "re\u0301sume\u0301",
-			"\u4f60\u597d", "\U0001f600", "\u200b", "\u202eabc", "-rf", "~", "$HOME", "*", strings.Repeat("n", 200), "invalid \xff\xfe UTF-8", "\x01\x7f",
+			"\u4f60\u597d", "\U0001f600", "\u200b", "\u202eabc", "-rf", "~", "$HOME", "*", strings.Repeat("n", 200), "\x01\x7f",
 		}
 		written := 0
 		for _, name := range names {
@@ -599,6 +599,23 @@ func TestUnusualNames(t *testing.T) {
 				t.Errorf("deleting %q: %v", name, err)
 			}
 		}
+		synctest.Wait()
+		both.expectEqual(t)
+	})
+}
+
+// The ID in such a document is not the name that the main copy reports when it is deleted.
+func TestNamesThatAreNotUTF8(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		const name = "invalid \xff\xfe UTF-8"
+		if _, err := both.database.Collection(name).Write(name, 1); err != nil {
+			t.Skipf("such names are not possible here: %v", err)
+		}
+		both.start(t)
+		both.expectEqual(t)
+		remove(t, both.database, name, name)
+		time.Sleep(11 * time.Minute)
 		synctest.Wait()
 		both.expectEqual(t)
 	})
@@ -723,22 +740,89 @@ func TestComparisonGoesOn(t *testing.T) {
 	})
 }
 
-func TestRenamedLetterCase(t *testing.T) {
+// caseSensitiveFolder skips the test if no disk that tells letter case apart is known.
+func caseSensitiveFolder(t testing.TB) string {
+	t.Helper()
 	disk := os.Getenv("OPENDIVDB_TEST_DISK")
 	if disk == "" {
 		t.Skip("OPENDIVDB_TEST_DISK is not set to a folder on a disk that tells letter case apart")
 	}
+	folder, err := os.MkdirTemp(disk, "case")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(folder) })
+	return folder
+}
+
+// copiedFromOtherDisk returns a pair whose main copy has the document apple in the file Apple. That is what happens when apple
+// replaces Apple on a disk that ignores letter case, and the database is then copied to one that does not.
+func copiedFromOtherDisk(t testing.TB) *pair {
+	t.Helper()
+	both := newPairIn(t, caseSensitiveFolder(t), t.TempDir())
+	write(t, both.database, "Fruits", "apple", "old")
+	fruits := filepath.Join(both.mainFolder, "Fruits")
+	if err := os.Rename(filepath.Join(fruits, "apple"), filepath.Join(fruits, "Apple")); err != nil {
+		t.Fatal(err)
+	}
+	return both
+}
+
+// The main copy cannot say which document was in the damaged file.
+func TestDamagedFileWithOtherSpelling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := copiedFromOtherDisk(t)
+		store(t, both.backup, write(t, both.database, "Fruits", "pear", 1))
+		both.start(t)
+		both.expectEqual(t)
+		writeFile(t, both.mainFolder, "Fruits", "Apple", "damaged")
+		if err := os.Remove(filepath.Join(both.mainFolder, "Fruits", "pear")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		if contents := contentsOf(t, both.backup.Database()); len(contents) != 1 || !strings.HasSuffix(contents["Fruits/apple"], `"old"`) {
+			t.Errorf("the backup has %v, want only its version of the damaged document", contents)
+		}
+		if status := both.backup.Status(); status.NotCopiedCount != 1 || status.NotCopied[0].ID != "Apple" {
+			t.Errorf("the status is %+v, want the damaged file in it", status)
+		}
+	})
+}
+
+func TestTwoFilesWithTheSameDocument(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := copiedFromOtherDisk(t)
+		time.Sleep(time.Second)
+		write(t, both.database, "Fruits", "apple", "new")
+		both.start(t)
+		for range 3 {
+			if document, err := both.backup.Database().Collection("Fruits").Document("apple"); err != nil || string(document.Data) != `"new"` {
+				t.Errorf("the backup has %s, %v, want the version that the library returns", document.Data, err)
+			}
+			if status := both.backup.Status(); status.NotCopiedCount != 1 || status.NotCopied[0].ID != "Apple" {
+				t.Errorf("the status is %+v, want the file with the old version in it", status)
+			}
+			time.Sleep(11 * time.Minute)
+			synctest.Wait()
+		}
+		if err := os.Remove(filepath.Join(both.mainFolder, "Fruits", "Apple")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		both.expectEqual(t)
+	})
+}
+
+func TestRenamedLetterCase(t *testing.T) {
 	folderOn := func(t *testing.T, other bool) string {
 		if !other {
 			return t.TempDir()
 		}
-		folder, err := os.MkdirTemp(disk, "renamed")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.RemoveAll(folder) })
-		return folder
+		return caseSensitiveFolder(t)
 	}
+	caseSensitiveFolder(t) // Skips the whole test if there is none.
 	for _, mainOnOther := range []bool{false, true} {
 		for _, backupOnOther := range []bool{false, true} {
 			t.Run(fmt.Sprintf("main %t, backup %t", mainOnOther, backupOnOther), func(t *testing.T) {

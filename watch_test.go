@@ -17,16 +17,20 @@ func expectNames(t testing.TB, changes *opendivdb.Changes, want ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	names, err := changes.Next(ctx)
+	changed, err := changes.Next(ctx)
 	if err != nil {
 		t.Fatalf("Next: %v", err)
 	}
-	slices.SortFunc(names, func(first, second opendivdb.DocumentName) int {
+	slices.SortFunc(changed, func(first, second opendivdb.Change) int {
 		return cmp.Or(cmp.Compare(first.Collection, second.Collection), cmp.Compare(first.ID, second.ID))
 	})
 	got := []string{}
-	for _, name := range names {
-		got = append(got, name.Collection+"/"+name.ID)
+	for _, change := range changed {
+		text := change.Collection + "/" + change.ID
+		if change.Deleted {
+			text += " deleted"
+		}
+		got = append(got, text)
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Next returned %v, want %v", got, want)
@@ -46,7 +50,7 @@ func TestNextReturnsEachNameOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, database.Collection("Vegetables"), "leek", 1)
-	expectNames(t, changes, "Fruits/apple", "Fruits/pear", "Vegetables/leek")
+	expectNames(t, changes, "Fruits/apple", "Fruits/pear deleted", "Vegetables/leek")
 	write(t, fruits, "apple", 1)
 	expectNames(t, changes, "Fruits/apple")
 	if _, err := fruits.Write("..", 1); err == nil {
@@ -139,5 +143,44 @@ func TestReplicaReportsChanges(t *testing.T) {
 	store(t, replica, newDocument("Fruits", "apple", `1`))
 	expectNames(t, changes, "Fruits/apple")
 	remove(t, replica, "Fruits", "apple")
-	expectNames(t, changes, "Fruits/apple")
+	expectNames(t, changes, "Fruits/apple deleted")
+}
+
+// Only what was deleted through the library counts as deleted. Everything else that is missing was lost.
+func TestNextTellsWhatHappenedLast(t *testing.T) {
+	database := open(t, opendivdb.Config{})
+	fruits := database.Collection("Fruits")
+	changes := database.WatchChanges()
+	defer changes.Stop()
+	deleteFruit := func(id string) {
+		if err := fruits.Delete(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, fruits, "apple", 1)
+	deleteFruit("apple")
+	deleteFruit("pear")
+	write(t, fruits, "pear", 1)
+	expectNames(t, changes, "Fruits/apple deleted", "Fruits/pear")
+	deleteFruit("pear")
+	write(t, fruits, "apple", 1)
+	expectNames(t, changes, "Fruits/apple", "Fruits/pear deleted")
+}
+
+// Nobody knows which of the two happened last, so the document may have been lost.
+func TestDeletedUnderOneOfTwoSpellings(t *testing.T) {
+	folder := t.TempDir()
+	if !ignoresCase(t, folder) {
+		t.Skip("this disk tells letter case apart")
+	}
+	database := open(t, opendivdb.Config{Path: folder})
+	for range 20 { // The order in which the names are looked at is random.
+		changes := database.WatchChanges()
+		write(t, database.Collection("Fruits"), "apple", 1)
+		if err := database.Collection("fruits").Delete("apple"); err != nil {
+			t.Fatal(err)
+		}
+		expectNames(t, changes, "Fruits/apple")
+		changes.Stop()
+	}
 }

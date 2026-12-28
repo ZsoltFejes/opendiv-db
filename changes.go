@@ -1,13 +1,17 @@
 package opendivdb
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
+)
 
 // changeNotices tells listeners that a document of a collection was written or deleted.
 type changeNotices struct {
 	mutex sync.Mutex
 	// listeners are grouped by collection key, so that a write only looks at the listeners of its own collection.
 	listeners map[string]map[chan struct{}]struct{}
-	// watchers get the name of every changed document.
+	// watchers get every change.
 	watchers map[*Changes]struct{}
 }
 
@@ -18,7 +22,7 @@ func newChangeNotices() *changeNotices {
 // listen returns a channel that holds a value if the collection changed since the last receive, and a function that ends
 // the notices.
 func (c *changeNotices) listen(collection string) (changed chan struct{}, stop func()) {
-	key := nameKey(collection)
+	key := names.Key(collection)
 	changed = make(chan struct{}, 1)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -50,14 +54,14 @@ func (c *changeNotices) unwatch(watcher *Changes) {
 	delete(c.watchers, watcher)
 }
 
-func (c *changeNotices) announce(collection, id string) {
+func (c *changeNotices) announce(change Change) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	for changed := range c.listeners[nameKey(collection)] {
+	for changed := range c.listeners[names.Key(change.Collection)] {
 		setFlag(changed)
 	}
 	for watcher := range c.watchers {
-		watcher.add(DocumentName{Collection: collection, ID: id})
+		watcher.add(change)
 	}
 }
 

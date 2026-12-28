@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -23,6 +24,8 @@ type follower struct {
 	comparison     *comparison
 	nextComparison time.Time
 	compared       bool
+	// behind says that the main copy had more changes than it sent last time, or that nobody has asked since connecting.
+	behind bool
 	// pause is the time before the next attempt if there is a problem now.
 	pause time.Duration
 }
@@ -38,7 +41,7 @@ func (f *follower) follow(ctx context.Context) error {
 		return err
 	}
 	f.board.setConnected(true)
-	f.source = answer.Source
+	f.source, f.behind = answer.Source, true
 	if answer.Session != f.session {
 		f.session = answer.Session
 		f.startOver(answer.Last, time.Now())
@@ -118,7 +121,7 @@ func (f *follower) followChanges(ctx context.Context, wait bool) error {
 	if err := f.apply(ctx, answer.Items, answer.Position); err != nil {
 		return err
 	}
-	f.number = answer.Last
+	f.number, f.behind = answer.Last, answer.More
 	if f.compared && !answer.More {
 		f.board.setUpToDate()
 	}
@@ -183,7 +186,9 @@ func (f *follower) store(ctx context.Context, name opendivdb.DocumentName, docum
 			err = f.replica.Store(document)
 		}
 	}
-	if _, found := errors.AsType[*opendivdb.OccupiedError](err); found || errors.Is(err, opendivdb.ErrInvalidName) {
+	_, isOccupied := errors.AsType[*opendivdb.OccupiedError](err)
+	_, isUnwritable := errors.AsType[*json.MarshalerError](err) // For example a time in the year 10000, which can only be read.
+	if isOccupied || isUnwritable || errors.Is(err, opendivdb.ErrInvalidName) {
 		f.board.reportNotCopied(name, err)
 		return nil
 	}

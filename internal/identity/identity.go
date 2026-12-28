@@ -68,10 +68,12 @@ type State struct {
 	Source string
 	// Runs are the runs of a main copy from first to last, or the last run that a backup heard of.
 	Runs []Run
+	// Kept are the collections in which a backup has documents that the main copy lost, in alphabetical order.
+	Kept []string
 }
 
 func (s State) clone() State {
-	s.Runs = slices.Clone(s.Runs)
+	s.Runs, s.Kept = slices.Clone(s.Runs), slices.Clone(s.Kept)
 	return s
 }
 

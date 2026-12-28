@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
 	"time"
 )
@@ -279,6 +280,22 @@ func (s *Store) Folders() ([]Folder, error) {
 	return folders, nil
 }
 
+// TryCollection returns nil if there is a folder with exactly the name of the collection that can be read, and ErrNotFound if
+// there is none.
+func (s *Store) TryCollection(collection string) error {
+	name, err := s.FolderName(collection)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.directory, collection)
+	_, missing := os.Lstat(path) // Not Stat, because a link that leads nowhere is not missing.
+	info, err := os.Stat(path)
+	if name != collection || isMissing(missing) || err == nil && !info.IsDir() {
+		return fmt.Errorf("%w: collection %s", ErrNotFound, collection)
+	}
+	return tryListing(path)
+}
+
 func tryListing(path string) error {
 	folder, err := os.Open(path)
 	if err != nil {
@@ -309,16 +326,15 @@ func (s *Store) FolderName(collection string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("listing collections: %w", err)
 	}
-	name := collection
+	if slices.ContainsFunc(entries, func(entry fs.DirEntry) bool { return entry.Name() == collection }) {
+		return collection, nil
+	}
 	for _, entry := range entries {
-		if entry.Name() == collection {
-			return collection, nil
-		}
 		if info, err := entry.Info(); err == nil && os.SameFile(folder, info) {
-			name = entry.Name()
+			return entry.Name(), nil
 		}
 	}
-	return name, nil
+	return collection, nil
 }
 
 func (s *Store) documentPath(collection, id string) (string, error) {

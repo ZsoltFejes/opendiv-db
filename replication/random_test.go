@@ -1,12 +1,15 @@
 package replication
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,7 +22,7 @@ var (
 	seedCount = flag.Uint64("seeds", 10, "number of runs of TestRandomInterruptions")
 )
 
-// Whatever happens in whatever order, both copies are equal when it is over. For more runs:
+// Whatever happens in whatever order, both copies are equal when it is over and the owner has accepted the losses. For more runs:
 //
 //	go test ./replication -run TestRandomInterruptions -first-seed 1 -seeds 200
 func TestRandomInterruptions(t *testing.T) {
@@ -36,7 +39,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	setLimits := func() {
 		both.server.limits = limits{
 			requestBytes: 16 << 20, rememberedChanges: 5 + random.IntN(100), listNames: 1 + random.IntN(10), listTime: time.Second,
-			answerDocuments: 1 + random.IntN(10), answerBytes: 1 + random.IntN(5000),
+			answerDocuments: 1 + random.IntN(10), answerBytes: 1 + random.IntN(5000), connections: 100,
 		}
 	}
 	setLimits()
@@ -57,13 +60,12 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	}
 	defer show()
 
-	// Fewer than ten documents in each collection, so that deleting them never looks like a loss.
 	name := func() (collection, id string) {
-		return collections[random.IntN(3)], fmt.Sprint("document ", random.IntN(9))
+		return collections[random.IntN(3)], []string{"document ", "Document "}[random.IntN(5)/4] + fmt.Sprint(random.IntN(9))
 	}
 	for step := range 100 {
 		collection, id := name()
-		switch action := random.IntN(20); {
+		switch action := random.IntN(22); {
 		case action < 8:
 			if collection != hidden {
 				write(t, both.database, collection, id, fmt.Sprint("step ", step))
@@ -105,6 +107,18 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 				}
 				hidden = collection
 			}
+		case action < 19: // Somebody removes a file by hand.
+			if collection != hidden {
+				if err := os.Remove(filepath.Join(folderOf(collection), id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+			}
+		case action < 20 && random.IntN(4) == 0:
+			if collection != hidden {
+				if err := os.RemoveAll(folderOf(collection)); err != nil {
+					t.Fatal(err)
+				}
+			}
 		default:
 			time.Sleep(time.Duration(random.IntN(20*60)) * time.Second)
 		}
@@ -125,5 +139,33 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	}
 	time.Sleep(25 * time.Minute) // The end of a pause and two comparisons.
 	synctest.Wait()
+
+	// The backup has everything that the main copy has, and more only where it kept something. There, the owner decides now.
+	kept := both.backup.replica.Kept()
+	main, backup := contentsOf(t, both.database), contentsOf(t, both.backup.Database())
+	for name, content := range main {
+		if backup[name] != content {
+			t.Errorf("%s is %q in the backup, want %q", name, backup[name], content)
+		}
+	}
+	for name := range backup {
+		collection, _ := filepath.Split(name)
+		if _, found := main[name]; !found && !slices.Contains(kept, filepath.Clean(collection)) {
+			t.Errorf("the backup still has %s", name)
+		}
+	}
+	if err := stopBackup(); err != nil {
+		t.Fatal(err)
+	}
+	for _, collection := range kept {
+		if err := os.RemoveAll(filepath.Join(both.backupFolder, collection)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, both.backup)
+	synctest.Wait()
 	both.expectEqual(t)
+	if kept := both.backup.replica.Kept(); len(kept) != 0 {
+		t.Errorf("%q are still kept", kept)
+	}
 }

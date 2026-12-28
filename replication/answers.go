@@ -3,9 +3,8 @@ package replication
 import (
 	"context"
 	"errors"
-	"maps"
+	"fmt"
 	"net/http"
-	"slices"
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
@@ -53,12 +52,16 @@ func answerWith[Request, Answer any](s *session, answer func(ctx context.Context
 }
 
 func (s *session) connect(_ context.Context, request connectRequest) (connectAnswer, error) {
+	// Check comes first, because it also takes over what another program with the same folder did in the meantime.
+	if err := s.source.Check(); err != nil {
+		return connectAnswer{}, err
+	}
 	return connectAnswer{
 		Source:  s.source.ID(),
 		Reached: s.source.Reached(request.Position),
 		Session: s.id,
 		Last:    s.changeLog.latest(),
-	}, s.source.Check()
+	}, nil
 }
 
 func (s *session) changes(ctx context.Context, request changesRequest) (changesAnswer, error) {
@@ -66,8 +69,8 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 		return changesAnswer{}, errUnknownSession
 	}
 	changed := s.changeLog.changed()
-	names, more, known := s.changeLog.after(request.After, s.limits.answerDocuments)
-	if known && len(names) == 0 && request.Wait {
+	changes, more, known := s.changeLog.after(request.After, s.limits.answerDocuments)
+	if known && len(changes) == 0 && request.Wait {
 		waited := time.NewTimer(longestWait)
 		defer waited.Stop()
 		select {
@@ -76,61 +79,38 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 		case <-ctx.Done():
 			return changesAnswer{}, ctx.Err()
 		}
-		names, more, known = s.changeLog.after(request.After, s.limits.answerDocuments)
+		changes, more, known = s.changeLog.after(request.After, s.limits.answerDocuments)
 	}
 	answer := changesAnswer{Known: known, Last: request.After, More: more}
 	if !known {
 		answer.Last = s.changeLog.latest()
 	}
 	size := 0
-	for _, change := range names {
+	for _, change := range changes {
 		if size >= s.limits.answerBytes {
 			answer.More = true
 			break
 		}
-		for _, item := range s.changedItems(change.name) {
+		for _, item := range s.changedItems(change.Change) {
 			answer.Items = append(answer.Items, item)
 			size += len(item.Data)
 		}
 		answer.Last = change.number
-	}
-	if err := s.keepLost(answer.Items); err != nil {
-		return changesAnswer{}, err
 	}
 	var err error
 	answer.Position, err = s.finish(len(answer.Items) > 0)
 	return answer, err
 }
 
-// keepLost changes deleted items to unreadable ones if the folder of their collection is gone or not available, so that the
-// backup keeps the documents. Deleting documents through the library never removes the folder.
-func (s *session) keepLost(items []item) error {
-	isDeleted := func(item item) bool { return item.State == deleted }
-	if !slices.ContainsFunc(items, isDeleted) {
-		return nil
-	}
-	problems, err := s.problems()
-	if err != nil {
-		return err
-	}
-	for index, item := range items {
-		problem, found := problems[item.Collection]
-		if !found {
-			problem = "the folder of the collection is gone"
-		}
-		if isDeleted(item) && problem != "" {
-			items[index] = unreadableItem(item.Collection, item.ID, problem)
-		}
-	}
-	return nil
-}
-
 // changedItems returns what is in the file of a changed document. The name comes from the library, so it is spelled right. But
 // on some disks, a document with a similar name can have replaced this one since.
-func (s *session) changedItems(name opendivdb.DocumentName) []item {
+func (s *session) changedItems(change opendivdb.Change) []item {
+	name := change.DocumentName
 	document, err := s.database.Collection(name.Collection).Stored(name.ID)
 	document.Collection = name.Collection
 	switch {
+	case errors.Is(err, opendivdb.ErrNotFound) && !change.Deleted:
+		return []item{unreadableItem(name.Collection, name.ID, "the file is gone, but nobody deleted the document through the library")}
 	case errors.Is(err, opendivdb.ErrNotFound):
 		return []item{deletedItem(name.Collection, name.ID)}
 	case err != nil:
@@ -145,46 +125,32 @@ func (s *session) collections(_ context.Context, request collectionsRequest) (co
 	if request.Session != s.id {
 		return collectionsAnswer{}, errUnknownSession
 	}
-	problems, err := s.problems()
+	collections, err := s.database.Collections()
 	if err != nil {
 		return collectionsAnswer{}, err
 	}
-	return collectionsAnswer{Names: slices.Sorted(maps.Keys(problems))}, s.source.Check()
-}
-
-// problems returns the exact names of all collections, and for each the reason why it cannot be read, or an empty text.
-func (s *session) problems() (map[string]string, error) {
-	collections, err := s.database.Collections()
-	if err != nil {
-		return nil, err
-	}
-	problems := make(map[string]string, len(collections))
+	var answer collectionsAnswer
 	for _, collection := range collections {
-		problems[collection.Name] = ""
-		if collection.Err != nil {
-			problems[collection.Name] = collection.Err.Error()
-		}
+		answer.Names = append(answer.Names, collection.Name)
 	}
-	return problems, nil
+	return answer, s.source.Check()
 }
 
 func (s *session) list(ctx context.Context, request listRequest) (listAnswer, error) {
 	if request.Session != s.id {
 		return listAnswer{}, errUnknownSession
 	}
-	problems, err := s.problems()
-	if err != nil {
-		return listAnswer{}, err
-	}
 	answer := listAnswer{After: request.After, Through: request.After, End: true}
+	collection := s.database.Collection(request.Collection)
 	// Some disks also find the folder under a similar name, but there is no such collection.
-	problem, found := problems[request.Collection]
-	if !found || problem != "" {
-		answer.Problem = problem
+	if err := collection.Check(); err != nil {
+		if !hasNoFolder(err) {
+			answer.Problem = err.Error()
+		}
 		return answer, s.source.Check()
 	}
 	var started time.Time
-	for document, err := range s.database.Collection(request.Collection).AllAfter(request.After) {
+	for document, err := range collection.AllAfter(request.After) {
 		if err != nil && document.FileName == "" {
 			answer.Problem = err.Error()
 			break
@@ -199,9 +165,12 @@ func (s *session) list(ctx context.Context, request listRequest) (listAnswer, er
 			break
 		}
 		entry := listEntry{FileName: document.FileName}
-		if err != nil {
+		switch {
+		case err != nil:
 			entry.Problem = err.Error()
-		} else {
+		case document.FileName != document.ID && hasOtherFile(collection, document.Document):
+			entry.Problem = fmt.Sprintf("the file has an old version of the document %q, which is in another file", document.ID)
+		default:
 			entry.ID, entry.Fingerprint = document.ID, fingerprint(document.Document)
 		}
 		answer.Entries = append(answer.Entries, entry)
@@ -211,13 +180,24 @@ func (s *session) list(ctx context.Context, request listRequest) (listAnswer, er
 	return answer, s.source.Check()
 }
 
+// hasNoFolder reports whether an error of Collection.Check means that there is no collection with exactly this name.
+func hasNoFolder(err error) bool {
+	return errors.Is(err, opendivdb.ErrNotFound) || errors.Is(err, opendivdb.ErrInvalidName)
+}
+
+// hasOtherFile reports whether the file called like the document has something else. After a database was copied to a disk that
+// tells letter case apart, writing apple no longer replaces the file Apple, although the document in that is apple.
+func hasOtherFile(collection *opendivdb.Collection, document opendivdb.Document) bool {
+	current, err := collection.Stored(document.ID)
+	if errors.Is(err, opendivdb.ErrNotFound) {
+		return false
+	}
+	return err != nil || fingerprint(current) != fingerprint(document)
+}
+
 func (s *session) fetch(_ context.Context, request fetchRequest) (fetchAnswer, error) {
 	if request.Session != s.id {
 		return fetchAnswer{}, errUnknownSession
-	}
-	problems, err := s.problems()
-	if err != nil {
-		return fetchAnswer{}, err
 	}
 	var answer fetchAnswer
 	size := 0
@@ -225,25 +205,39 @@ func (s *session) fetch(_ context.Context, request fetchRequest) (fetchAnswer, e
 		if len(answer.Items) == s.limits.answerDocuments || size >= s.limits.answerBytes {
 			break
 		}
-		item := s.wantedItem(wanted, problems)
+		item := s.wantedItem(wanted)
 		answer.Items = append(answer.Items, item)
 		size += len(item.Data)
 	}
+	s.checkCollections(answer.Items)
 	answer.Answered = len(answer.Items)
+	var err error
 	answer.Position, err = s.finish(answer.Answered > 0)
 	return answer, err
 }
 
-// wantedItem says that a document is deleted unless there is one with exactly this collection and ID. Some disks also find the
-// file under similar names.
-func (s *session) wantedItem(wanted wantedDocument, problems map[string]string) item {
-	problem, found := problems[wanted.Collection]
-	switch {
-	case !found:
-		return deletedItem(wanted.Collection, wanted.ID)
-	case problem != "":
-		return unreadableItem(wanted.Collection, wanted.ID, problem)
+// checkCollections corrects items after they were read. A document of a collection that cannot be read is not deleted. And some
+// disks also find the folder under similar names, but there is no such collection.
+func (s *session) checkCollections(items []item) {
+	checked := make(map[string]error)
+	for index, item := range items {
+		problem, known := checked[item.Collection]
+		if !known {
+			problem = s.database.Collection(item.Collection).Check()
+			checked[item.Collection] = problem
+		}
+		switch {
+		case hasNoFolder(problem):
+			items[index] = deletedItem(item.Collection, item.ID)
+		case problem != nil && item.State == deleted:
+			items[index] = unreadableItem(item.Collection, item.ID, problem.Error())
+		}
 	}
+}
+
+// wantedItem says that a document is deleted unless there is one with exactly this ID. Some disks also find the file under
+// similar names.
+func (s *session) wantedItem(wanted wantedDocument) item {
 	document, err := s.database.Collection(wanted.Collection).Stored(wanted.FileName)
 	switch {
 	case errors.Is(err, opendivdb.ErrNotFound) || err == nil && document.ID != wanted.ID:

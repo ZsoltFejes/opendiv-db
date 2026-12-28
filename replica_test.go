@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -334,6 +335,46 @@ func TestPositionBelongsToItsSource(t *testing.T) {
 	}
 	close(followed)
 	readers.Wait()
+}
+
+func TestKeptCollections(t *testing.T) {
+	folder := t.TempDir()
+	expectKept := func(want ...string) {
+		t.Helper()
+		if got := openReplica(t, opendivdb.Config{Path: folder}).Kept(); !slices.Equal(got, want) {
+			t.Errorf("Kept returned %q, want %q", got, want)
+		}
+	}
+	replica := openReplica(t, opendivdb.Config{Path: folder})
+	expectKept()
+	for _, collection := range []string{"Herbs", "Fruits", "Herbs"} {
+		if err := replica.Keep(collection); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectKept("Fruits", "Herbs")
+	for count, run := range []string{"first", "second"} {
+		if err := replica.Follow("main", opendivdb.Position{Run: run, Count: uint64(count)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectKept("Fruits", "Herbs")
+	replica.Kept()[0] = "changed by the caller"
+	for range 2 {
+		if err := replica.Release("Herbs"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectKept("Fruits")
+	if source, position := replica.Position(); source != "main" || position.Run != "second" {
+		t.Errorf("Position returned %q, %v", source, position)
+	}
+	if err := os.Remove(filepath.Join(folder, ".opendivdb-identity")); err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.Keep("Herbs"); !errors.Is(err, opendivdb.ErrIdentity) {
+		t.Errorf("Keep without the identity file returned %v, want ErrIdentity", err)
+	}
 }
 
 func TestDatabaseKeepsItsFolder(t *testing.T) {

@@ -8,25 +8,25 @@ import (
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
 )
 
-func fruits(ids ...string) []opendivdb.DocumentName {
-	var names []opendivdb.DocumentName
+func fruits(ids ...string) []opendivdb.Change {
+	var changes []opendivdb.Change
 	for _, id := range ids {
-		names = append(names, opendivdb.DocumentName{Collection: "Fruits", ID: id})
+		changes = append(changes, opendivdb.Change{DocumentName: opendivdb.DocumentName{Collection: "Fruits", ID: id}})
 	}
-	return names
+	return changes
 }
 
 func TestChangeLog(t *testing.T) {
 	changes := newChangeLog(3)
-	expect := func(number uint64, limit int, want []opendivdb.DocumentName, wantNumbers []uint64, wantMore bool) {
+	expect := func(number uint64, limit int, want []opendivdb.Change, wantNumbers []uint64, wantMore bool) {
 		t.Helper()
 		found, more, known := changes.after(number, limit)
-		var names []opendivdb.DocumentName
+		var got []opendivdb.Change
 		var numbers []uint64
 		for _, change := range found {
-			names, numbers = append(names, change.name), append(numbers, change.number)
+			got, numbers = append(got, change.Change), append(numbers, change.number)
 		}
-		if !known || !slices.Equal(names, want) || !slices.Equal(numbers, wantNumbers) || more != wantMore {
+		if !known || !slices.Equal(got, want) || !slices.Equal(numbers, wantNumbers) || more != wantMore {
 			t.Errorf("after(%d, %d) returned %v, more %t, known %t; want %v with %v, %t", number, limit, found, more, known, want, wantNumbers, wantMore)
 		}
 	}
@@ -56,13 +56,16 @@ func TestChangeLog(t *testing.T) {
 	expectUnknown(1)
 	expect(2, 10, fruits("apple", "cherry", "plum"), []uint64{3, 4, 5}, false)
 	expect(2, 2, fruits("apple", "cherry"), []uint64{3, 4}, true)
-	plumInHerbs := []opendivdb.DocumentName{{Collection: "Herbs", ID: "plum"}}
+	plumInHerbs := []opendivdb.Change{{DocumentName: opendivdb.DocumentName{Collection: "Herbs", ID: "plum"}, Deleted: true}}
 	changes.add(plumInHerbs)
 	expect(5, 10, plumInHerbs, []uint64{6}, false)
 	expect(3, 10, append(fruits("cherry", "plum"), plumInHerbs...), []uint64{4, 5, 6}, false)
 	if latest := changes.latest(); latest != 6 {
 		t.Errorf("latest returned %d, want 6", latest)
 	}
+	plumInHerbs[0].Deleted = false // It was written again.
+	changes.add(plumInHerbs)
+	expect(5, 10, plumInHerbs, []uint64{7}, false)
 }
 
 func TestChangeLogTellsAboutChanges(t *testing.T) {
@@ -76,14 +79,14 @@ func TestChangeLogTellsAboutChanges(t *testing.T) {
 	changes.add(nil)
 	select {
 	case <-changed:
-		t.Error("changed although no name was added")
+		t.Error("changed although nothing was added")
 	default:
 	}
 	changes.add(fruits("apple"))
 	select {
 	case <-changed:
 	default:
-		t.Error("not changed after a name was added")
+		t.Error("not changed after something was added")
 	}
 	select {
 	case <-changes.changed():
@@ -97,7 +100,7 @@ func TestChangeLogStaysSmall(t *testing.T) {
 	for number := range 1000 {
 		changes.add(fruits(strconv.Itoa(number), "the same"))
 	}
-	if changes.names.Len() != 100 || len(changes.places) != 100 {
-		t.Errorf("the log has %d names and %d places, want 100", changes.names.Len(), len(changes.places))
+	if changes.changes.Len() != 100 || len(changes.places) != 100 {
+		t.Errorf("the log has %d changes and %d places, want 100", changes.changes.Len(), len(changes.places))
 	}
 }

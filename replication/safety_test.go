@@ -113,6 +113,31 @@ func TestRestoredMainCopy(t *testing.T) {
 }
 
 // A main copy that is restored to a state that the backup never went beyond has nothing to lose.
+// While a program is replaced by a new one, both can run for a moment, and the backup may reach the old one again.
+func TestOldProgramStillRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		write(t, both.database, "Fruits", "apple", 1)
+		stopOld, _ := both.start(t)
+		both.expectEqual(t)
+		if err := stopOld(); err != nil {
+			t.Fatal(err)
+		}
+		next := newServer(t, openDatabase(t, opendivdb.Config{Path: both.mainFolder}))
+		stopNew := both.connection.start(t, next)
+		time.Sleep(2 * time.Minute)
+		write(t, next.database, "Fruits", "pear", 1)
+		synctest.Wait()
+		if err := stopNew(); err != nil {
+			t.Fatal(err)
+		}
+		both.connection.start(t, both.server)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		both.expectEqual(t)
+	})
+}
+
 func TestRestoredToTheSameState(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
@@ -291,36 +316,214 @@ func TestChangesDoNotHideTheLoss(t *testing.T) {
 	})
 }
 
-// The names of the lost documents are still in the list of changes, but nobody deleted them through the library.
-func TestFolderLostAfterChanges(t *testing.T) {
+// The numbers of missing documents look harmless again after a while, but the owner has not decided anything.
+func TestKeptUntilTheOwnerDecides(t *testing.T) {
+	for _, test := range []struct {
+		count     int
+		folderToo bool
+		added     int
+	}{{20, false, 21}, {20, true, 21}, {1, true, 1}} {
+		t.Run(fmt.Sprintf("%d lost, folder %t, %d new", test.count, test.folderToo, test.added), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				both := newPair(t)
+				both.copied(t, test.count)
+				both.lose(t, test.count, test.folderToo)
+				write(t, both.database, "Herbs", "basil", 1)
+				_, stop := both.start(t)
+				both.expectKept(t, test.count)
+				for number := range test.added {
+					write(t, both.database, "Fruits", fmt.Sprint("new ", number), number)
+				}
+				time.Sleep(11 * time.Minute)
+				synctest.Wait()
+				both.expectKept(t, test.count+test.added, fmt.Sprintf("%d of %d", test.count, test.count+test.added))
+
+				// Another program continues with the same folder.
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				both.backup = both.connection.backup(t, opendivdb.Config{Path: both.backupFolder}, testKey)
+				stop = run(t, both.backup)
+				synctest.Wait()
+				both.expectKept(t, test.count+test.added)
+
+				if err := stop(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(filepath.Join(both.backupFolder, "Fruits")); err != nil {
+					t.Fatal(err)
+				}
+				run(t, both.backup)
+				synctest.Wait()
+				both.expectEqual(t)
+				if kept := both.backup.replica.Kept(); len(kept) != 0 {
+					t.Errorf("%q are still kept", kept)
+				}
+			})
+		})
+	}
+}
+
+// While a collection cannot be read, nobody knows whether its documents are back.
+func TestKeptWhileNotAvailable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
-		for number := range 5 {
+		both.copied(t, 20)
+		both.lose(t, 20, false)
+		write(t, both.database, "Herbs", "basil", 1)
+		both.start(t)
+		both.expectKept(t, 20)
+		folder := filepath.Join(both.mainFolder, "Fruits")
+		if err := os.Chmod(folder, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(folder, 0o755)
+		if _, err := os.ReadDir(folder); err == nil {
+			t.Skip("this user can read everything")
+		}
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		both.expectKept(t, 20, "permission denied")
+		if err := os.Chmod(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for number := range 21 {
+			write(t, both.database, "Fruits", fmt.Sprint("new ", number), number)
+		}
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		both.expectKept(t, 41, "20 of 41")
+	})
+}
+
+// The files came back, but nobody can read them, for example because they were encrypted with another key.
+func TestKeptWhileDamaged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.copied(t, 20)
+		both.lose(t, 20, false)
+		write(t, both.database, "Herbs", "basil", 1)
+		both.start(t)
+		both.expectKept(t, 20)
+		for number := range 20 {
+			writeFile(t, both.mainFolder, "Fruits", fmt.Sprintf("%03d", number), "damaged")
+		}
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		if status := both.backup.Status(); status.NotCopiedCount != 20 {
+			t.Errorf("the status is %+v, want each damaged document in it", status)
+		}
+		both.lose(t, 20, false)
+		for number := range 21 {
+			write(t, both.database, "Fruits", fmt.Sprint("new ", number), number)
+		}
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		both.expectKept(t, 41, "20 of 41")
+	})
+}
+
+// The comparison found that the documents changed, and wants to fetch them when they are gone.
+func TestLostBeforeFetching(t *testing.T) {
+	for _, folderToo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("folder %t", folderToo), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				both := newPair(t)
+				both.copied(t, 30)
+				for number := range 30 {
+					write(t, both.database, "Fruits", fmt.Sprintf("%03d", number), "changed while the backup was away")
+				}
+				write(t, both.database, "Herbs", "basil", 1)
+				steps := both.steps(t)
+				steps.until(t, func() bool { return len(steps.comparison.wanted) == 30 })
+				both.lose(t, 30, folderToo)
+				steps.until(t, never)
+				if documents, err := both.backup.Database().Collection("Fruits").Documents(); err != nil || len(documents) != 30 {
+					t.Errorf("the backup has %d documents, %v, want 30", len(documents), err)
+				}
+				if status := both.backup.Status(); status.NotCopiedCount != 1 {
+					t.Errorf("the status is %+v, want the collection in it", status)
+				}
+			})
+		})
+	}
+}
+
+// Deletions through the library that are still on their way are no loss.
+func TestDeletionsOnTheirWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.copied(t, 20)
+		both.server.limits.answerDocuments = 2
+		steps := both.steps(t)
+		steps.until(t, func() bool { return len(steps.comparison.unlisted) > 0 })
+		for number := range 20 {
+			remove(t, both.database, "Fruits", fmt.Sprintf("%03d", number))
+		}
+		for steps.comparison.next != nil { // As in follower.follow.
+			if err := steps.comparison.next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			steps.followChangesNow(t)
+		}
+		expectEqualCopies(t, both.database, both.backup)
+		if status := both.backup.Status(); status.NotCopiedCount != 0 {
+			t.Errorf("reported are %+v", status.NotCopied)
+		}
+	})
+}
+
+// Programs also delete what was never there, for example when they clean up.
+func TestDeletedInMissingCollection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		write(t, both.database, "Fruits", "apple", 1)
+		both.start(t)
+		remove(t, both.database, "Sessions", "expired")
+		synctest.Wait()
+		both.expectEqual(t)
+	})
+}
+
+// The names of the lost documents are still in the list of changes, but nobody deleted them through the library.
+func TestFilesLostAfterChanges(t *testing.T) {
+	for _, folderToo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("folder %t", folderToo), func(t *testing.T) {
+			testFilesLostAfterChanges(t, folderToo)
+		})
+	}
+}
+
+func testFilesLostAfterChanges(t *testing.T, folderToo bool) {
+	const count = 20
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		for number := range count {
 			write(t, both.database, "Fruits", fmt.Sprintf("%03d", number), number)
 		}
 		both.start(t)
 		both.expectEqual(t)
 		both.connection.interrupt()
-		for number := range 5 {
+		for number := range count {
 			write(t, both.database, "Fruits", fmt.Sprintf("%03d", number), "changed")
 		}
-		both.lose(t, 5, true)
+		both.lose(t, count, folderToo)
 		write(t, both.database, "Herbs", "basil", 1)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if documents, err := both.backup.Database().Collection("Fruits").Documents(); err != nil || len(documents) != 5 {
-			t.Errorf("the backup has %d documents, %v, want 5", len(documents), err)
+		if documents, err := both.backup.Database().Collection("Fruits").Documents(); err != nil || len(documents) != count {
+			t.Errorf("the backup has %d documents, %v, want %d", len(documents), err, count)
 		}
-		if status := both.backup.Status(); status.NotCopiedCount != 5 || status.Problem != nil {
+		if status := both.backup.Status(); status.NotCopiedCount != count || status.Problem != nil {
 			t.Errorf("the status is %+v", status)
 		}
 		time.Sleep(11 * time.Minute)
 		synctest.Wait()
-		both.expectKept(t, 5, "5 of 5", "folder")
+		both.expectKept(t, count, "20 of 20")
 	})
 }
 
-// Without permission to list the folder, its documents can still be read, but nobody can say which ones are missing.
+// Without permission to list the folder, its documents can still be read, written and deleted.
 func TestChangesInFolderThatCannotBeListed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
@@ -336,21 +539,13 @@ func TestChangesInFolderThatCannotBeListed(t *testing.T) {
 		if _, err := os.ReadDir(folder); err == nil {
 			t.Skip("this user can read everything")
 		}
-		both.connection.interrupt() // So that both changes arrive together.
 		remove(t, both.database, "Fruits", "pear")
 		write(t, both.database, "Fruits", "apple", 2)
-		time.Sleep(time.Second)
 		synctest.Wait()
-		fruits := both.backup.Database().Collection("Fruits")
-		if apple, err := fruits.Document("apple"); err != nil || string(apple.Data) != "2" {
-			t.Errorf("the changed document is %s, %v, want 2", apple.Data, err)
+		if err := os.Chmod(folder, 0o755); err != nil {
+			t.Fatal(err)
 		}
-		if _, err := fruits.Document("pear"); err != nil {
-			t.Errorf("the missing document was not kept: %v", err)
-		}
-		if status := both.backup.Status(); status.NotCopiedCount != 1 || status.NotCopied[0].ID != "pear" {
-			t.Errorf("the status is %+v, want the missing document in it", status)
-		}
+		both.expectEqual(t)
 	})
 }
 
