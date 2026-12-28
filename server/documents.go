@@ -43,7 +43,8 @@ func (s *Server) documentRoutes() map[string]map[string]route {
 			http.MethodPut:    {ofDocument, s.saveDocument},
 			http.MethodDelete: {ofDocument, s.deleteDocument},
 		},
-		protocol.QueryPath: {http.MethodPost: {inCollection, s.query}},
+		protocol.QueryPath:     {http.MethodPost: {inCollection, s.query}},
+		protocol.SubscribePath: {http.MethodPost: {inCollection, s.subscribe}},
 	}
 }
 
@@ -214,12 +215,17 @@ func (c condition) save(collection *opendivdb.Collection, id string, value json.
 	return collection.WriteIfUnchanged(id, previous, value)
 }
 
-func (s *Server) query(exchange *exchange, names names) error {
+// selected returns what the body of a request asks for.
+func (s *Server) selected(exchange *exchange, names names) (selection, error) {
 	var wanted protocol.Query
 	if err := protocol.DecodeRequest(exchange.body(s.largestQuery()), &wanted); err != nil {
-		return err
+		return nil, err
 	}
-	selected, err := selectionOf(s.database.Collection(names.collection), wanted)
+	return selectionOf(s.database.Collection(names.collection), wanted)
+}
+
+func (s *Server) query(exchange *exchange, names names) error {
+	selected, err := s.selected(exchange, names)
 	if err != nil {
 		return err
 	}
@@ -239,6 +245,7 @@ type selection interface {
 	OrderBy(field string, direction opendivdb.Direction) *opendivdb.Query
 	Limit(count int) *opendivdb.Query
 	Documents() ([]opendivdb.Document, error)
+	Subscribe() (*opendivdb.Subscription, error)
 }
 
 // selectionOf returns ErrInvalidFilter for what only the message can have wrong. The rest is checked by the database.

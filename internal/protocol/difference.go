@@ -47,7 +47,7 @@ func Difference(previous, current []opendivdb.Document) Message {
 	for position, document := range current {
 		currentIDs[document.ID] = struct{}{}
 		previousPosition, found := previousPositions[document.ID]
-		if !found || !sameVersion(previous[previousPosition], document) {
+		if !found || !SameVersion(previous[previousPosition], document) {
 			message.Changed = append(message.Changed, Placed{Position: position, Document: document})
 			continue
 		}
@@ -75,8 +75,9 @@ func completeResult(documents []opendivdb.Document) Message {
 	return message
 }
 
-func sameVersion(first, second opendivdb.Document) bool {
-	return first.Collection == second.Collection && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
+// SameVersion reports whether the names, times and data of two documents are the same.
+func SameVersion(first, second opendivdb.Document) bool {
+	return first.Collection == second.Collection && first.ID == second.ID && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
 }
 
 // Apply returns the result after previous, which stays as it is. The two share the data of documents that did not change.

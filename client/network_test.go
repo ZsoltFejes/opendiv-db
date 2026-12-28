@@ -32,6 +32,8 @@ type setup struct {
 	testnetwork.Network
 	certificate tls.Certificate
 	config      Config
+	// serverConfig is what a server of this project uses from its next start on, together with the certificate.
+	serverConfig server.Config
 	// folder and database belong to the server. They are empty if it is not one of this project.
 	folder   string
 	database *opendivdb.Database
@@ -44,6 +46,7 @@ func newSetup(t testing.TB) *setup {
 	t.Helper()
 	prepared := &setup{stop: func() {}}
 	prepared.SendBuffer = 64 << 10
+	prepared.serverConfig.Password = testPassword
 	prepared.certificate, _ = testnetwork.Certificate(t, "db.example")
 	prepared.config = Config{Address: testAddress, Password: testPassword, CAFile: caFile(t, prepared.certificate)}
 	return prepared
@@ -64,19 +67,27 @@ func caFile(t testing.TB, certificate tls.Certificate) string {
 func started(t testing.TB) *setup {
 	t.Helper()
 	running := newSetup(t)
-	running.folder = t.TempDir()
+	running.start(t)
+	return running
+}
+
+// start starts a server with an empty database.
+func (s *setup) start(t testing.TB) {
+	t.Helper()
+	s.folder = t.TempDir()
 	var err error
-	if running.database, err = opendivdb.Open(opendivdb.Config{Path: running.folder}); err != nil {
+	if s.database, err = opendivdb.Open(opendivdb.Config{Path: s.folder}); err != nil {
 		t.Fatal(err)
 	}
-	running.serve(t, running.database)
-	return running
+	s.serve(t, s.database)
 }
 
 // serve starts a server for the database. It runs until stop is called or the test ends.
 func (s *setup) serve(t testing.TB, database *opendivdb.Database) {
 	t.Helper()
-	running, err := server.New(database, server.Config{Password: testPassword, Certificate: s.certificate})
+	config := s.serverConfig
+	config.Certificate = s.certificate
+	running, err := server.New(database, config)
 	if err != nil {
 		t.Fatal(err)
 	}

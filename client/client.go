@@ -6,6 +6,9 @@
 // connection breaks or does not come in time, the methods return an error and do not try again. A change can have been saved
 // then or not. To repeat adding safely, choose the ID yourself and use Write.
 //
+// A Subscription returns the result of a query each time it changes, whoever changes it. It survives broken connections and
+// restarts of the server.
+//
 // Without a deadline in the context, a request takes as long as the server needs. It gives up after a minute without a
 // connection, and when the server has not reacted for 45 seconds.
 package client
@@ -131,7 +134,8 @@ func open(config Config, dial dialFunc) (*Database, error) {
 	return database, nil
 }
 
-// Close ends all requests and connections. Requests in progress and later ones return ErrClosed. Closing again does nothing.
+// Close ends all requests, subscriptions and connections. Requests in progress and later ones return ErrClosed, and so does
+// Subscription.Next. Closing again does nothing.
 func (d *Database) Close() error {
 	d.close()
 	return nil

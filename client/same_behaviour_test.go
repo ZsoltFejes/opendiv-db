@@ -35,12 +35,18 @@ type (
 		Where(field string, operator opendivdb.Operator, value any) anyQuery
 		OrderBy(field string, direction opendivdb.Direction) anyQuery
 		Limit(count int) anyQuery
+		Subscribe() (anySubscription, error)
 	}
 	anyQuery interface {
 		OrderBy(field string, direction opendivdb.Direction) anyQuery
 		Limit(count int) anyQuery
 		After(document opendivdb.Document) anyQuery
 		Documents() ([]opendivdb.Document, error)
+		Subscribe() (anySubscription, error)
+	}
+	anySubscription interface {
+		Next(ctx context.Context) ([]opendivdb.Document, error)
+		Unsubscribe()
 	}
 )
 
@@ -62,6 +68,12 @@ func (c embeddedCollection) OrderBy(field string, direction opendivdb.Direction)
 }
 func (c embeddedCollection) Limit(count int) anyQuery {
 	return embeddedQuery{c.Collection.Limit(count)}
+}
+func (c embeddedCollection) Subscribe() (anySubscription, error) {
+	return c.Collection.Subscribe()
+}
+func (q embeddedQuery) Subscribe() (anySubscription, error) {
+	return q.Query.Subscribe()
 }
 func (q embeddedQuery) OrderBy(field string, direction opendivdb.Direction) anyQuery {
 	return embeddedQuery{q.Query.OrderBy(field, direction)}
@@ -122,6 +134,12 @@ func (c remoteCollection) OrderBy(field string, direction opendivdb.Direction) a
 func (c remoteCollection) Limit(count int) anyQuery {
 	return remoteQuery{c.Collection.Limit(count), c.ctx}
 }
+func (c remoteCollection) Subscribe() (anySubscription, error) {
+	return c.Collection.Subscribe(c.ctx)
+}
+func (q remoteQuery) Subscribe() (anySubscription, error) {
+	return q.Query.Subscribe(q.ctx)
+}
 func (q remoteQuery) OrderBy(field string, direction opendivdb.Direction) anyQuery {
 	return remoteQuery{q.Query.OrderBy(field, direction), q.ctx}
 }
@@ -159,6 +177,8 @@ var comparedErrors = map[string]error{
 	"replica":        opendivdb.ErrReplica,
 	"read-only":      opendivdb.ErrReadOnly,
 	"unavailable":    opendivdb.ErrUnavailable,
+	"unsubscribed":   opendivdb.ErrSubscriptionClosed,
+	"canceled":       context.Canceled,
 }
 
 // String returns the IDs and the data of the documents, or the error.
@@ -214,6 +234,44 @@ func (p *place) damage(collection, id string) {
 	p.t.Helper()
 	if err := os.WriteFile(filepath.Join(p.folder, collection, id), []byte("damaged"), 0o600); err != nil {
 		p.t.Fatal(err)
+	}
+}
+
+// subscribe returns a subscription that ends with the case.
+func (p *place) subscribe(source interface {
+	Subscribe() (anySubscription, error)
+}) anySubscription {
+	p.t.Helper()
+	subscription, err := source.Subscribe()
+	if err != nil {
+		p.t.Fatalf("Subscribe: %v", err)
+	}
+	p.t.Cleanup(subscription.Unsubscribe)
+	return subscription
+}
+
+// next notes what Next returns, or that it is canceled if it has nothing to return. No time passes meanwhile.
+func (p *place) next(step string, subscription anySubscription) []opendivdb.Document {
+	synctest.Wait() // The changes so far have arrived then.
+	ctx, cancel := context.WithCancel(p.t.Context())
+	var documents []opendivdb.Document
+	var err error
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		documents, err = subscription.Next(ctx)
+	}()
+	synctest.Wait()
+	cancel()
+	<-ended
+	p.noteList(step, slices.Clone(documents), err)
+	return documents
+}
+
+func (p *place) delete(collection, id string) {
+	p.t.Helper()
+	if err := p.Collection(collection).Delete(id); err != nil {
+		p.t.Fatalf("deleting %s/%s: %v", collection, id, err)
 	}
 }
 
@@ -573,6 +631,230 @@ var sameBehaviour = []struct {
 			p.noteList("query", documents, err)
 		}
 	}},
+	{name: "subscription to a collection", run: func(p *place) {
+		subscription := p.subscribe(p.Collection("Fruits"))
+		p.next("empty", subscription)
+		p.next("nothing happened", subscription)
+		p.write("Fruits", "pear", 1)
+		p.next("added", subscription)
+		p.write("Fruits", "apple", 1)
+		p.next("another one", subscription)
+		p.write("Vegetables", "carrot", 1)
+		p.next("other collection", subscription)
+		p.write("Fruits", "pear", 2)
+		p.next("changed", subscription)
+		p.delete("Fruits", "apple")
+		p.next("deleted", subscription)
+		p.next("nothing happened again", subscription)
+		p.next("another subscription", p.subscribe(p.Collection("Fruits")))
+	}, want: `
+		error canceled
+		pear=1
+		apple=1 pear=1
+		error canceled
+		apple=1 pear=2
+		pear=2
+		error canceled
+		pear=2`},
+	{name: "subscription to a query", run: func(p *place) {
+		p.writeJSON("Numbers", `{"N":5}`, `{"N":3}`, `{"N":4}`, `{"N":1}`)
+		subscription := p.subscribe(p.Collection("Numbers").Where("N", opendivdb.Greater, 1).OrderBy("N", opendivdb.Descending).Limit(2))
+		p.next("first", subscription)
+		p.write("Numbers", "d", json.RawMessage(`{"N":2}`))
+		p.next("behind the limit", subscription)
+		p.write("Numbers", "b", json.RawMessage(`{"N":9}`))
+		p.next("moved to the front", subscription)
+		p.write("Numbers", "b", json.RawMessage(`{"N":0}`))
+		p.next("filtered out", subscription)
+		p.write("Numbers", "e", json.RawMessage(`{"N":4}`))
+		p.next("same value", subscription)
+	}, want: `a={"N":5} c={"N":4}
+		error canceled
+		b={"N":9} a={"N":5}
+		a={"N":5} c={"N":4}
+		error canceled`},
+	{name: "slow reader", run: func(p *place) {
+		subscription := p.subscribe(p.Collection("Fruits"))
+		p.write("Fruits", "apple", 0)
+		p.next("before the first call", subscription)
+		for number := range 10 {
+			p.write("Fruits", "apple", number)
+			synctest.Wait()
+		}
+		p.next("latest", subscription)
+		p.next("only once", subscription)
+		p.write("Fruits", "pear", 1)
+		synctest.Wait()
+		p.delete("Fruits", "pear")
+		p.next("there and back", subscription)
+	}, want: `apple=0
+		apple=9
+		error canceled
+		error canceled`},
+	{name: "subscription goes on after a failed query", run: func(p *place) {
+		p.writeJSON("Numbers", `{"N":5}`)
+		subscription := p.subscribe(p.Collection("Numbers").Where("N", opendivdb.Greater, 1))
+		p.next("first", subscription)
+		p.write("Numbers", "b", json.RawMessage(`{"N":"text"}`))
+		p.next("failed", subscription)
+		p.next("returned once", subscription)
+		p.write("Numbers", "a", json.RawMessage(`{"N":6}`))
+		p.next("failed again", subscription)
+		p.next("returned once again", subscription)
+		p.write("Numbers", "a", json.RawMessage(`{"N":5}`))
+		synctest.Wait()
+		p.delete("Numbers", "b")
+		p.next("same result as before", subscription)
+		p.write("Numbers", "b", json.RawMessage(`{"N":"text"}`))
+		synctest.Wait()
+		p.delete("Numbers", "b")
+		p.next("failed between two calls", subscription)
+	}, want: `a={"N":5}
+		error invalid filter
+		error canceled
+		error invalid filter
+		error canceled
+		a={"N":5}
+		error canceled`},
+	{name: "subscription to a query that fails at first", run: func(p *place) {
+		p.write("Fruits", "apple", 1)
+		p.damage("Fruits", "pear")
+		subscription := p.subscribe(p.Collection("Fruits"))
+		p.next("failed", subscription)
+		p.write("Fruits", "pear", 2)
+		p.next("repaired", subscription)
+	}, want: `error unreadable
+		apple=1 pear=2`},
+	{name: "subscriptions that are not possible", run: func(p *place) {
+		for _, name := range []string{"", "..", "a/b"} {
+			_, err := p.Collection(name).Subscribe()
+			p.noteError("collection "+name, err)
+			_, err = p.Collection(name).Limit(1).Subscribe()
+			p.noteError("query "+name, err)
+		}
+		p.next("name that is too long", p.subscribe(p.Collection(strings.Repeat("x", 300)))) // Only the disk knows that.
+		fruits := p.Collection("Fruits")
+		for _, query := range []anyQuery{fruits.Limit(0), fruits.Where("N", "~", 1), fruits.Where("N", opendivdb.Equal, []int{1}), fruits.OrderBy("N", "up"), fruits.Limit(1).After(opendivdb.Document{ID: "a"})} {
+			_, err := query.Subscribe()
+			p.noteError("invalid query", err)
+		}
+	}, want: strings.Repeat("error invalid name\n", 7) + strings.Repeat("error invalid filter\n", 5)},
+	{name: "unsubscribing", run: func(p *place) {
+		fruits := p.Collection("Fruits")
+		subscription, other := p.subscribe(fruits), p.subscribe(fruits)
+		p.next("first", subscription)
+		p.next("first of the other", other)
+		ended := make(chan error)
+		for range 3 {
+			go func() { _, err := subscription.Next(p.t.Context()); ended <- err }()
+		}
+		synctest.Wait()
+		p.write("Vegetables", "carrot", 1)
+		subscription.Unsubscribe()
+		for range 3 {
+			p.noteError("waiting", <-ended)
+		}
+		subscription.Unsubscribe()
+		p.write("Fruits", "apple", 1)
+		p.next("after the end", subscription)
+		canceled, cancel := context.WithCancel(p.t.Context())
+		cancel()
+		_, err := subscription.Next(canceled)
+		p.noteError("with a context that has ended", err)
+		p.next("the other", other)
+		p.write("Fruits", "apple", 2)
+		synctest.Wait()
+		other.Unsubscribe()
+		p.next("result that nobody asked for", other)
+	}, want: `
+
+		error unsubscribed
+		error unsubscribed
+		error unsubscribed
+		error unsubscribed
+		error unsubscribed
+		apple=1
+		error unsubscribed`},
+	{name: "context of Next", run: func(p *place) {
+		subscription := p.subscribe(p.Collection("Fruits"))
+		p.write("Fruits", "apple", 1)
+		synctest.Wait()
+		canceled, cancel := context.WithCancel(p.t.Context())
+		cancel()
+		for range 50 { // A random choice between the result and the end would often pass.
+			_, err := subscription.Next(canceled)
+			p.noteError("ended before", err)
+		}
+		p.next("nothing is lost", subscription)
+		waiting, cancel := context.WithCancel(p.t.Context())
+		ended := make(chan error)
+		for range 3 {
+			go func() { _, err := subscription.Next(waiting); ended <- err }()
+		}
+		synctest.Wait()
+		cancel()
+		for range 3 {
+			p.noteError("ended while waiting", <-ended)
+		}
+		p.write("Fruits", "apple", 2)
+		p.next("after that", subscription)
+	}, want: strings.Repeat("error canceled\n", 50) + "apple=1\n" + strings.Repeat("error canceled\n", 3) + "apple=2"},
+	{name: "several calls of Next at the same time", run: func(p *place) {
+		subscription := p.subscribe(p.Collection("Fruits"))
+		p.next("first", subscription)
+		ctx, cancel := context.WithCancel(p.t.Context())
+		results := make(chan note, 4)
+		for range 4 {
+			go func() {
+				documents, err := subscription.Next(ctx)
+				results <- note{documents: documents, err: err}
+			}()
+		}
+		for number := range 3 { // Each result is returned to one of them.
+			synctest.Wait()
+			p.write("Fruits", "apple", number)
+			result := <-results
+			p.noteList("next", result.documents, result.err)
+		}
+		synctest.Wait()
+		cancel()
+		p.noteError("left", (<-results).err)
+	}, want: `
+		apple=0
+		apple=1
+		apple=2
+		error canceled`},
+	{name: "changing returned documents", run: func(p *place) {
+		p.write("Fruits", "apple", "original")
+		p.write("Fruits", "pear", "original")
+		subscription := p.subscribe(p.Collection("Fruits"))
+		change := func(documents []opendivdb.Document) {
+			copy(documents[0].Data, "changed ")
+			documents[0].ID = "changed"
+			documents[1] = opendivdb.Document{}
+		}
+		first, err := subscription.Next(p.t.Context())
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		change(first)
+		p.next("no change", subscription)
+		p.write("Fruits", "plum", 1)
+		change(p.next("next", subscription))
+		p.delete("Fruits", "plum")
+		p.next("last", subscription)
+	}},
+	{name: "results of subscriptions are never nil", run: func(p *place) {
+		p.write("Fruits", "apple", 1)
+		subscription := p.subscribe(p.Collection("Fruits"))
+		p.next("first", subscription)
+		p.delete("Fruits", "apple")
+		for _, empty := range []anySubscription{subscription, p.subscribe(p.Collection("Missing"))} {
+			if documents, err := empty.Next(p.t.Context()); documents == nil || len(documents) > 0 || err != nil {
+				p.t.Errorf("Next returned %#v, %v", documents, err)
+			}
+		}
+	}},
 }
 
 func (p *place) noteCollections() {
@@ -595,7 +877,7 @@ var unusualNames = []string{
 
 type kind string
 
-type flag bool
+type enabled bool
 
 // storedValues are converted to JSON in all the ways there are.
 var storedValues = []any{
@@ -659,7 +941,7 @@ var filterValues = []any{
 	5, -3, int8(5), int16(5), int32(5), int64(9007199254740993), int64(math.MinInt64), uint(5), uint8(5), uint16(5), uint32(5), uint64(math.MaxUint64), uintptr(5),
 	5.0, 0.1, float32(0.1), float32(16777216), math.Copysign(0, -1), math.MaxFloat64, math.Inf(1), math.Inf(-1), math.NaN(), 9007199254740992.0,
 	"a", "", "B", "ä", "🍎", "5", "<", "true", "2024-05-01T10:00:00Z", kind("b"),
-	true, false, flag(true),
+	true, false, enabled(true),
 	time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC), time.Date(2024, 5, 1, 12, 0, 0, 1, time.FixedZone("", 7200)), time.Date(1969, 12, 31, 23, 59, 59, 5e8, time.UTC),
 	time.Time{}, time.Date(20000, 1, 1, 0, 0, 0, 0, time.UTC),
 	nil, []int{1}, map[string]int{}, struct{}{}, json.Number("5"), time.Second, new(int), complex(1, 0), []byte("a"),

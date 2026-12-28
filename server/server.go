@@ -165,9 +165,9 @@ var errRunning = errors.New("server: this is running already")
 
 // Serve does the same as ListenAndServe with a listener, which it closes. The listener must not encrypt anything itself.
 //
-// When ctx ends, Serve accepts no more requests and gives those in progress 5 seconds. Then it closes all connections.
-// Everything that it started has ended when it returns. What a request does with the database cannot be interrupted, so it
-// can take longer in a very large collection.
+// When ctx ends, Serve accepts no more requests, ends all subscriptions, and gives the other requests in progress 5 seconds.
+// Then it closes all connections. Everything that it started has ended when it returns. What a request does with the database
+// cannot be interrupted, so it can take longer in a very large collection.
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	defer listener.Close()
 	if !s.running.CompareAndSwap(false, true) {
@@ -178,7 +178,9 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	// Connections and the requests in progress go on for a while after ctx has ended.
 	connected, disconnect := context.WithCancel(context.WithoutCancel(ctx))
 	defer disconnect()
-	session := newSession(s)
+	serving, stopServing := context.WithCancel(ctx)
+	defer stopServing()
+	session := newSession(serving, s)
 	web := session.webServer(connected)
 	served := make(chan struct{})
 	var err error
@@ -191,8 +193,8 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	select {
 	case <-served:
 	case <-ctx.Done():
-		// A request that has no end of its own must watch ctx, because stop waits for it.
 	}
+	stopServing() // The subscriptions also have to end if the listener failed.
 	session.stop(web, connected, disconnect)
 	<-served
 	if ctx.Err() != nil {

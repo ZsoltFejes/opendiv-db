@@ -1,6 +1,7 @@
 package protocol_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -223,4 +224,25 @@ func FuzzApply(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestSameVersion(t *testing.T) {
+	first := opendivdb.Document{Collection: "Fruits", ID: "apple", UpdatedAt: time.Unix(1, 0), Data: json.RawMessage("1")}
+	for name, test := range map[string]struct {
+		change func(document *opendivdb.Document)
+		want   bool
+	}{
+		"nothing":    {func(*opendivdb.Document) {}, true},
+		"time zone":  {func(document *opendivdb.Document) { document.UpdatedAt = document.UpdatedAt.UTC() }, true},
+		"collection": {func(document *opendivdb.Document) { document.Collection = "Nuts" }, false},
+		"ID":         {func(document *opendivdb.Document) { document.ID = "pear" }, false},
+		"time":       {func(document *opendivdb.Document) { document.UpdatedAt = time.Unix(1, 1) }, false},
+		"data":       {func(document *opendivdb.Document) { document.Data = json.RawMessage("2") }, false},
+	} {
+		second := first
+		test.change(&second)
+		if got := protocol.SameVersion(first, second); got != test.want {
+			t.Errorf("%s: SameVersion returned %t", name, got)
+		}
+	}
 }

@@ -26,6 +26,10 @@ const (
 	SubscribePath   = "/v1/subscribe"
 )
 
+// SubscriptionType is the Content-Type of the answer to SubscribePath, which has one Message on each line and no end. Clients
+// know by it that the answer comes from a server of this project.
+const SubscriptionType = "application/x-ndjson"
+
 // The parameters in the URL of a request, which say what it is about. PingPath and CollectionsPath have none, DocumentPath has
 // both, and the others only the collection.
 const (

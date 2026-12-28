@@ -19,7 +19,7 @@ func (s *session) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		panic(http.ErrAbortHandler) // The connection is closed already, so nobody waits for an answer.
 	}
 	defer s.requests.end()
-	exchange := newExchange(writer, request)
+	exchange := newExchange(s, writer, request)
 	defer exchange.abandonBody()
 	defer s.reportPanic(request)
 	if !s.password.isIn(request) {
@@ -31,11 +31,7 @@ func (s *session) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	connectionOf(request).trust()
 	exchange.wait()
 	if err := s.answer(exchange); err != nil {
-		status, problem := protocol.ProblemOf(err)
-		if status >= http.StatusInternalServerError {
-			s.summary.add(serverError(problem.Code, err), request.RemoteAddr)
-		}
-		exchange.fail(status, problem)
+		exchange.fail(exchange.problemOf(err))
 	}
 }
 
@@ -67,6 +63,7 @@ func (s *session) reportPanic(request *http.Request) {
 
 // exchange is a request and its answer.
 type exchange struct {
+	session    *session
 	writer     http.ResponseWriter
 	request    *http.Request
 	controller *http.ResponseController
@@ -74,13 +71,23 @@ type exchange struct {
 	bodyEnded bool
 }
 
-func newExchange(writer http.ResponseWriter, request *http.Request) *exchange {
+func newExchange(session *session, writer http.ResponseWriter, request *http.Request) *exchange {
 	return &exchange{
+		session:    session,
 		writer:     writer,
 		request:    request,
 		controller: http.NewResponseController(writer),
 		bodyEnded:  request.ContentLength == 0,
 	}
+}
+
+// problemOf returns what the client gets for err, and counts it for the log if the reason is on this side.
+func (e *exchange) problemOf(err error) (status int, problem protocol.Problem) {
+	status, problem = protocol.ProblemOf(err)
+	if status >= http.StatusInternalServerError {
+		e.session.summary.add(serverError(problem.Code, err), e.request.RemoteAddr)
+	}
+	return status, problem
 }
 
 // refuse answers a request without the right password, and ends the connection. The answer does not depend on the request.
@@ -102,6 +109,18 @@ func (e *exchange) limitReading() {
 
 func (e *exchange) limitWriting() {
 	_ = e.controller.SetWriteDeadline(time.Now().Add(longestStandstill))
+}
+
+// breakOff ends the answer at once, also if it is waiting for a client that does not read. Another goroutine can call it, but only
+// until the request has been answered.
+func (e *exchange) breakOff() {
+	if e.request.ProtoMajor == 1 {
+		// The connection has no other requests. net/http would try for 5 seconds to say goodbye to the client.
+		connectionOf(e.request).Close()
+		return
+	}
+	// For a time in the past, HTTP/2 resets the stream. No later limit takes that back.
+	_ = e.controller.SetWriteDeadline(time.Unix(1, 0))
 }
 
 // abandonBody is called before an answer and at the end, also after a panic. With HTTP/1.1, net/http would otherwise wait for
@@ -171,15 +190,21 @@ const largestStep = 4 << 10
 // answerWriter writes the body of an answer, for as long as it takes, but only as long as the client goes on reading.
 type answerWriter struct {
 	*exchange
-	status  int
-	started bool
+	status int
+	// started says that the status was sent, and broken that the client cannot get the rest.
+	started, broken bool
+}
+
+func (w *answerWriter) start() {
+	w.started = true
+	w.abandonBody()
+	w.limitWriting()
+	w.writer.WriteHeader(w.status)
 }
 
 func (w *answerWriter) Write(content []byte) (int, error) {
 	if !w.started {
-		w.started = true
-		w.abandonBody()
-		w.writer.WriteHeader(w.status)
+		w.start()
 	}
 	written := 0
 	for written < len(content) {
@@ -187,6 +212,7 @@ func (w *answerWriter) Write(content []byte) (int, error) {
 		count, err := w.writer.Write(content[written:min(len(content), written+largestStep)])
 		written += count
 		if err != nil {
+			w.broken = true
 			return written, err
 		}
 	}

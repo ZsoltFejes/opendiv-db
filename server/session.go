@@ -15,7 +15,11 @@ import (
 // session is one run of a Server.
 type session struct {
 	*Server
+	// serving ends when the server stops. The context of a request ends up to stoppingTime later.
+	serving  context.Context
 	requests requestCounter
+	// subscriptions has a value for each one that is open.
+	subscriptions chan struct{}
 	// connections are counted twice, because only a WaitGroup can wait, and only a number can be compared.
 	connections     sync.WaitGroup
 	connectionCount atomic.Int64
@@ -27,9 +31,11 @@ type session struct {
 	allRequestsEnded chan struct{}
 }
 
-func newSession(server *Server) *session {
+func newSession(serving context.Context, server *Server) *session {
 	started := &session{
 		Server:           server,
+		serving:          serving,
+		subscriptions:    make(chan struct{}, server.config.MaxSubscriptions),
 		summary:          newSummary(server.config.Log),
 		allRequestsEnded: make(chan struct{}),
 	}

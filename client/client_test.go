@@ -668,6 +668,7 @@ func everyMethod(ctx context.Context, database *Database) map[string]error {
 	_, errs["reading document Fruits/apple"] = fruits.Document(ctx, "apple")
 	_, errs["reading documents of Fruits"] = fruits.Documents(ctx)
 	errs["deleting document Fruits/apple"] = fruits.Delete(ctx, "apple")
+	_, errs["subscribing to Fruits"] = fruits.Subscribe(ctx)
 	return errs
 }
 
@@ -765,7 +766,8 @@ func TestInvalidNames(t *testing.T) {
 			deleteErr := database.Collection("Fruits").Delete(t.Context(), name)
 			_, collectionErr := database.Collection(name).Add(t.Context(), 1)
 			_, listErr := database.Collection(name).Documents(t.Context())
-			for operation, err := range map[string]error{"Write": idErr, "Document": readErr, "WriteIfUnchanged": changeErr, "Delete": deleteErr, "Add": collectionErr, "Documents": listErr} {
+			_, subscribeErr := database.Collection(name).Subscribe(t.Context())
+			for operation, err := range map[string]error{"Write": idErr, "Document": readErr, "WriteIfUnchanged": changeErr, "Delete": deleteErr, "Add": collectionErr, "Documents": listErr, "Subscribe": subscribeErr} {
 				if !errors.Is(err, opendivdb.ErrInvalidName) {
 					t.Errorf("%s with %.10q returned %.200v, want ErrInvalidName", operation, name, err)
 				}

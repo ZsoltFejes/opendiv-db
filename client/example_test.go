@@ -145,6 +145,50 @@ func ExampleQuery_After() {
 	// message 1
 }
 
+// A chat shows the latest messages and learns about each new one, whoever sends it.
+func ExampleQuery_Subscribe() {
+	address, caFile, stop := startServer()
+	defer stop()
+
+	ctx := context.Background()
+	database, err := client.Connect(ctx, client.Config{Address: address, Password: password, CAFile: caFile})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer database.Close()
+
+	type Message struct{ Number int }
+	messages := database.Collection("room-42")
+	subscription, err := messages.OrderBy("Number", opendivdb.Descending).Limit(2).Subscribe(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer subscription.Unsubscribe()
+	for number := range 4 {
+		documents, err := subscription.Next(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(len(documents), "messages")
+		for _, document := range documents {
+			fmt.Println(" ", document.ID)
+		}
+		if _, err := messages.Write(ctx, fmt.Sprintf("message %d", number), Message{Number: number}); err != nil {
+			log.Fatal(err)
+		}
+	}
+	// Output:
+	// 0 messages
+	// 1 messages
+	//   message 0
+	// 2 messages
+	//   message 1
+	//   message 0
+	// 2 messages
+	//   message 2
+	//   message 1
+}
+
 func ExampleCollection_WriteIfUnchanged() {
 	address, caFile, stop := startServer()
 	defer stop()

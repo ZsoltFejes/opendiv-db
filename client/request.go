@@ -28,31 +28,14 @@ type request struct {
 
 // ask sends a request and reads the answer into answer, which must be a pointer to an empty message, or nil if the server only
 // confirms the request.
-//
-// It uses the transport directly, because an http.Client would follow redirects, and the password must not go anywhere else.
-// The transport repeats a request by itself only if the server cannot have seen it: it was not sent at all, or HTTP/2 says that
-// the server refused it or stopped before it.
 func (d *Database) ask(ctx context.Context, request request, answer any) error {
-	// The transport does not promise that it looks at the context before it sends anything.
-	if d.opened.Err() != nil || ctx.Err() != nil {
-		return d.interrupted(ctx, ctx.Err())
+	if err := d.ended(ctx); err != nil {
+		return err
 	}
 	running, release := d.forRequest(ctx)
 	defer release()
-	message, err := http.NewRequestWithContext(running, request.method, "https://"+d.address+request.path, bytes.NewReader(request.body))
+	response, err := d.send(running, request)
 	if err != nil {
-		return err
-	}
-	message.URL.RawQuery = request.names.Encode()
-	if request.condition != "" {
-		message.Header.Set(request.condition, request.conditionValue)
-	}
-	d.authorize(message)
-	response, err := d.transport.RoundTrip(message)
-	if err != nil {
-		if cause := context.Cause(running); errors.Is(cause, errUnreachable) {
-			err = cause
-		}
 		return d.interrupted(ctx, err)
 	}
 	defer response.Body.Close()
@@ -73,6 +56,38 @@ func (d *Database) ask(ctx context.Context, request request, answer any) error {
 	// Without reading to the end, HTTP/2 would tell the server to stop. The answer is complete, so an error does not matter.
 	_, _ = io.Copy(io.Discard, response.Body)
 	return nil
+}
+
+// ended returns the error for a request that must not be sent any more, or nil. The transport does not promise that it looks at
+// the context before it sends anything.
+func (d *Database) ended(ctx context.Context) error {
+	if d.opened.Err() != nil || ctx.Err() != nil {
+		return d.interrupted(ctx, ctx.Err())
+	}
+	return nil
+}
+
+// send returns the answer to a request as soon as it starts. running comes from forRequest, and must not end before the answer was
+// read.
+//
+// It uses the transport directly, because an http.Client would follow redirects, and the password must not go anywhere else.
+// The transport repeats a request by itself only if the server cannot have seen it: it was not sent at all, or HTTP/2 says that
+// the server refused it or stopped before it.
+func (d *Database) send(running context.Context, request request) (*http.Response, error) {
+	message, err := http.NewRequestWithContext(running, request.method, "https://"+d.address+request.path, bytes.NewReader(request.body))
+	if err != nil {
+		return nil, err
+	}
+	message.URL.RawQuery = request.names.Encode()
+	if request.condition != "" {
+		message.Header.Set(request.condition, request.conditionValue)
+	}
+	d.authorize(message)
+	response, err := d.transport.RoundTrip(message)
+	if cause := context.Cause(running); err != nil && errors.Is(cause, errUnreachable) {
+		return nil, cause
+	}
+	return response, err
 }
 
 // failure returns the error that the server reports.

@@ -61,7 +61,7 @@ func (q *Query) Documents(ctx context.Context) ([]opendivdb.Document, error) {
 }
 
 func (q *Query) documents(ctx context.Context) ([]opendivdb.Document, error) {
-	message, err := q.request()
+	message, err := q.request(protocol.QueryPath)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,19 @@ func (q *Query) documents(ctx context.Context) ([]opendivdb.Document, error) {
 	return answer.Documents, nil
 }
 
-func (q *Query) request() (request, error) {
+// Subscribe returns a Subscription to the documents that match, as soon as the server has accepted it. ctx is only for that: the
+// subscription goes on until Unsubscribe or Database.Close is called. If the server has as many subscriptions as it allows,
+// Subscribe returns ErrTooManySubscriptions.
+func (q *Query) Subscribe(ctx context.Context) (*Subscription, error) {
+	subscription, err := q.subscribe(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("subscribing to %s: %w", q.collection, err)
+	}
+	return subscription, nil
+}
+
+// request returns the query as a request for one of the two paths that take one.
+func (q *Query) request(path string) (request, error) {
 	if q.invalid != nil {
 		return request{}, q.invalid
 	}
@@ -87,5 +99,5 @@ func (q *Query) request() (request, error) {
 	if err := protocol.Encode(&body, q.wanted); err != nil {
 		return request{}, err
 	}
-	return request{method: http.MethodPost, path: protocol.QueryPath, names: names, body: body.Bytes()}, nil
+	return request{method: http.MethodPost, path: path, names: names, body: body.Bytes()}, nil
 }

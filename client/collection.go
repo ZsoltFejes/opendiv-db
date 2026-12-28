@@ -96,6 +96,11 @@ func (c *Collection) Documents(ctx context.Context) ([]opendivdb.Document, error
 	return c.all().Documents(ctx)
 }
 
+// Subscribe returns a Subscription to all documents. See Query.Subscribe.
+func (c *Collection) Subscribe(ctx context.Context) (*Subscription, error) {
+	return c.all().Subscribe(ctx)
+}
+
 // Delete removes the document called id. Deleting a document that does not exist is not an error.
 func (c *Collection) Delete(ctx context.Context, id string) error {
 	if err := c.askAboutDocument(ctx, id, request{method: http.MethodDelete}, nil); err != nil {
