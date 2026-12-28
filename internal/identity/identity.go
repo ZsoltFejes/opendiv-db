@@ -13,10 +13,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sync"
 	"syscall"
+
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/drive"
 )
 
 // FileName is the name of the file in the folder of a database.
@@ -95,7 +96,7 @@ type File struct {
 }
 
 func newFile(folder string) *File {
-	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: syncFolder, folderFlushed: true}
+	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: drive.FlushFolder, folderFlushed: true}
 }
 
 // Create writes the file for a folder that has none.
@@ -272,18 +273,6 @@ func (f *File) finishReplacing() error {
 	}
 	f.folderFlushed = true
 	return nil
-}
-
-// syncFolder does nothing on Windows, where folders cannot be flushed.
-func syncFolder(folder string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	opened, err := os.Open(folder)
-	if err != nil {
-		return err
-	}
-	return errors.Join(opened.Sync(), opened.Close())
 }
 
 func removeFile(path string) error {

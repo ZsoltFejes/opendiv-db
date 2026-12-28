@@ -25,6 +25,9 @@ var (
 	ErrNotReplica = errors.New("folder does not belong to a replica")
 	// ErrReadOnly reports an attempt to change a document of a replica.
 	ErrReadOnly = errors.New("database is read-only")
+	// ErrUnavailable reports a collection whose folder is missing or not the one the database knows, for example because it
+	// is on a volume that is not connected.
+	ErrUnavailable = errors.New("collection is not available")
 	// ErrIdentity reports that the identity file of a folder is missing, damaged or from another database. It says which
 	// database the folder belongs to, for example after a volume was disconnected.
 	ErrIdentity = errors.New("folder cannot be identified")

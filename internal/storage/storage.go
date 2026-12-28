@@ -5,12 +5,15 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
+
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/drive"
 )
 
 const (
@@ -41,6 +44,9 @@ type Store struct {
 	cipher    Cipher
 	// flush makes sure that the content of a file is on the drive, or does nothing.
 	flush func(file *os.File) error
+	// flushMark and flushFolder do the same for marks, whatever the setting for documents is.
+	flushMark   func(file *os.File) error
+	flushFolder func(folder string) error
 }
 
 // New returns a Store for directory and creates the folder if it does not exist. It also removes what interrupted writes
@@ -55,7 +61,13 @@ func New(directory string, cipher Cipher, flushWrites bool) (*Store, error) {
 	if err := os.MkdirAll(absolute, folderPermissions); err != nil {
 		return nil, fmt.Errorf("creating database folder: %w", err)
 	}
-	store := &Store{directory: absolute, cipher: cipher, flush: func(*os.File) error { return nil }}
+	store := &Store{
+		directory:   absolute,
+		cipher:      cipher,
+		flush:       func(*os.File) error { return nil },
+		flushMark:   (*os.File).Sync,
+		flushFolder: drive.FlushFolder,
+	}
 	if flushWrites {
 		store.flush = (*os.File).Sync
 	}
@@ -140,7 +152,7 @@ func (s *Store) replaceFile(path string, stored []byte) error {
 		return err
 	}
 	temporaryPath := filepath.Join(temporaryFolder, rand.Text())
-	err := s.createFile(temporaryPath, stored)
+	err := createFile(temporaryPath, stored, s.flush)
 	if err == nil {
 		err = os.Rename(temporaryPath, path)
 	}
@@ -150,14 +162,14 @@ func (s *Store) replaceFile(path string, stored []byte) error {
 	return nil
 }
 
-func (s *Store) createFile(path string, stored []byte) error {
+func createFile(path string, stored []byte, flush func(file *os.File) error) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePermissions)
 	if err != nil {
 		return err
 	}
 	_, err = file.Write(stored)
 	if err == nil {
-		err = s.flush(file)
+		err = flush(file)
 	}
 	return errors.Join(err, file.Close())
 }
@@ -208,6 +220,49 @@ func (s *Store) Collections() ([]string, error) {
 		}
 	}
 	return collections, nil
+}
+
+// Folder is a collection in the folder of the database. Err says why it cannot be used, or is nil.
+type Folder struct {
+	Name string
+	Err  error
+}
+
+// Folders returns all collections in alphabetical order. Unlike Collections, it includes links that lead nowhere, and it looks
+// whether the folders can be read.
+func (s *Store) Folders() ([]Folder, error) {
+	entries, err := os.ReadDir(s.directory)
+	if err != nil {
+		return nil, fmt.Errorf("listing collections: %w", err)
+	}
+	folders := make([]Folder, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Type().IsRegular() || CheckCollection(entry.Name()) != nil {
+			continue
+		}
+		path := filepath.Join(s.directory, entry.Name())
+		info, err := os.Stat(path)
+		if err == nil && !info.IsDir() {
+			continue
+		}
+		if err == nil {
+			err = tryListing(path)
+		}
+		folders = append(folders, Folder{Name: entry.Name(), Err: err})
+	}
+	return folders, nil
+}
+
+func tryListing(path string) error {
+	folder, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	_, err = folder.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		err = nil // The folder is empty.
+	}
+	return errors.Join(err, folder.Close())
 }
 
 // FolderName returns the name that the folder of a collection has on the disk, which can differ from collection on disks that

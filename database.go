@@ -4,6 +4,8 @@ package opendivdb
 
 import (
 	"fmt"
+	"path/filepath"
+	"sync"
 
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
@@ -13,7 +15,12 @@ import (
 // Database gives access to the collections in one folder. It is safe for concurrent use. Only one Database may use a
 // folder at a time.
 type Database struct {
+	folder     string
 	repository *repository
+
+	sourceMutex sync.Mutex
+	// source is nil until somebody asks for it.
+	source *Source
 }
 
 // Open returns the database described by config and creates its folder if it does not exist. It returns ErrWrongKey if
@@ -22,24 +29,33 @@ func Open(config Config) (*Database, error) {
 	if err := config.validate(); err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
-	// Any error means that the folder has no identity file or a damaged one. The documents do not depend on it.
-	if file, err := identity.Load(config.Path); err == nil && file.State().Role == identity.Backup {
+	file, identityErr := identity.Load(config.Path)
+	if identityErr == nil && file.State().Role == identity.Backup {
 		return nil, fmt.Errorf("opening database: %w: %s", ErrReplica, config.Path)
 	}
 	database, err := newDatabase(config)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
+	// An error means that the folder has no identity file or a damaged one. Only Source needs it, not the documents.
+	if identityErr == nil {
+		database.repository.marks.load(file)
+	}
 	return database, nil
 }
 
 func newDatabase(config Config) (*Database, error) {
 	config = config.withDefaults()
+	// A relative path would lead to another folder after the program changes its working directory.
+	folder, err := filepath.Abs(config.Path)
+	if err != nil {
+		return nil, fmt.Errorf("finding database folder: %w", err)
+	}
 	cipher, err := newCipher(config)
 	if err != nil {
 		return nil, err
 	}
-	store, err := storage.New(config.Path, cipher, config.FlushWrites)
+	store, err := storage.New(folder, cipher, config.FlushWrites)
 	if err != nil {
 		return nil, err
 	}
@@ -47,7 +63,7 @@ func newDatabase(config Config) (*Database, error) {
 	if err := documents.checkKey(); err != nil {
 		return nil, err
 	}
-	return &Database{repository: documents}, nil
+	return &Database{folder: folder, repository: documents}, nil
 }
 
 func newCipher(config Config) (storage.Cipher, error) {

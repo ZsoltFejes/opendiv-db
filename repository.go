@@ -25,6 +25,7 @@ type repository struct {
 	store     *storage.Store
 	documents *cache.Cache[Document]
 	changes   *changeNotices
+	marks     *collectionMarks
 	locks     [lockCount]sync.Mutex
 	lockSeed  maphash.Seed
 	// readOnly makes write and delete return ErrReadOnly. It does not change after opening.
@@ -36,6 +37,7 @@ func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Durat
 		store:     store,
 		documents: cache.New[Document](cacheLimit, cacheTimeout),
 		changes:   newChangeNotices(),
+		marks:     newCollectionMarks(store),
 		lockSeed:  maphash.MakeSeed(),
 	}
 }
@@ -264,10 +266,7 @@ func (r *repository) list(collection string, ended func() error) ([]Document, er
 			return nil, err
 		}
 		document, err := r.read(collection, id)
-		if errors.Is(err, ErrNotFound) {
-			continue // deleted since the folder was read
-		}
-		if mayBeOtherFile(id) && errors.Is(err, ErrUnreadable) {
+		if isNoDocument(id, err) {
 			continue
 		}
 		if err != nil {
@@ -276,6 +275,26 @@ func (r *repository) list(collection string, ended func() error) ([]Document, er
 		documents = append(documents, document)
 	}
 	return documents, nil
+}
+
+// isNoDocument reports whether an error from reading a file that was in the listing of its folder means that there is no
+// document: it was deleted since, or the file belongs to somebody else.
+func isNoDocument(fileName string, err error) bool {
+	return errors.Is(err, ErrNotFound) || mayBeOtherFile(fileName) && errors.Is(err, ErrUnreadable)
+}
+
+func (r *repository) hasDocuments(collection string) (bool, error) {
+	names, err := r.store.IDs(collection)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(names, func(name string) bool {
+		if !mayBeOtherFile(name) {
+			return true
+		}
+		_, err := r.load(collection, name)
+		return err == nil
+	}), nil
 }
 
 // listen returns ErrInvalidName if no collection can have this name. See changeNotices for the results.
