@@ -82,6 +82,7 @@ func TestSubscriptionsKeepNoPlace(t *testing.T) {
 func TestClientsLeaveWhileWaiting(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
 		running := startOccupied(t, version, time.Hour)
+		kept := running.keepSubscriptions()
 		for range calculationsAtOnce + 1 {
 			subscription := running.client(t, version).subscribe(t, subscribeTarget("Fruits"), "{}")
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -92,9 +93,7 @@ func TestClientsLeaveWhileWaiting(t *testing.T) {
 			}
 			subscription.leave()
 		}
-		if count := running.listeners(); count != 0 {
-			t.Errorf("%d subscriptions are still waiting", count)
-		}
+		expectUnsubscribed(t, *kept, calculationsAtOnce+1)
 		time.Sleep(time.Hour)
 		synctest.Wait()
 		running.client(t, version).expectQuery(t, "after the others left", 0)

@@ -4,13 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -208,34 +208,62 @@ func TestPlacesOfSubscriptions(t *testing.T) {
 	})
 }
 
-// listeners returns how many subscriptions the database notifies about changes. Nothing else shows one that was left behind.
-func (s *setup) listeners() int {
-	synctest.Wait()
-	collections := reflect.ValueOf(s.database).Elem().FieldByName("repository").Elem().FieldByName("changes").Elem().FieldByName("listeners")
-	count := 0
-	for _, collection := range collections.Seq2() {
-		count += collection.Len()
-	}
-	return count
+// keptSelection keeps the subscriptions that the server opens, so that a test can look at them afterwards.
+type keptSelection struct {
+	selection
+	kept *[]*opendivdb.Subscription
 }
 
-func TestDatabaseForgetsSubscriptions(t *testing.T) {
+func (s keptSelection) Subscribe() (*opendivdb.Subscription, error) {
+	subscription, err := s.selection.Subscribe()
+	*s.kept = append(*s.kept, subscription)
+	return subscription, err
+}
+
+// keepSubscriptions returns the subscriptions that the server opens from now on.
+func (s *setup) keepSubscriptions() *[]*opendivdb.Subscription {
+	kept := new([]*opendivdb.Subscription)
+	s.server.routes[protocol.SubscribePath] = map[string]route{http.MethodPost: {[]string{protocol.CollectionParameter}, func(exchange *exchange, names names) error {
+		selected, err := s.server.selected(exchange, names)
+		if err != nil {
+			return err
+		}
+		return exchange.follow(keptSelection{selected, kept})
+	}}}
+	return kept
+}
+
+// expectUnsubscribed checks that the database does not notify the subscriptions any more.
+func expectUnsubscribed(t testing.TB, subscriptions []*opendivdb.Subscription, count int) {
+	t.Helper()
+	synctest.Wait()
+	if len(subscriptions) != count {
+		t.Errorf("the server opened %d subscriptions, want %d", len(subscriptions), count)
+	}
+	ended, end := context.WithCancel(t.Context())
+	end() // Next does not wait, and says first whether the subscription has ended.
+	for index, subscription := range subscriptions {
+		if _, err := subscription.Next(ended); !errors.Is(err, opendivdb.ErrSubscriptionClosed) {
+			t.Errorf("subscription %d: Next returned %v, want ErrSubscriptionClosed", index, err)
+		}
+	}
+}
+
+func TestServerUnsubscribes(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
-		running := started(t, nil)
+		running := prepare(t, nil)
+		kept := running.keepSubscriptions()
+		running.start(t)
 		client := running.client(t, version)
 		var open []*subscriber
 		for _, collection := range []string{"Fruits", "Fruits", "Numbers"} {
 			open = append(open, client.subscribe(t, subscribeTarget(collection), "{}"))
 		}
-		if count := running.listeners(); count != 3 {
-			t.Fatalf("the database notifies %d subscriptions, want 3", count)
-		}
 		for _, subscriber := range open {
+			subscriber.expect(t, "complete")
 			subscriber.leave()
 		}
-		if count := running.listeners(); count != 0 {
-			t.Errorf("after all have left, the database still notifies %d subscriptions", count)
-		}
+		expectUnsubscribed(t, *kept, 3)
 	})
 }
 

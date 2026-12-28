@@ -15,7 +15,12 @@ func (s *Server) subscribe(exchange *exchange, names names) error {
 	if err != nil {
 		return err
 	}
-	places := exchange.session.subscriptions
+	return exchange.follow(selected)
+}
+
+// follow takes a place for a subscription and answers with its results. It returns an error only if there is no subscription.
+func (e *exchange) follow(selected selection) error {
+	places := e.session.subscriptions
 	select {
 	case places <- struct{}{}:
 		defer func() { <-places }()
@@ -28,12 +33,12 @@ func (s *Server) subscribe(exchange *exchange, names names) error {
 	}
 	defer subscription.Unsubscribe()
 	first := true
-	exchange.sendResults(func(ctx context.Context) ([]opendivdb.Document, error) {
+	e.sendResults(func(ctx context.Context) ([]opendivdb.Document, error) {
 		if !first {
 			return subscription.Next(ctx) // It waits for a change, and must not keep a place meanwhile.
 		}
 		first = false
-		return exchange.session.calculate(ctx, func() ([]opendivdb.Document, error) { return subscription.Next(ctx) })
+		return e.session.calculate(ctx, func() ([]opendivdb.Document, error) { return subscription.Next(ctx) })
 	})
 	return nil
 }
