@@ -2,7 +2,6 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -206,15 +205,10 @@ func (c condition) save(collection *opendivdb.Collection, id string, value json.
 		return collection.Write(id, value)
 	}
 	previous, err := collection.Document(id)
-	if errors.Is(err, opendivdb.ErrNotFound) {
-		// Without this, previous would be empty, which means for WriteIfUnchanged that the document must be new.
-		return opendivdb.Document{}, fmt.Errorf("%w: it does not exist", opendivdb.ErrChanged)
-	}
-	if err != nil {
-		return opendivdb.Document{}, err
-	}
-	if protocol.TagOf(previous) != c.tag {
-		return opendivdb.Document{}, fmt.Errorf("%w: it has another version", opendivdb.ErrChanged)
+	if err != nil || protocol.TagOf(previous) != c.tag {
+		// No document is without data. The database refuses this version for the right reason, which can be another one than
+		// that the document was changed, for example that the database is read-only.
+		previous = opendivdb.Document{ID: id}
 	}
 	// Whatever changes the document from now on is noticed by the database.
 	return collection.WriteIfUnchanged(id, previous, value)

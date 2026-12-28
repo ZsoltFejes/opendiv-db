@@ -393,7 +393,7 @@ func TestErrorsOfTheDatabase(t *testing.T) {
 		running.server.database = replica.Database()
 		running.start(t)
 		client := running.client(t, http2)
-		for method, headers := range map[string][]string{http.MethodPut: nil, http.MethodDelete: nil, "PUT ": {"If-None-Match", "*"}} {
+		for method, headers := range map[string][]string{http.MethodPut: nil, http.MethodDelete: nil, "PUT ": {"If-None-Match", "*"}, " PUT": {"If-Match", `"x"`}} {
 			received := client.ask(t, strings.TrimSpace(method), documentTarget("Fruits", "apple"), "1", headers...)
 			expectProblem(t, method, received, http.StatusForbidden, opendivdb.ErrReadOnly)
 		}
