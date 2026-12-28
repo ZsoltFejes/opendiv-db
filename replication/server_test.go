@@ -199,6 +199,7 @@ func TestChangesWait(t *testing.T) {
 		}()
 		expect(0, true, 10*time.Second, "Fruits/apple=1")
 		write(t, database, "Fruits", "apple", 2)
+		synctest.Wait() // Changes that are noticed together have no order.
 		write(t, database, "Fruits", "pear", 1)
 		remove(t, database, "Fruits", "pear")
 		synctest.Wait()
@@ -483,6 +484,7 @@ func TestReplacedByOtherSpelling(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(folder, "Fruits", "Apple")); errors.Is(err, fs.ErrNotExist) {
 			t.Skip("this disk does not ignore case")
 		}
+		synctest.Wait() // Changes that are noticed together have no order.
 		write(t, database, "Fruits", "Apple", 2)
 		synctest.Wait()
 		answer, err := client.changes(t.Context(), 0, false)
