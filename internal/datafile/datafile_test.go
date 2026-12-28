@@ -224,6 +224,25 @@ func TestDiscardedWriteChangesNothing(t *testing.T) {
 	}
 }
 
+// The next write gets the same number, so nothing of the discarded one may come back.
+func TestDiscardedWriteStaysAwayAfterPowerFailure(t *testing.T) {
+	for seed := range uint64(100) {
+		d := simulated.New(rand.New(rand.NewPCG(seed, 1)))
+		check(t, d.CreateFolder("db"))
+		check(t, d.FlushFolder(""))
+		file := create(t, d, "db")
+		check(t, d.FlushFolder("db"))
+		if _, err := file.Write(document(1, "apple", "1")); err != nil {
+			t.Fatal(err)
+		}
+		check(t, file.Discard())
+		d.FailPower()
+		if size := len(d.Content("db/" + datafile.Name(7))); size != record.HeaderSize {
+			t.Fatalf("seed %d: the file has %d bytes, want only the header", seed, size)
+		}
+	}
+}
+
 // A write does not need the index, which can be large.
 func TestWritingWithoutIndex(t *testing.T) {
 	d := newDisk(t)

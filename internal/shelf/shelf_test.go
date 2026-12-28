@@ -1,0 +1,319 @@
+package shelf_test
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+)
+
+func TestDocuments(t *testing.T) {
+	s := open(t, newDisk(t), plain())
+	if _, err := s.Read("apple"); !errors.Is(err, shelf.ErrNotFound) {
+		t.Errorf("Read of a missing document returned %v, want ErrNotFound", err)
+	}
+	written, err := s.Write("apple", []byte(`{"Price":1}`))
+	check(t, err)
+	if got, err := s.Read("apple"); err != nil || got.ID != "apple" || string(got.Data) != `{"Price":1}` || !got.Time.Equal(written) {
+		t.Errorf("Read returned %v, %v", got, err)
+	}
+	write(t, s, "apple", `{"Price":2}`)
+	write(t, s, "Apple", `{"Price":3}`)
+	if got := contents(t, s); !maps.Equal(got, map[string]string{"apple": `{"Price":2}`, "Apple": `{"Price":3}`}) {
+		t.Errorf("the collection has %v", got)
+	}
+	check(t, s.Delete("apple"))
+	if _, err := s.Read("apple"); !errors.Is(err, shelf.ErrNotFound) {
+		t.Errorf("Read of a deleted document returned %v, want ErrNotFound", err)
+	}
+	if got := contents(t, s); !maps.Equal(got, map[string]string{"Apple": `{"Price":3}`}) {
+		t.Errorf("after Delete, the collection has %v", got)
+	}
+}
+
+func TestDeletingNothingWritesNothing(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	path := files(t, d, ".journal")[0]
+	before := len(d.Content(path))
+	if err := s.Delete("apple"); !errors.Is(err, shelf.ErrNotFound) {
+		t.Errorf("Delete returned %v, want ErrNotFound", err)
+	}
+	if after := len(d.Content(path)); after != before {
+		t.Errorf("the journal grew from %d to %d bytes", before, after)
+	}
+}
+
+func TestStore(t *testing.T) {
+	var announced []string
+	settings := plain()
+	settings.Changed = func(id string) { announced = append(announced, id) }
+	s := open(t, newDisk(t), settings)
+	first := shelf.Document{ID: "apple", Time: time.Unix(1000, 5).UTC(), Data: []byte("1")}
+	newer, other := first, first
+	newer.Time = newer.Time.Add(1)
+	other.Data = []byte("2")
+	for _, test := range []struct {
+		document shelf.Document
+		changed  bool
+	}{{first, true}, {first, false}, {newer, true}, {first, true}, {other, true}, {other, false}} {
+		changed, err := s.Store(test.document)
+		if err != nil || changed != test.changed {
+			t.Errorf("Store of %v returned %t, %v, want %t", test.document, changed, err, test.changed)
+		}
+		if got, err := s.Read("apple"); err != nil || !got.Time.Equal(test.document.Time) || string(got.Data) != string(test.document.Data) {
+			t.Errorf("after Store of %v, Read returned %v, %v", test.document, got, err)
+		}
+	}
+	check(t, s.Delete("apple"))
+	if len(announced) != 5 {
+		t.Errorf("there were notices for %v, want 5", announced)
+	}
+}
+
+func TestTimeNeverGoesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := open(t, newDisk(t), plain())
+		var last time.Time
+		for range 5 {
+			written, err := s.Write("apple", []byte("1"))
+			check(t, err)
+			if written.Before(last) || written.Location() != time.UTC {
+				t.Errorf("a write at %v came after one at %v", written, last)
+			}
+			last = written
+			time.Sleep(time.Second)
+		}
+		if want := last.Add(time.Second); !time.Now().Equal(want) {
+			t.Errorf("the last write was at %v, a second before %v", last, time.Now())
+		}
+	})
+}
+
+type place struct {
+	hash uint64
+	id   string
+}
+
+func compare(a, b place) int {
+	if a.hash != b.hash {
+		if a.hash < b.hash {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.id, b.id)
+}
+
+func TestAfterGoesByHash(t *testing.T) {
+	s := open(t, newDisk(t), plain())
+	var want []place
+	for number := range 100 {
+		id := fmt.Sprint(number)
+		write(t, s, id, id)
+		want = append(want, place{part.Hash(id), id})
+	}
+	slices.SortFunc(want, compare)
+	read := func(after place) []place {
+		var found []place
+		for document, err := range s.After(after.hash, after.id) {
+			check(t, err)
+			if document.ID != string(document.Data) {
+				t.Errorf("document %s has %s", document.ID, document.Data)
+			}
+			found = append(found, place{part.Hash(document.ID), document.ID})
+		}
+		return found
+	}
+	if got := read(place{}); !slices.Equal(got, want) {
+		t.Errorf("After returned %v, want %v", got, want)
+	}
+	for index, after := range want {
+		if got := read(after); !slices.Equal(got, want[index+1:]) {
+			t.Errorf("after %v, there are %v, want %v", after, got, want[index+1:])
+		}
+	}
+	for range s.After(0, "") {
+		break
+	}
+}
+
+func TestScanEnds(t *testing.T) {
+	s := open(t, newDisk(t), plain())
+	for number := range 10 {
+		write(t, s, fmt.Sprint(number), "1")
+	}
+	visits := 0
+	visit := func(shelf.Document) error {
+		visits++
+		if visits == 3 {
+			return errTest
+		}
+		return nil
+	}
+	if err := s.Scan(func() error { return nil }, visit); !errors.Is(err, errTest) || visits != 3 {
+		t.Errorf("Scan returned %v after %d documents, want the error of the third", err, visits)
+	}
+	if err := s.Scan(func() error { return errTest }, func(shelf.Document) error { return nil }); !errors.Is(err, errTest) {
+		t.Errorf("Scan returned %v, want the error of ended", err)
+	}
+}
+
+func TestReopening(t *testing.T) {
+	keys, err := encryption.NewKeys("only for tests, 26 characters", "salt")
+	check(t, err)
+	for name, settings := range map[string]shelf.Settings{"plain": plain(), "encrypted": {Keys: keys}} {
+		t.Run(name, func(t *testing.T) {
+			d := newDisk(t)
+			want := map[string]string{}
+			for round := range 4 {
+				s := open(t, d, settings)
+				if got := contents(t, s); !maps.Equal(got, want) {
+					t.Errorf("in round %d, the collection has %v, want %v", round, got, want)
+				}
+				if round == 2 {
+					check(t, s.Close()) // Nothing was written.
+					continue
+				}
+				write(t, s, "apple", fmt.Sprint(round))
+				write(t, s, fmt.Sprint(round), "1")
+				want["apple"], want[fmt.Sprint(round)] = fmt.Sprint(round), "1"
+				check(t, s.Close())
+			}
+		})
+	}
+}
+
+func TestReadingChangesNoFile(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "apple", "1")
+	check(t, s.Close())
+	before := d.Operations()
+	s = open(t, d, plain())
+	contents(t, s)
+	check(t, s.Close())
+	if after := d.Operations(); after != before {
+		t.Errorf("opening, reading and closing changed the disk %d times", after-before)
+	}
+}
+
+func TestInUse(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	if _, err := shelf.Open(d, folder, plain()); !errors.Is(err, disk.ErrInUse) || !errors.Is(err, shelf.ErrUnavailable) {
+		t.Errorf("the second Open returned %v, want ErrInUse and ErrUnavailable", err)
+	}
+	check(t, s.Close())
+	check(t, open(t, d, plain()).Close())
+}
+
+func TestClosed(t *testing.T) {
+	s := open(t, newDisk(t), plain())
+	write(t, s, "apple", "1")
+	check(t, s.Close())
+	check(t, s.Close())
+	for name, use := range map[string]func() error{
+		"Write":  func() error { _, err := s.Write("apple", []byte("2")); return err },
+		"Store":  func() error { _, err := s.Store(shelf.Document{ID: "apple", Data: []byte("2")}); return err },
+		"Delete": func() error { return s.Delete("apple") },
+		"Read":   func() error { _, err := s.Read("apple"); return err },
+		"Flush":  s.Flush,
+		"Scan": func() error {
+			return s.Scan(func() error { return nil }, func(shelf.Document) error { return nil })
+		},
+		"After": func() error {
+			for _, err := range s.After(0, "") {
+				return err
+			}
+			return nil
+		},
+	} {
+		if err := use(); !errors.Is(err, shelf.ErrClosed) {
+			t.Errorf("after Close, %s returned %v, want ErrClosed", name, err)
+		}
+	}
+}
+
+// The callback for flushing comes once, and again only for what is written after a flush.
+func TestNeedsFlush(t *testing.T) {
+	calls := 0
+	settings := plain()
+	settings.NeedsFlush = func() { calls++ }
+	s := open(t, newDisk(t), settings)
+	for round := range 3 {
+		write(t, s, "apple", "1")
+		write(t, s, "apple", "2")
+		if calls != round+1 {
+			t.Errorf("there were %d calls in round %d, want %d", calls, round, round+1)
+		}
+		check(t, s.Flush())
+	}
+}
+
+// Several goroutines use a collection on the real disk, each its own documents and all a shared one.
+func TestManyUsers(t *testing.T) {
+	d, path := disk.System{}, t.TempDir()+"/Orders"
+	settings := flushing()
+	s, err := shelf.Open(d, path, settings)
+	check(t, err)
+	want, mutex := map[string]string{}, sync.Mutex{}
+	var group sync.WaitGroup
+	for user := range 8 {
+		group.Go(func() {
+			random := rand.New(rand.NewPCG(uint64(user), 1))
+			own := map[string]string{}
+			for number := range 40 {
+				id, data := fmt.Sprint(user, "/", random.IntN(10)), fmt.Sprint(number)
+				if _, exists := own[id]; exists && random.IntN(3) == 0 {
+					if err := s.Delete(id); err != nil {
+						t.Error(err)
+					}
+					delete(own, id)
+				} else {
+					if _, err := s.Write(id, []byte(data)); err != nil {
+						t.Error(err)
+					}
+					own[id] = data
+				}
+				if _, err := s.Write("shared", []byte("1")); err != nil {
+					t.Error(err)
+				}
+				if got, err := s.Read(id); err == nil && string(got.Data) != own[id] || err != nil && own[id] != "" {
+					t.Errorf("document %s has %s, %v, want %q", id, got.Data, err, own[id])
+				}
+				if number%10 == 0 {
+					if err := s.Scan(func() error { return nil }, func(shelf.Document) error { return nil }); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			mutex.Lock()
+			defer mutex.Unlock()
+			maps.Copy(want, own)
+		})
+	}
+	group.Wait()
+	want["shared"] = "1"
+	if got := contents(t, s); !maps.Equal(got, want) {
+		t.Errorf("the collection has %v, want %v", got, want)
+	}
+	check(t, s.Close())
+	s, err = shelf.Open(d, path, settings)
+	check(t, err)
+	if got := contents(t, s); !maps.Equal(got, want) {
+		t.Errorf("after opening it again, the collection has %v, want %v", got, want)
+	}
+	check(t, s.Close())
+}

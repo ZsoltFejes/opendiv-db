@@ -41,6 +41,8 @@ type File struct {
 	header record.Header
 	codec  *record.Codec
 	buffer []byte // for writing
+	// isUnsettled says that something can be behind the extent, because a write was neither committed nor discarded.
+	isUnsettled bool
 
 	// content guards what is known about the file. Nobody holds it while the drive works, except to load the index.
 	content sync.RWMutex
@@ -171,6 +173,7 @@ func (f *File) keepBuffer(buffer []byte) {
 func (f *File) writeAt(encoded []byte, position int64) error {
 	return f.use(func(file disk.File) error {
 		f.written.Add(1)
+		f.isUnsettled = true
 		if _, err := file.WriteAt(encoded, position); err != nil {
 			return fmt.Errorf("writing %s: %w", f.path, err)
 		}
@@ -187,6 +190,7 @@ func (f *File) Commit(written record.Stored) {
 
 // add is called with content held.
 func (f *File) add(written record.Stored) {
+	f.isUnsettled = false
 	f.extent.Length += written.Length
 	f.extent.Records++
 	if f.index != nil {
@@ -197,13 +201,14 @@ func (f *File) add(written record.Stored) {
 // Discard removes what was written since the last Commit, and waits until that is on the drive. Otherwise a power failure could
 // bring it back, among what is written later.
 func (f *File) Discard() error {
-	return f.use(func(file disk.File) error {
-		f.written.Add(1)
-		if err := file.Truncate(f.extent.Length); err != nil {
-			return fmt.Errorf("cutting %s: %w", f.path, err)
-		}
-		return f.flush(file)
-	})
+	if !f.isUnsettled {
+		return nil
+	}
+	if err := f.Cut(); err != nil {
+		return err
+	}
+	f.isUnsettled = false
+	return f.Flush()
 }
 
 // Append writes and commits many records at once. After an error, the file can have some of them.

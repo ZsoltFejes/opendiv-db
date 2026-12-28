@@ -36,7 +36,9 @@ type Journal struct {
 	end    int64
 	// pending is the size of what was written since the last Commit.
 	pending int64
-	buffer  []byte
+	// isUnsettled says that something can be behind the end, because a write was neither committed nor discarded.
+	isUnsettled bool
+	buffer      []byte
 }
 
 // Create creates a journal. Nothing of it is flushed.
@@ -111,6 +113,7 @@ func (j *Journal) Write(r record.Record) error {
 	if cap(encoded) <= largestBuffer {
 		j.buffer = encoded
 	}
+	j.isUnsettled = true
 	if _, err := j.file.WriteAt(encoded, j.end); err != nil {
 		return fmt.Errorf("writing %s: %w", j.path, err)
 	}
@@ -121,15 +124,18 @@ func (j *Journal) Write(r record.Record) error {
 // Commit makes the written record a part of the journal.
 func (j *Journal) Commit() {
 	j.end += j.pending
-	j.pending = 0
+	j.pending, j.isUnsettled = 0, false
 }
 
 // Discard removes what was written since the last Commit, and waits until that is on the drive.
 func (j *Journal) Discard() error {
-	j.pending = 0
+	if !j.isUnsettled {
+		return nil
+	}
 	if err := j.file.Truncate(j.end); err != nil {
 		return fmt.Errorf("cutting %s: %w", j.path, err)
 	}
+	j.pending, j.isUnsettled = 0, false
 	return j.Flush()
 }
 

@@ -1,0 +1,91 @@
+package shelf
+
+import (
+	"cmp"
+	"slices"
+	"sort"
+	"sync"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+)
+
+// member is a data file of the collection.
+type member struct {
+	part part.Part
+	file *datafile.File
+	// damaged are the numbers of the files that this one follows, because they were damaged.
+	damaged []uint64
+	// gate is held by whoever changes documents of this file, and while it is replaced.
+	gate sync.Mutex
+
+	// flushed is how much of the file is known to be on the drive, with all writes of the part up to number last. Both are
+	// guarded by Shelf.writing.
+	flushed datafile.Extent
+	last    uint64
+}
+
+func (m *member) info() journal.FileInfo {
+	header := m.file.Header()
+	return journal.FileInfo{
+		Number: header.Number, Part: m.part, Salt: header.Salt[:],
+		Length: m.flushed.Length, Records: m.flushed.Records, Last: m.last, Damaged: m.damaged,
+	}
+}
+
+// members has data files that together have every hash once. It never changes. If the collection is closed, there are none.
+type members struct {
+	sorted []*member // by hash
+}
+
+func newMembers(files []*member) *members {
+	slices.SortFunc(files, func(one, other *member) int {
+		first, _ := one.part.Range()
+		second, _ := other.part.Range()
+		return cmp.Compare(first, second)
+	})
+	return &members{sorted: files}
+}
+
+// find returns ErrClosed if there are no files.
+func (m *members) find(hash uint64) (*member, error) {
+	if len(m.sorted) == 0 {
+		return nil, ErrClosed
+	}
+	following := sort.Search(len(m.sorted), func(index int) bool {
+		first, _ := m.sorted[index].part.Range()
+		return first > hash
+	})
+	return m.sorted[following-1], nil
+}
+
+// isCurrent reports whether the file is still in use. If not, others have its documents.
+func (s *Shelf) isCurrent(one *member) bool {
+	first, _ := one.part.Range()
+	current, err := s.members.Load().find(first)
+	return err == nil && current == one
+}
+
+// list returns what the journal has to know about the files. It is called with writing held.
+func (s *Shelf) list() []journal.FileInfo {
+	sorted := s.members.Load().sorted
+	infos := make([]journal.FileInfo, 0, len(sorted))
+	for _, one := range sorted {
+		infos = append(infos, one.info())
+	}
+	return infos
+}
+
+// openMember returns the data file that the journal describes, without reading it.
+func (s *Shelf) openMember(info journal.FileInfo) (*member, error) {
+	header := record.Header{Kind: record.DataFile, Number: info.Number}
+	copy(header.Salt[:], info.Salt)
+	extent := datafile.Extent{Length: info.Length, Records: info.Records}
+	file, err := datafile.Open(s.disk, s.folder, header, extent, len(info.Damaged) > 0, s.settings.Keys)
+	if err != nil {
+		return nil, err
+	}
+	return &member{part: info.Part, file: file, damaged: info.Damaged, flushed: extent, last: info.Last}, nil
+}

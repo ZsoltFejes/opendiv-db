@@ -113,6 +113,7 @@ func TestJournalComesBack(t *testing.T) {
 
 // Without the header, the list or a replacement, the whole collection could not be read any more.
 func TestOneDamagedSectorHitsOnlyOneCopy(t *testing.T) {
+	t.Parallel()
 	const sector = 4096
 	d := newDisk(t)
 	records := sample(t, d, newKeys(t))
@@ -152,6 +153,7 @@ func TestOneDamagedSectorHitsOnlyOneCopy(t *testing.T) {
 }
 
 func TestDamageIsSeen(t *testing.T) {
+	t.Parallel()
 	d := newDisk(t)
 	sample(t, d, encryption.Plain{})
 	good := d.Content(path)
@@ -228,6 +230,24 @@ func TestDiscardedWrite(t *testing.T) {
 	content := read(t, d, encryption.Plain{})
 	if len(content.Records) != 2 || string(content.Records[1].Body) != "2" || content.Damaged || content.Unfinished {
 		t.Errorf("the journal has %v, damaged %t, unfinished %t", content.Records, content.Damaged, content.Unfinished)
+	}
+}
+
+// The next write gets the same number, so nothing of the discarded one may come back.
+func TestDiscardedWriteStaysAwayAfterPowerFailure(t *testing.T) {
+	for seed := range uint64(100) {
+		d := simulated.New(rand.New(rand.NewPCG(seed, 1)))
+		check(t, d.CreateFolder("db"))
+		check(t, d.FlushFolder(""))
+		created, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 1})
+		check(t, err)
+		check(t, d.FlushFolder("db"))
+		check(t, created.Write(document(1, "1")))
+		check(t, created.Discard())
+		d.FailPower()
+		if size := int64(len(d.Content(path))); size != created.Size() {
+			t.Fatalf("seed %d: the journal has %d bytes, want %d", seed, size, created.Size())
+		}
 	}
 }
 

@@ -1,0 +1,240 @@
+package shelf
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+)
+
+// Write stores a document with the current time and returns that. It returns ErrUnavailable if a flush failed, and then it is not
+// known whether the write will count after opening the collection again.
+func (s *Shelf) Write(id string, data []byte) (time.Time, error) {
+	written, _, err := s.change(id, func(*datafile.File) (record.Record, action, error) {
+		return record.Record{Kind: record.Document, ID: id, Body: data}, stamp, nil
+	})
+	return written.Time, err
+}
+
+// Store stores a document with its own time. It reports false if the collection has exactly this version already.
+func (s *Shelf) Store(document Document) (changed bool, err error) {
+	_, changed, err = s.change(document.ID, func(file *datafile.File) (record.Record, action, error) {
+		wanted := record.Record{Kind: record.Document, ID: document.ID, Time: document.Time, Body: document.Data}
+		stored, state, err := file.Read(document.ID)
+		if err != nil && !errors.Is(err, record.ErrBodyDamaged) {
+			return record.Record{}, skip, err
+		}
+		if err == nil && state == datafile.Exists && stored.Time.Equal(document.Time) && bytes.Equal(stored.Body, document.Data) {
+			return record.Record{}, skip, nil
+		}
+		return wanted, keep, nil
+	})
+	return changed, err
+}
+
+// Delete removes a document. If it returns ErrNotFound with Settings.FlushWrites, the deletion by somebody else is on the drive.
+func (s *Shelf) Delete(id string) error {
+	_, deleted, err := s.change(id, func(file *datafile.File) (record.Record, action, error) {
+		state, err := file.State(id)
+		if err != nil || state == datafile.Missing {
+			return record.Record{}, skip, err
+		}
+		return record.Record{Kind: record.Deletion, ID: id}, stamp, nil
+	})
+	if err == nil && !deleted {
+		return fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	return err
+}
+
+// action says what change does with a record.
+type action int
+
+const (
+	skip  action = iota // It is not written.
+	keep                // It is written as it is.
+	stamp               // It gets the current time.
+)
+
+// change writes the record that prepare returns. Nobody else changes the file in between.
+func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Record, action, error)) (written record.Record, changed bool, err error) {
+	hash := part.Hash(id)
+	for {
+		target, err := s.members.Load().find(hash)
+		if err != nil {
+			return record.Record{}, false, err
+		}
+		target.gate.Lock()
+		if !s.isCurrent(target) {
+			target.gate.Unlock()
+			continue
+		}
+		written, number, err := s.changeIn(target, prepare)
+		target.gate.Unlock()
+		if err != nil && !s.isCurrent(target) {
+			continue // The file was closed meanwhile.
+		}
+		if err == nil && s.settings.FlushWrites {
+			err = s.waitFor(number)
+		}
+		if err != nil {
+			return record.Record{}, false, fmt.Errorf("changing document %s: %w", id, s.explain(target, id, err))
+		}
+		return written, written.Kind != 0, nil
+	}
+}
+
+// changeIn returns the number of the last write that the result depends on. It is called with the gate of the file held.
+func (s *Shelf) changeIn(target *member, prepare func(file *datafile.File) (record.Record, action, error)) (written record.Record, number uint64, err error) {
+	if number, err = s.lastWrite(); err != nil {
+		return record.Record{}, 0, err
+	}
+	prepared, action, err := prepare(target.file)
+	if err != nil {
+		return record.Record{}, 0, err
+	}
+	if action == skip {
+		return record.Record{}, number, nil
+	}
+	written, err = s.append(target.file, prepared, action == stamp)
+	return written, written.Number, err
+}
+
+// lastWrite returns an error if nothing can be changed.
+func (s *Shelf) lastWrite() (uint64, error) {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	return s.next - 1, s.refusal()
+}
+
+// refusal is called with writing held.
+func (s *Shelf) refusal() error {
+	if s.isClosing {
+		return ErrClosed
+	}
+	return s.failure
+}
+
+// append writes a record to its data file and to the journal, or to none of them.
+func (s *Shelf) append(target *datafile.File, added record.Record, isStamped bool) (record.Record, error) {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	if err := s.refusal(); err != nil {
+		return record.Record{}, err
+	}
+	if isStamped {
+		added.Time = s.now()
+	}
+	added.Number, added.Proven = s.next, s.proven
+	stored, err := target.Write(added)
+	if err == nil {
+		err = s.journal.Write(added)
+	}
+	if err != nil {
+		// Both files must be as before on the drive too, because the next write gets the same number.
+		if discardErr := errors.Join(target.Discard(), s.journal.Discard()); discardErr != nil {
+			s.fail(discardErr)
+			err = errors.Join(err, s.failure)
+		}
+		return record.Record{}, err
+	}
+	target.Commit(stored)
+	s.commit()
+	if s.settings.Changed != nil {
+		s.settings.Changed(added.ID)
+	}
+	return added, nil
+}
+
+// commit makes the last record of the journal count. It is called with writing held.
+func (s *Shelf) commit() {
+	s.journal.Commit()
+	s.next++
+	s.isEnded = false
+	if !s.isFlushNeeded {
+		s.isFlushNeeded = true
+		if s.settings.NeedsFlush != nil {
+			s.settings.NeedsFlush()
+		}
+	}
+}
+
+// log writes a record that is only in the journal. It is called with writing held.
+func (s *Shelf) log(added record.Record) error {
+	added.Number, added.Proven = s.next, s.proven
+	if err := s.journal.Write(added); err != nil {
+		return errors.Join(err, s.journal.Discard())
+	}
+	s.commit()
+	return nil
+}
+
+// now returns the time of a write. It is never before that of an earlier one, even if somebody changes the clock.
+func (s *Shelf) now() time.Time {
+	if now := time.Now().UTC(); now.After(s.lastTime) {
+		s.lastTime = now
+	}
+	return s.lastTime
+}
+
+// Flush waits until all changes are on the drive.
+func (s *Shelf) Flush() error {
+	number, err := s.lastWrite()
+	if err != nil {
+		return err
+	}
+	return s.waitFor(number)
+}
+
+// waitFor waits until a write is on the drive. One caller flushes for all others that wait.
+func (s *Shelf) waitFor(number uint64) error {
+	s.flushing.Lock()
+	defer s.flushing.Unlock()
+	s.writing.Lock()
+	if s.proven >= number || s.failure != nil {
+		defer s.writing.Unlock()
+		if s.proven >= number {
+			return nil
+		}
+		return s.failure
+	}
+	// What is written from here on can miss the flush.
+	target, current := s.next-1, s.journal
+	s.isFlushNeeded = false
+	s.writing.Unlock()
+	err := current.Flush()
+	if err == nil {
+		err = s.checkFolder()
+	}
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	if err != nil {
+		s.fail(err)
+		return s.failure
+	}
+	s.proven = target
+	return nil
+}
+
+// fail refuses all changes from now on. It is called with writing held.
+func (s *Shelf) fail(err error) {
+	if s.failure == nil {
+		s.failure = fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+}
+
+// checkFolder returns an error if the folder was removed or replaced. Writing to its open files would go on without an error.
+func (s *Shelf) checkFolder() error {
+	inPlace, err := s.disk.InPlace(s.lockPath(), s.lock)
+	if err != nil {
+		return fmt.Errorf("checking folder: %w", err)
+	}
+	if !inPlace {
+		return errors.New("the folder is no longer in its place")
+	}
+	return nil
+}
