@@ -47,16 +47,24 @@ func (d *Database) openStream(starting, ctx context.Context, request request) (*
 	return opened, nil
 }
 
-// refusal returns nil if the server has accepted a subscription.
+// refusal returns nil if the server has accepted a subscription, and a refusedError otherwise.
 func (d *Database) refusal(ctx context.Context, response *http.Response) error {
 	switch {
 	case response.StatusCode != http.StatusOK:
-		return d.failure(ctx, response)
+		return refusedError{d.failure(ctx, response)}
 	case response.Header.Get("Content-Type") != protocol.SubscriptionType:
-		return d.unreadable(ctx, response, nil)
+		return refusedError{d.unreadable(ctx, response, nil)}
 	}
 	return nil
 }
+
+// refusedError is the reason why there is no subscription although an answer has arrived.
+type refusedError struct {
+	reason error
+}
+
+func (e refusedError) Error() string { return e.reason.Error() }
+func (e refusedError) Unwrap() error { return e.reason }
 
 // next waits for the next message. The error is protocol.ErrInvalidMessage if there is one that cannot be read. After any other
 // error, nothing more will come.

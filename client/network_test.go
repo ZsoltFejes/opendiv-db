@@ -221,36 +221,57 @@ func (s *setup) expectData(t testing.TB, collection, id, want string) {
 	}
 }
 
-// slowSender sends a number of bytes per second. What is written waits in a queue, like in an operating system, so that nobody
+// lateSender sends later than it is asked to. What is written waits in a queue, like in an operating system, so that nobody
 // has to wait with a mutex held, because time stands still in a bubble then.
-type slowSender struct {
+type lateSender struct {
 	net.Conn
+	// delay returns how long the next bytes take.
+	delay     func(length int) time.Duration
 	queue     chan []byte
 	closed    chan struct{}
 	closeOnce sync.Once
 }
 
-func newSlowSender(fast net.Conn, bytesPerSecond int) net.Conn {
-	slow := &slowSender{Conn: fast, queue: make(chan []byte, 10_000), closed: make(chan struct{})}
-	go func() {
-		for {
-			select {
-			case content := <-slow.queue:
-				select {
-				case <-time.After(time.Duration(len(content)) * time.Second / time.Duration(bytesPerSecond)):
-					_, _ = fast.Write(content) // The next Read reports a broken connection.
-				case <-slow.closed:
-					return
-				}
-			case <-slow.closed:
-				return
-			}
-		}
-	}()
-	return slow
+func newLateSender(fast net.Conn, delay func(length int) time.Duration) net.Conn {
+	late := &lateSender{Conn: fast, delay: delay, queue: make(chan []byte, 10_000), closed: make(chan struct{})}
+	go late.send()
+	return late
 }
 
-func (c *slowSender) Write(content []byte) (int, error) {
+func newSlowSender(fast net.Conn, bytesPerSecond int) net.Conn {
+	return newLateSender(fast, func(length int) time.Duration {
+		return time.Duration(length) * time.Second / time.Duration(bytesPerSecond)
+	})
+}
+
+// newPausingSender stands still once, when it has sent about as many bytes as after says.
+func newPausingSender(fast net.Conn, after int, pause time.Duration) net.Conn {
+	sent := 0
+	return newLateSender(fast, func(length int) time.Duration {
+		if sent += length; sent > after && sent-length <= after {
+			return pause
+		}
+		return 0
+	})
+}
+
+func (c *lateSender) send() {
+	for {
+		select {
+		case content := <-c.queue:
+			select {
+			case <-time.After(c.delay(len(content))):
+				_, _ = c.Conn.Write(content) // The next Read reports a broken connection.
+			case <-c.closed:
+				return
+			}
+		case <-c.closed:
+			return
+		}
+	}
+}
+
+func (c *lateSender) Write(content []byte) (int, error) {
 	select {
 	case c.queue <- bytes.Clone(content):
 		return len(content), nil
@@ -259,7 +280,7 @@ func (c *slowSender) Write(content []byte) (int, error) {
 	}
 }
 
-func (c *slowSender) Close() error {
+func (c *lateSender) Close() error {
 	c.closeOnce.Do(func() { close(c.closed) })
 	return c.Conn.Close()
 }

@@ -131,8 +131,8 @@ func (e *exchange) abandonBody() {
 	}
 }
 
-// body returns what reads the body of the request. It fails with ErrTooLarge after limit bytes, and with ErrInvalidMessage if
-// the body is cut or nothing arrives for a while.
+// body returns what reads the body of the request. It fails with ErrTooLarge after limit bytes, and with ErrIncompleteMessage
+// if the body is cut or nothing arrives for a while.
 func (e *exchange) body(limit int64) io.Reader {
 	return &body{exchange: e, content: http.MaxBytesReader(e.writer, e.request.Body, limit), limit: limit}
 }
@@ -154,7 +154,7 @@ func (b *body) Read(buffer []byte) (int, error) {
 	case errors.As(err, &tooLarge):
 		err = fmt.Errorf("%w: at most %d bytes are allowed", protocol.ErrTooLarge, b.limit)
 	default:
-		err = fmt.Errorf("%w: the body is not complete: %w", protocol.ErrInvalidMessage, err)
+		err = fmt.Errorf("%w: %w", protocol.ErrIncompleteMessage, err)
 	}
 	return count, err
 }

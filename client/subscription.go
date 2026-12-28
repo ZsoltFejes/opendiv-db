@@ -20,12 +20,16 @@ import (
 const (
 	shortestPause = time.Second
 	longestPause  = 10 * time.Second
+	// longestRefusal is how long a subscription can be refused without a sign to the program. A connection that broke can occupy
+	// its place on the server for another 45 seconds, so a refusal shortly after that means nothing.
+	longestRefusal = time.Minute
 )
 
 // Subscription returns the result of a query each time it changes. It is safe for concurrent use.
 //
-// If the connection breaks, the subscription connects again by itself, for as long as that takes. Next waits meanwhile, and then
-// returns the current result if it differs from the one returned last.
+// If the connection breaks, the subscription connects again by itself, for as long as that takes. Next waits meanwhile and gives
+// no sign of it, and then returns the current result if it differs from the one returned last. A program that has to know
+// whether the server can be reached can send another request, for example Database.Collections.
 type Subscription struct {
 	database   *Database
 	collection string
@@ -90,9 +94,13 @@ func (q *Query) subscribe(ctx context.Context) (*Subscription, error) {
 // or written again, or if the same documents are in another order.
 //
 // Next returns the error of ctx when ctx ends, opendivdb.ErrSubscriptionClosed after Unsubscribe, and ErrClosed after
-// Database.Close. If the query fails, Next returns that error, and the next call waits for another change. If the server refuses
-// the subscription when it connects again, for example with ErrWrongPassword, or if its certificate is not trusted any more,
-// this and all later calls return that error.
+// Database.Close. If the query fails, Next returns that error, and the next call waits for another change.
+//
+// While the server cannot be reached, Next waits without a sign. If the server answers but refuses the subscription for about a
+// minute, for example with ErrTooManySubscriptions, Next returns the reason once. The last result can be outdated then. The
+// subscription goes on trying, and the next call returns the current result as soon as there is one, also if it did not change.
+// If trying again cannot help, for example after ErrWrongPassword or because the certificate is not trusted any more, this and
+// all later calls return the reason.
 func (s *Subscription) Next(ctx context.Context) ([]opendivdb.Document, error) {
 	select {
 	case s.turn <- struct{}{}:
@@ -143,6 +151,7 @@ func (s *Subscription) Unsubscribe() {
 
 // follow reads all the time, so that the server never has to wait, and connects again until the subscription ends.
 func (s *Subscription) follow(connection *stream) {
+	var refused refusals
 	for pause := shortestPause; ; pause = min(2*pause, longestPause) {
 		if connection != nil {
 			connected := time.Now()
@@ -162,7 +171,33 @@ func (s *Subscription) follow(connection *stream) {
 			s.end(s.failed(err))
 			return
 		}
+		if refused.areTooMany(err) {
+			s.pass(outcome{err: s.failed(err), first: true})
+		}
 	}
+}
+
+// refusals are the attempts to connect again that were refused one after the other.
+type refusals struct {
+	since    time.Time // zero if there are none
+	reported bool
+}
+
+// areTooMany takes the error of the latest attempt, or nil. It returns true once when the refusals have lasted for
+// longestRefusal. An attempt without an answer ends them, because the server is away then.
+func (r *refusals) areTooMany(err error) bool {
+	if !errors.As(err, new(refusedError)) {
+		*r = refusals{}
+		return false
+	}
+	if r.since.IsZero() {
+		r.since = time.Now()
+	}
+	if r.reported || time.Since(r.since) < longestRefusal {
+		return false
+	}
+	r.reported = true
+	return true
 }
 
 // read passes on what arrives on a connection, until that breaks, or until only a new one can bring the complete result.

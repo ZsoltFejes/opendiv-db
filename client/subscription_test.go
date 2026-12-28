@@ -314,10 +314,15 @@ func TestTooManySubscriptions(t *testing.T) {
 		for range 2 {
 			fast = append(fast, subscribe(t, others.Collection("Fruits")))
 		}
-		running.write(t, "apple", 1)
-		expectNothing(t, first)
+		for _, subscription := range []*Subscription{first, second} {
+			expectNextError(t, subscription, ErrTooManySubscriptions)
+			expectNothing(t, subscription)
+		}
 		fast[0].Unsubscribe()
 		fast[1].Unsubscribe()
+		expectNext(t, first, "")
+		expectNext(t, second, "")
+		running.write(t, "apple", 1)
 		expectNext(t, first, "apple=1")
 		expectNext(t, second, "apple=1")
 	})
@@ -801,21 +806,42 @@ func TestFailedQueryAndBrokenConnection(t *testing.T) {
 	})
 }
 
+// The network stands still while the subscription connects again. That is shorter than what the client notices, but longer than
+// the server waits for the rest of the request.
+func TestPauseWhileConnectingAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := started(t)
+		running.write(t, "apple", 1)
+		// The connection stands still in the middle of this long request.
+		fruits := running.connect(t).Collection("Fruits").Where("Name", opendivdb.NotEqual, strings.Repeat("x", 30_000))
+		subscription := subscribe(t, fruits)
+		expectNext(t, subscription, "")
+		running.write(t, "apple", map[string]string{"Name": "apple"})
+		expectNext(t, subscription, `apple={"Name":"apple"}`)
+		var paused atomic.Bool
+		running.ChangeConnections(func(connection net.Conn) net.Conn {
+			if !paused.CompareAndSwap(false, true) {
+				return connection
+			}
+			return newPausingSender(connection, 10_000, 35*time.Second)
+		})
+		running.Interrupt()
+		running.write(t, "apple", map[string]string{"Name": "changed"})
+		before := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		if documents, err := subscription.Next(ctx); err != nil || (note{documents: documents}).String() != `apple={"Name":"changed"}` {
+			t.Errorf("Next returned %v, %v", note{documents: documents}, err)
+		}
+		if took := time.Since(before); took < 30*time.Second || took > time.Minute {
+			t.Errorf("Next returned after %v", took)
+		}
+	})
+}
+
 // While the server is away, something else can answer. What says that the server does not want exactly this request ends the
 // subscription, because it would wait for ever otherwise. Everything else can get better.
 func TestAnswersWhenConnectingAgain(t *testing.T) {
-	failure := func(status int, code string) http.HandlerFunc {
-		return func(writer http.ResponseWriter, _ *http.Request) {
-			writer.WriteHeader(status)
-			fmt.Fprintf(writer, `{"error":{"code":%q,"message":"the message"}}`+"\n", code)
-		}
-	}
-	page := func(status int) http.HandlerFunc {
-		return func(writer http.ResponseWriter, _ *http.Request) {
-			writer.WriteHeader(status)
-			fmt.Fprint(writer, "<html></html>")
-		}
-	}
 	for name, test := range map[string]struct {
 		answer http.HandlerFunc
 		want   error // nil if the client tries again
@@ -862,6 +888,102 @@ func TestAnswersWhenConnectingAgain(t *testing.T) {
 			})
 		})
 	}
+}
+
+// failure answers like a server of this project.
+func failure(status int, code string) http.HandlerFunc {
+	return func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(status)
+		fmt.Fprintf(writer, `{"error":{"code":%q,"message":"the message"}}`+"\n", code)
+	}
+}
+
+// page answers like another web server.
+func page(status int) http.HandlerFunc {
+	return func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(status)
+		fmt.Fprint(writer, "<html></html>")
+	}
+}
+
+// Who is refused for long must not show an outdated result without a sign, but the subscription does not give up.
+func TestRefusedForLong(t *testing.T) {
+	var changing atomic.Int64
+	for name, test := range map[string]struct {
+		answer http.HandlerFunc
+		want   string
+	}{
+		"too many subscriptions": {failure(http.StatusTooManyRequests, "too_many_subscriptions"), "the message"},
+		"unavailable":            {failure(http.StatusServiceUnavailable, "unavailable"), "the message"},
+		"unknown":                {failure(http.StatusInternalServerError, "unknown"), "the message"},
+		"incomplete":             {failure(http.StatusRequestTimeout, "incomplete_message"), "the message"},
+		"web page":               {page(http.StatusOK), "not an answer of an opendiv-db server: 200 OK"},
+		"another reason each time": {func(writer http.ResponseWriter, request *http.Request) {
+			page(http.StatusBadGateway+int(changing.Add(1)%2))(writer, request)
+		}, "not an answer of an opendiv-db server"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var accepting atomic.Bool
+				var asked atomic.Int64
+				accepting.Store(true)
+				running := foreign(t, func(writer http.ResponseWriter, request *http.Request) {
+					asked.Add(1)
+					if !accepting.Load() {
+						test.answer(writer, request)
+						return
+					}
+					sendLines(writer, `{"complete":true,"changed":[`+placed(0, "apple", 1)+`]}`)
+					<-request.Context().Done()
+				}, nil)
+				subscription := subscribe(t, running.open(t).Collection("Fruits"))
+				expectNext(t, subscription, "apple=1")
+				for range 2 {
+					accepting.Store(false)
+					running.Interrupt()
+					before := time.Now()
+					ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+					defer cancel()
+					documents, err := subscription.Next(ctx)
+					if err == nil || !strings.Contains(err.Error(), test.want) || documents != nil {
+						t.Fatalf("Next returned %v, %v, want %q", note{documents: documents}, err, test.want)
+					}
+					if took := time.Since(before); took < time.Minute || took > 75*time.Second {
+						t.Errorf("Next returned the reason after %v", took)
+					}
+					asked.Store(0)
+					expectNothing(t, subscription)
+					if count := asked.Load(); count < 350 || count > 370 {
+						t.Errorf("the client tried %d times in an hour", count)
+					}
+					accepting.Store(true)
+					expectNext(t, subscription, "apple=1") // The same as before the error.
+				}
+			})
+		})
+	}
+}
+
+// Only refusals without anything else in between count.
+func TestRefusedNowAndThen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		accept := func(writer http.ResponseWriter, _ *http.Request) {
+			sendLines(writer, `{"complete":true,"changed":[`+placed(0, "apple", 1)+`]}`)
+			time.Sleep(time.Second)
+			panic(http.ErrAbortHandler)
+		}
+		refuse := failure(http.StatusServiceUnavailable, "unavailable")
+		breakOff := func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+		requests := 0
+		running := foreign(t, func(writer http.ResponseWriter, request *http.Request) {
+			answers := []http.HandlerFunc{accept, refuse, refuse, refuse, refuse, breakOff, refuse, refuse, refuse, refuse}
+			requests++
+			answers[(requests-1)%len(answers)](writer, request)
+		}, nil)
+		subscription := subscribe(t, running.open(t).Collection("Fruits"))
+		expectNext(t, subscription, "apple=1")
+		expectNothing(t, subscription)
+	})
 }
 
 // Nothing of our protocol is there for a while.

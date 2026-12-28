@@ -432,17 +432,22 @@ func TestBodyThatStops(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
 		running := started(t, nil)
 		running.write(t, "Fruits", "apple", 1)
-		for target, limit := range map[string]time.Duration{
-			documentTarget("Fruits", "apple"): longestPause,
-			protocol.DocumentPath:             0, // The parameters are missing, so the body does not matter.
+		for target, test := range map[string]struct {
+			limit  time.Duration
+			status int
+			want   error
+		}{
+			documentTarget("Fruits", "apple"): {longestPause, http.StatusRequestTimeout, protocol.ErrIncompleteMessage},
+			// The parameters are missing, so the body does not matter.
+			protocol.DocumentPath: {0, http.StatusBadRequest, protocol.ErrInvalidMessage},
 		} {
 			started := time.Now()
 			client := running.client(t, version)
 			received, err := client.send(newRequest(t, http.MethodPut, target, unfinishedBody("22", time.Hour)))
-			if took := time.Since(started); took != limit || err != nil {
-				t.Errorf("%s: the answer came after %v, want %v (%v)", target, took, limit, err)
+			if took := time.Since(started); took != test.limit || err != nil {
+				t.Errorf("%s: the answer came after %v, want %v (%v)", target, took, test.limit, err)
 			}
-			expectProblem(t, target, received, http.StatusBadRequest, protocol.ErrInvalidMessage)
+			expectProblem(t, target, received, test.status, test.want)
 		}
 		running.expectData(t, "Fruits", "apple", "1")
 

@@ -18,6 +18,9 @@ var (
 	ErrWrongPassword = errors.New("wrong password")
 	// ErrInvalidMessage reports a message that cannot be read, or that does not fit to the ones before.
 	ErrInvalidMessage = errors.New("invalid message")
+	// ErrIncompleteMessage reports a request that did not arrive completely, because the connection was cut or stood still. The
+	// same request can work the next time, unlike one with ErrInvalidMessage.
+	ErrIncompleteMessage = errors.New("message did not arrive completely")
 )
 
 // unknownCode stands for every error that is not in knownErrors.
@@ -43,6 +46,7 @@ var knownErrors = []struct {
 	{ErrTooManySubscriptions, "too_many_subscriptions", http.StatusTooManyRequests},
 	{ErrWrongPassword, "wrong_password", http.StatusUnauthorized},
 	{ErrInvalidMessage, "invalid_message", http.StatusBadRequest},
+	{ErrIncompleteMessage, "incomplete_message", http.StatusRequestTimeout},
 }
 
 // Problem is an error on its way to the client.
