@@ -30,6 +30,15 @@ func (d Document) clone() Document {
 	return d
 }
 
+// misnamedError reports a file that contains the document id, which has another name.
+type misnamedError struct {
+	id string
+}
+
+func (e *misnamedError) Error() string {
+	return fmt.Sprintf("the file contains the document %q", e.id)
+}
+
 func encodeDocument(document Document) ([]byte, error) {
 	content, err := json.MarshalIndent(document, "", "\t")
 	if err != nil {
@@ -50,7 +59,7 @@ func decodeDocument(collection, id string, content []byte) (Document, error) {
 		return Document{}, errors.New("not a document")
 	}
 	if nameKey(document.ID) != nameKey(id) {
-		return Document{}, fmt.Errorf("the file contains the document %q", document.ID)
+		return Document{}, &misnamedError{id: document.ID}
 	}
 	var data bytes.Buffer
 	if err := json.Compact(&data, document.Data); err != nil {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -262,4 +263,23 @@ func equalJSON(t *testing.T, first, second any) bool {
 		t.Fatal(err)
 	}
 	return string(firstText) == string(secondText)
+}
+
+// After a power failure, files that were not flushed can be empty or full of zeros.
+func TestLostFilesDoNotMakeTheKeyWrong(t *testing.T) {
+	for name, config := range configurations {
+		config.Path = t.TempDir()
+		open(t, config)
+		for number, content := range []string{"", "\x00\x00\x00\x00", strings.Repeat("\x00", 160)} {
+			writeFile(t, content, config.Path, "Fruits", strconv.Itoa(number))
+		}
+		fruits := open(t, config).Collection("Fruits")
+		if _, err := fruits.Document("0"); !errors.Is(err, opendivdb.ErrUnreadable) {
+			t.Errorf("%s: Document of an empty file returned %v, want ErrUnreadable", name, err)
+		}
+		writeFile(t, "damaged", config.Path, "Fruits", "3")
+		if _, err := opendivdb.Open(config); !errors.Is(err, opendivdb.ErrWrongKey) {
+			t.Errorf("%s: with a damaged file, Open returned %v, want ErrWrongKey", name, err)
+		}
+	}
 }

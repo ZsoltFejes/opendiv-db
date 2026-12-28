@@ -29,41 +29,51 @@ func Open(config Config) (*Database, error) {
 	if err := config.validate(); err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
-	file, identityErr := identity.Load(config.Path)
-	if identityErr == nil && file.State().Role == identity.Backup {
-		return nil, fmt.Errorf("opening database: %w: %s", ErrReplica, config.Path)
-	}
-	database, err := newDatabase(config)
+	config, err := withAbsolutePath(config)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
-	// An error means that the folder has no identity file or a damaged one. Only Source needs it, not the documents.
-	if identityErr == nil {
+	if belongsToReplica(config.Path) {
+		return nil, fmt.Errorf("opening database: %w: %s", ErrReplica, config.Path)
+	}
+	guard := &folderGuard{folder: config.Path}
+	database, err := newDatabase(config, guard.mayChange)
+	if err != nil {
+		return nil, fmt.Errorf("opening database: %w", err)
+	}
+	// Without the file or with a damaged one, there are no marks. Source returns the error if it is needed.
+	if file, err := identity.Load(config.Path); err == nil {
 		database.repository.marks.load(file)
 	}
 	return database, nil
 }
 
-func newDatabase(config Config) (*Database, error) {
-	config = config.withDefaults()
-	// A relative path would lead to another folder after the program changes its working directory.
+// withAbsolutePath is needed because a relative path leads to another folder after the program changes its working directory.
+func withAbsolutePath(config Config) (Config, error) {
 	folder, err := filepath.Abs(config.Path)
 	if err != nil {
-		return nil, fmt.Errorf("finding database folder: %w", err)
+		return Config{}, fmt.Errorf("finding database folder: %w", err)
 	}
+	config.Path = folder
+	return config, nil
+}
+
+// newDatabase opens a folder whatever it belongs to. mayChange is asked before a document of a collection is changed.
+func newDatabase(config Config, mayChange func(collection string) error) (*Database, error) {
+	config = config.withDefaults()
 	cipher, err := newCipher(config)
 	if err != nil {
 		return nil, err
 	}
-	store, err := storage.New(folder, cipher, config.FlushWrites)
+	store, err := storage.New(config.Path, cipher, config.FlushWrites)
 	if err != nil {
 		return nil, err
 	}
-	documents := newRepository(store, config.CacheLimit, config.CacheTimeout)
+	documents := newRepository(store, config.CacheLimit, config.CacheTimeout, mayChange)
 	if err := documents.checkKey(); err != nil {
 		return nil, err
 	}
-	return &Database{folder: folder, repository: documents}, nil
+	return &Database{folder: config.Path, repository: documents}, nil
 }
 
 func newCipher(config Config) (storage.Cipher, error) {

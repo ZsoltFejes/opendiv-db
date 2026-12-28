@@ -28,17 +28,18 @@ type repository struct {
 	marks     *collectionMarks
 	locks     [lockCount]sync.Mutex
 	lockSeed  maphash.Seed
-	// readOnly makes write and delete return ErrReadOnly. It does not change after opening.
-	readOnly bool
+	// mayChange returns an error if write and delete must not touch a collection.
+	mayChange func(collection string) error
 }
 
-func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Duration) *repository {
+func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Duration, mayChange func(collection string) error) *repository {
 	return &repository{
 		store:     store,
 		documents: cache.New[Document](cacheLimit, cacheTimeout),
 		changes:   newChangeNotices(),
 		marks:     newCollectionMarks(store),
 		lockSeed:  maphash.MakeSeed(),
+		mayChange: mayChange,
 	}
 }
 
@@ -76,7 +77,8 @@ func (r *repository) tryDocuments(collections []string, otherFiles bool) (readab
 			if err == nil {
 				return true, nil
 			}
-			if errors.Is(err, ErrUnreadable) {
+			// A power failure can leave empty files behind, whatever the key is.
+			if errors.Is(err, ErrUnreadable) && !errors.Is(err, storage.ErrEmpty) {
 				unreadable = err
 			}
 		}
@@ -105,7 +107,16 @@ func (r *repository) read(collection, id string) (Document, error) {
 	return document, nil
 }
 
-// load reads a document from its file and leaves the cache alone.
+// loadUncached reads a document from its file, whatever the cache has. It holds the lock while it does so, because Windows
+// refuses to replace or delete a file that is being read.
+func (r *repository) loadUncached(collection, id string) (Document, error) {
+	lock := r.lockFor(documentKey(collection, id))
+	lock.Lock()
+	defer lock.Unlock()
+	return r.load(collection, id)
+}
+
+// load reads a document from its file and leaves the cache alone. It is called with the lock of the document held.
 func (r *repository) load(collection, id string) (Document, error) {
 	content, err := r.store.Read(collection, id)
 	if err != nil {
@@ -119,8 +130,8 @@ func (r *repository) load(collection, id string) (Document, error) {
 }
 
 func (r *repository) write(collection, id string, data json.RawMessage) (Document, error) {
-	if r.readOnly {
-		return Document{}, fmt.Errorf("writing document %s/%s: %w", collection, id, ErrReadOnly)
+	if err := r.mayChange(collection); err != nil {
+		return Document{}, fmt.Errorf("writing document %s/%s: %w", collection, id, err)
 	}
 	document, err := r.replace(collection, id, data)
 	if err != nil {
@@ -149,8 +160,8 @@ func (r *repository) replace(collection, id string, data json.RawMessage) (Docum
 }
 
 func (r *repository) delete(collection, id string) error {
-	if r.readOnly {
-		return fmt.Errorf("deleting document %s/%s: %w", collection, id, ErrReadOnly)
+	if err := r.mayChange(collection); err != nil {
+		return fmt.Errorf("deleting document %s/%s: %w", collection, id, err)
 	}
 	if err := r.remove(collection, id); err != nil {
 		return err
@@ -187,12 +198,13 @@ func (r *repository) replaceByCopy(document Document) (changed bool, err error) 
 	lock.Lock()
 	defer lock.Unlock()
 	current, loadErr := r.load(document.Collection, document.ID)
-	switch {
-	case loadErr == nil && current.ID != document.ID:
-		return false, &OccupiedError{Collection: current.Collection, ID: current.ID}
-	case loadErr != nil && !errors.Is(loadErr, ErrNotFound) && !errors.Is(loadErr, ErrUnreadable):
+	if errors.Is(loadErr, ErrInvalidName) {
 		return false, loadErr
 	}
+	if id, found := r.occupant(document, current, loadErr); found {
+		return false, &OccupiedError{Collection: document.Collection, ID: id}
+	}
+	id := document.ID
 	content, err := encodeDocument(document)
 	if err != nil {
 		return false, err
@@ -200,16 +212,46 @@ func (r *repository) replaceByCopy(document Document) (changed bool, err error) 
 	// Encoding can write the same data in another way, for example "<" as "\u003c". This is how it will be read.
 	document, err = decodeDocument(document.Collection, document.ID, content)
 	if err != nil {
-		return false, fmt.Errorf("storing document %s/%s: %w", document.Collection, document.ID, err)
+		return false, fmt.Errorf("storing document %s/%s: %w", document.Collection, id, err)
 	}
+	if document.ID != id {
+		return false, fmt.Errorf("%w: document ID %q is not valid UTF-8", ErrInvalidName, id)
+	}
+	// A file that cannot be read for any reason is replaced. If the reason is the whole disk, writing fails too.
 	changed = loadErr != nil || !sameVersion(current, document)
 	if changed {
 		if err := r.store.Write(document.Collection, document.ID, content); err != nil {
-			return false, err
+			return false, r.explainFailedWrite(document, err)
 		}
 	}
 	r.documents.Put(key, document)
 	return changed, nil
+}
+
+// occupant returns the ID of the other document that is in the file for a document. The arguments are what loading the
+// document returned.
+func (r *repository) occupant(document, current Document, loadErr error) (id string, found bool) {
+	if loadErr == nil {
+		return current.ID, current.ID != document.ID
+	}
+	// The names are not similar, but some systems lead from both to the same file, for example Windows from "apple." and
+	// "apple". Otherwise the file is a copy of another one and does not belong here.
+	var misnamed *misnamedError
+	if errors.As(loadErr, &misnamed) && r.store.SameFile(document.Collection, misnamed.id, document.ID) {
+		return misnamed.id, true
+	}
+	return "", false
+}
+
+// explainFailedWrite returns an OccupiedError if something that is not a document is in the way, and err otherwise.
+func (r *repository) explainFailedWrite(document Document, err error) error {
+	switch {
+	case r.store.HasNoFolder(document.Collection):
+		return &OccupiedError{Collection: document.Collection}
+	case r.store.HasNoFile(document.Collection, document.ID):
+		return &OccupiedError{Collection: document.Collection, ID: document.ID}
+	}
+	return err
 }
 
 // removeCopy removes the file only if it certainly belongs to this document: because it holds the document, or because it is
@@ -228,23 +270,19 @@ func (r *repository) removeExactly(collection, id string) (changed bool, err err
 	lock.Lock()
 	defer lock.Unlock()
 	current, err := r.load(collection, id)
-	if errors.Is(err, ErrUnreadable) {
-		names, listErr := r.store.IDs(collection)
-		if listErr != nil {
-			return false, listErr
-		}
-		if !slices.Contains(names, id) {
-			return false, nil
-		}
-		err = nil
-		current.ID = id
-	}
-	if errors.Is(err, ErrNotFound) {
+	switch {
+	case errors.Is(err, ErrInvalidName):
+		return false, err
+	case errors.Is(err, ErrNotFound):
 		r.documents.Remove(key)
 		return false, nil
-	}
-	if err != nil || current.ID != id {
-		return false, err
+	case err == nil && current.ID != id:
+		return false, nil
+	case err != nil:
+		names, err := r.store.IDs(collection)
+		if err != nil || !slices.Contains(names, id) {
+			return false, err
+		}
 	}
 	if err := r.store.Delete(collection, id); err != nil {
 		return false, err
@@ -289,10 +327,10 @@ func (r *repository) hasDocuments(collection string) (bool, error) {
 		return false, err
 	}
 	return slices.ContainsFunc(names, func(name string) bool {
-		if !mayBeOtherFile(name) {
+		if !mayBeOtherFile(collection) && !mayBeOtherFile(name) {
 			return true
 		}
-		_, err := r.load(collection, name)
+		_, err := r.loadUncached(collection, name)
 		return err == nil
 	}), nil
 }

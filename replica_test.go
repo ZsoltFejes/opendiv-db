@@ -6,6 +6,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
@@ -244,4 +246,96 @@ func TestNamesOfTheLibraryAreReserved(t *testing.T) {
 		}
 	}
 	write(t, database.Collection(".opendivdb"), "apple", 1)
+}
+
+// A replica can be copied before both copies are promoted. They are different databases from then on.
+func TestPromotedCopiesHaveDifferentIDs(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	openReplica(t, opendivdb.Config{Path: first})
+	if err := os.CopyFS(second, os.DirFS(first)); err != nil {
+		t.Fatal(err)
+	}
+	var sources []string
+	for _, folder := range []string{first, second} {
+		if err := opendivdb.Promote(folder); err != nil {
+			t.Fatalf("Promote: %v", err)
+		}
+		sources = append(sources, openSource(t, open(t, opendivdb.Config{Path: folder})).ID())
+	}
+	if sources[0] == sources[1] {
+		t.Error("both copies have the same ID")
+	}
+}
+
+// A backup program is started by mistake with the folder of a main program that has not written anything yet.
+func TestFolderBecomesReplicaWhileOpen(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	database := open(t, config)
+	fruits := database.Collection("Fruits")
+	replica := openReplica(t, config)
+	apple := newDocument("Fruits", "apple", `1`)
+	store(t, replica, apple)
+	if _, err := fruits.Write("pear", 1); !errors.Is(err, opendivdb.ErrReplica) {
+		t.Errorf("Write returned %v, want ErrReplica", err)
+	}
+	if err := fruits.Delete("apple"); !errors.Is(err, opendivdb.ErrReplica) {
+		t.Errorf("Delete returned %v, want ErrReplica", err)
+	}
+	if _, err := database.Source(); !errors.Is(err, opendivdb.ErrReplica) {
+		t.Errorf("Source returned %v, want ErrReplica", err)
+	}
+	expectDocument(t, replica.Database(), apple)
+	expectMissing(t, replica.Database(), "Fruits", "pear")
+}
+
+func TestPromoteForgetsTheOldMainCopy(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	position := opendivdb.Position{Run: "of the old main copy", Count: 1}
+	if err := openReplica(t, config).Follow("old main copy", position); err != nil {
+		t.Fatal(err)
+	}
+	if err := opendivdb.Promote(config.Path); err != nil {
+		t.Fatal(err)
+	}
+	expectReached(t, openSource(t, open(t, config)), position, false)
+}
+
+func TestPositionBelongsToItsSource(t *testing.T) {
+	replica := openReplica(t, opendivdb.Config{})
+	var follower sync.WaitGroup
+	follower.Go(func() {
+		for round := range 40 {
+			name := strconv.Itoa(round % 2)
+			if err := replica.Follow(name, opendivdb.Position{Run: name, Count: uint64(round + 1)}); err != nil {
+				t.Errorf("Follow: %v", err)
+			}
+		}
+	})
+	for range 2000 {
+		if source, position := replica.Position(); source != position.Run {
+			t.Fatalf("Position returned %q with %v", source, position)
+		}
+	}
+	follower.Wait()
+}
+
+func TestDatabaseKeepsItsFolder(t *testing.T) {
+	start := t.TempDir()
+	t.Chdir(start)
+	database := open(t, opendivdb.Config{Path: "main"})
+	replica := openReplica(t, opendivdb.Config{Path: "copy"})
+	t.Chdir(t.TempDir())
+	source := openSource(t, database)
+	if _, err := source.Advance(); err != nil {
+		t.Errorf("Advance: %v", err)
+	}
+	write(t, database.Collection("Fruits"), "apple", 1)
+	store(t, replica, newDocument("Fruits", "apple", `1`))
+	for _, name := range []string{"main", "copy"} {
+		for _, file := range []string{".opendivdb-identity", "Fruits/apple"} {
+			if _, err := os.Stat(filepath.Join(start, name, filepath.FromSlash(file))); err != nil {
+				t.Errorf("the file is not in the first folder: %v", err)
+			}
+		}
+	}
 }

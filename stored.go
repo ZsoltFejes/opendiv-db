@@ -29,8 +29,11 @@ type StoredDocument struct {
 }
 
 // All goes through the documents in the order of their file names. Unlike Documents, it holds only one of them in memory,
-// reads it from the drive in any case, and goes on after an unreadable one. An unreadable document comes with ErrUnreadable
-// and has only Collection and FileName. An error without FileName means that the collection cannot be listed.
+// reads it from the drive in any case, and goes on after one that cannot be read. Such a document comes with an error, usually
+// ErrUnreadable, and has only Collection and FileName. An error without FileName means that the collection cannot be listed.
+//
+// Documents are missing without an error if the volume with the folder disappears while All goes through it. A program that
+// must notice this can call Source.CheckCollection afterwards.
 func (c *Collection) All() iter.Seq2[StoredDocument, error] {
 	return c.AllAfter("")
 }
@@ -48,7 +51,7 @@ func (c *Collection) AllAfter(fileName string) iter.Seq2[StoredDocument, error] 
 			start++
 		}
 		for _, name := range names[start:] {
-			document, err := c.repository.load(c.name, name)
+			document, err := c.repository.loadUncached(c.name, name)
 			if isNoDocument(name, err) {
 				continue
 			}
@@ -70,22 +73,37 @@ func (c *Collection) Stored(fileName string) (Document, error) {
 }
 
 func (r *repository) stored(collection, fileName string) (Document, error) {
-	document, err := r.load(collection, fileName)
+	return confirmMissing(
+		func() (Document, error) {
+			document, err := r.loadUncached(collection, fileName)
+			if errors.Is(err, ErrNotFound) && r.store.LeadsNowhere(collection, fileName) {
+				return Document{}, fmt.Errorf("%w: %s/%s is a link that leads nowhere", ErrUnreadable, collection, fileName)
+			}
+			return document, err
+		},
+		func() error { return r.marks.check(collection) },
+	)
+}
+
+// confirmMissing returns what load returns, but ErrNotFound only if the document is certainly missing. The volume with the
+// folder can disappear or come back at any time. So the document must be missing between two moments at which checkFolder
+// finds the right folder.
+func confirmMissing(load func() (Document, error), checkFolder func() error) (Document, error) {
+	document, err := load()
 	if !errors.Is(err, ErrNotFound) {
 		return document, err
 	}
-	// The volume with the folder can disappear or come back at any time. So the document is missing only if it is missing
-	// between two moments at which the folder is the right one.
-	if err := r.marks.check(collection); err != nil {
+	if err := checkFolder(); err != nil {
 		return Document{}, err
 	}
-	document, err = r.load(collection, fileName)
-	if errors.Is(err, ErrNotFound) {
-		if err := r.marks.check(collection); err != nil {
-			return Document{}, err
-		}
+	document, err = load()
+	if !errors.Is(err, ErrNotFound) {
+		return document, err
 	}
-	return document, err
+	if err := checkFolder(); err != nil {
+		return Document{}, err
+	}
+	return Document{}, err
 }
 
 func (r *repository) collections() ([]CollectionState, error) {

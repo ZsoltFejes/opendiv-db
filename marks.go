@@ -46,36 +46,58 @@ func (m *collectionMarks) collections() []string {
 	return slices.Sorted(maps.Keys(m.recorded))
 }
 
-// check returns ErrUnavailable if the folder does not have the recorded mark. It returns nil if none is recorded.
+// check returns ErrUnavailable if the folder does not have the recorded mark. If none is recorded, it only returns an error
+// for a link that leads nowhere and a folder that cannot be read.
 func (m *collectionMarks) check(collection string) error {
 	want, recorded := m.of(collection)
 	if !recorded {
+		if err := m.store.CheckFolder(collection); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrUnavailable, collection, err)
+		}
 		return nil
 	}
+	return m.compare(collection, want)
+}
+
+func (m *collectionMarks) compare(collection, want string) error {
 	mark, err := m.store.Mark(collection)
 	if err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrUnavailable, collection, err)
 	}
 	if mark != want {
-		return fmt.Errorf("%w: %s", ErrUnavailable, collection)
+		return fmt.Errorf("%w: its folder is missing or not the one with its documents: %s", ErrUnavailable, collection)
 	}
 	return nil
 }
 
-// put marks the folder and records the mark. It must only be called if none is recorded and the folder has documents, so that
-// it is certainly the right folder.
-func (m *collectionMarks) put(collection string, file *identity.File) error {
-	// The folder can already have a mark, because a disk that ignores case leads to it under another name too, or because
-	// recording it failed.
+// put marks the folder if it has documents, and records the mark. It must only be called if none is recorded.
+func (m *collectionMarks) put(collection string, file *identity.File, hasDocuments func() (bool, error)) (marked bool, err error) {
+	if found, err := hasDocuments(); err != nil || !found {
+		return false, err
+	}
 	mark, err := m.store.Mark(collection)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if mark == "" {
+	// A disk that ignores case leads to the same folder under several names. They all get its mark. A mark that is not
+	// recorded can be anywhere, also in an empty folder that remains without the volume, so it is replaced.
+	if mark == "" || !m.isRecorded(mark) {
 		mark = rand.Text()
+		if err := m.store.SetMark(collection, mark); err != nil {
+			return false, err
+		}
 	}
-	if err := m.store.SetMark(collection, mark); err != nil {
-		return err
+	// The volume can have disappeared since the documents were seen. Then an empty folder has the mark now, and recording it
+	// would make all documents look deleted.
+	found, err := hasDocuments()
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, fmt.Errorf("%w: its documents disappeared: %s", ErrUnavailable, collection)
+	}
+	if err := m.compare(collection, mark); err != nil {
+		return false, err
 	}
 	err = file.Change(func(state *identity.State) {
 		if state.Marks == nil {
@@ -84,10 +106,21 @@ func (m *collectionMarks) put(collection string, file *identity.File) error {
 		state.Marks[collection] = mark
 	})
 	if err != nil {
-		return identityError(err)
+		return false, identityError(err)
 	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	m.recorded[collection] = mark
-	return nil
+	return true, nil
+}
+
+func (m *collectionMarks) isRecorded(mark string) bool {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	for _, recorded := range m.recorded {
+		if recorded == mark {
+			return true
+		}
+	}
+	return false
 }

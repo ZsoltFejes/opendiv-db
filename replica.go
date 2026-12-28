@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -25,19 +24,19 @@ type Replica struct {
 	exactCollections map[string]struct{}
 }
 
-// OccupiedError reports that a replica cannot store a document, because its disk treats two names as the same one, and the
-// other one is taken. Such names differ only in letter case or in how Unicode builds the letters.
+// OccupiedError reports that a replica cannot store a document, because something else is in its place. Usually the disk
+// treats two names as the same one, because they differ only in letter case or in how Unicode builds the letters.
 type OccupiedError struct {
-	// Collection and ID are the names of the document that is there. ID is empty if the collection itself has the name of
-	// another one.
+	// Collection and ID are the names of what is there. ID is empty if it is in the place of the whole collection. Both are
+	// the names of the document itself if there is a folder instead of its file.
 	Collection, ID string
 }
 
 func (e *OccupiedError) Error() string {
 	if e.ID == "" {
-		return fmt.Sprintf("the disk cannot tell the collection apart from %q", e.Collection)
+		return fmt.Sprintf("its place on the disk is taken by %q", e.Collection)
 	}
-	return fmt.Sprintf("the disk cannot tell the document apart from %s/%s", e.Collection, e.ID)
+	return fmt.Sprintf("its place on the disk is taken by %q", e.Collection+"/"+e.ID)
 }
 
 // OpenReplica returns the replica described by config. The folder must be one that OpenReplica created before, or have
@@ -46,26 +45,23 @@ func OpenReplica(config Config) (*Replica, error) {
 	if err := config.validate(); err != nil {
 		return nil, fmt.Errorf("opening replica: %w", err)
 	}
-	// A relative path would lead to another folder after the program changes its working directory.
-	folder, err := filepath.Abs(config.Path)
+	config, err := withAbsolutePath(config)
 	if err != nil {
 		return nil, fmt.Errorf("opening replica: %w", err)
 	}
-	config.Path = folder
-	file, err := loadReplicaIdentity(folder)
+	file, err := loadReplicaIdentity(config.Path)
 	if errors.Is(err, identity.ErrMissing) {
-		err = checkUnused(folder)
+		err = checkUnused(config.Path)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("opening replica: %w", err)
 	}
-	database, err := newDatabase(config)
+	database, err := newDatabase(config, readOnly)
 	if err != nil {
 		return nil, fmt.Errorf("opening replica: %w", err)
 	}
-	database.repository.readOnly = true
 	if file == nil {
-		file, err = identity.Create(folder, identity.State{ID: rand.Text(), Role: identity.Backup})
+		file, err = identity.Create(config.Path, identity.State{ID: rand.Text(), Role: identity.Backup})
 		if err != nil {
 			return nil, fmt.Errorf("opening replica: %w", err)
 		}
@@ -98,7 +94,12 @@ func (r *Replica) Database() *Database {
 
 // Position returns the ID of the main copy and the position that were last given to Follow. They are empty for a new replica.
 func (r *Replica) Position() (source string, position Position) {
-	return r.identity.State().Source, lastPosition(r.identity)
+	state := r.identity.State()
+	if len(state.Runs) == 0 {
+		return state.Source, Position{}
+	}
+	last := state.Runs[len(state.Runs)-1]
+	return state.Source, Position{Run: last.ID, Count: last.Count}
 }
 
 // Follow records that the replica is about to get documents that the main copy source sent at position. The record is on the
@@ -120,7 +121,7 @@ func (r *Replica) Check() error {
 }
 
 // Store takes over a document of the main copy with its time, whatever the replica has instead. It returns an OccupiedError if
-// the disk has another document in this place, and ErrIdentity under the same conditions as Check.
+// the disk has something else in this place, and ErrIdentity under the same conditions as Check.
 func (r *Replica) Store(document Document) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()

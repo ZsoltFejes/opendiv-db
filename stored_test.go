@@ -363,3 +363,99 @@ func TestSourceOfOtherFolders(t *testing.T) {
 		t.Errorf("Source with a damaged identity file returned %v, want ErrIdentity", err)
 	}
 }
+
+// The marks count as soon as the database is open, whether or not somebody copies it.
+func TestMarksCountWithoutSource(t *testing.T) {
+	folder := t.TempDir()
+	config := opendivdb.Config{Path: folder}
+	database := open(t, config)
+	write(t, database.Collection("Fruits"), "apple", 1)
+	expectMarked(t, openSource(t, database), "Fruits", true)
+	rename(t, filepath.Join(folder, "Fruits"), filepath.Join(t.TempDir(), "Fruits"))
+	expectStored(t, open(t, config).Collection("Fruits"), "apple", opendivdb.ErrUnavailable)
+}
+
+func TestFolderOfAnotherCollection(t *testing.T) {
+	folder := t.TempDir()
+	database := open(t, opendivdb.Config{Path: folder})
+	source := openSource(t, database)
+	for _, collection := range []string{"Fruits", "Vegetables"} {
+		write(t, database.Collection(collection), "apple", 1)
+		expectMarked(t, source, collection, true)
+	}
+	fruits, vegetables, between := filepath.Join(folder, "Fruits"), filepath.Join(folder, "Vegetables"), filepath.Join(t.TempDir(), "between")
+	rename(t, fruits, between)
+	rename(t, vegetables, fruits)
+	rename(t, between, vegetables)
+	for _, collection := range []string{"Fruits", "Vegetables"} {
+		expectStored(t, database.Collection(collection), "pear", opendivdb.ErrUnavailable)
+	}
+}
+
+func TestDocumentBehindBrokenLink(t *testing.T) {
+	folder := t.TempDir()
+	database := open(t, opendivdb.Config{Path: folder})
+	fruits := database.Collection("Fruits")
+	write(t, fruits, "apple", 1)
+	expectMarked(t, openSource(t, database), "Fruits", true)
+	link(t, filepath.Join(folder, "nothing"), filepath.Join(folder, "Fruits", "pear"))
+	expectStored(t, fruits, "pear", opendivdb.ErrUnreadable)
+	expectStored(t, fruits, "cherry", opendivdb.ErrNotFound)
+}
+
+func TestUnmarkedCollectionThatCannotBeRead(t *testing.T) {
+	folder := t.TempDir()
+	database := open(t, opendivdb.Config{Path: folder})
+	source := openSource(t, database)
+	link(t, filepath.Join(folder, "nothing"), filepath.Join(folder, "Fruits"))
+	expectStored(t, database.Collection("Fruits"), "apple", opendivdb.ErrUnavailable)
+	if err := source.CheckCollection("Fruits"); !errors.Is(err, opendivdb.ErrUnavailable) {
+		t.Errorf("CheckCollection returned %v, want ErrUnavailable", err)
+	}
+}
+
+// Folders such as .git are listed as collections, but they are none.
+func TestFolderOfAnotherProgramGetsNoMark(t *testing.T) {
+	folder := t.TempDir()
+	database := open(t, opendivdb.Config{Path: folder})
+	source := openSource(t, database)
+	writeFile(t, "ref: refs/heads/main", folder, ".git", "HEAD")
+	expectMarked(t, source, ".git", false)
+	write(t, database.Collection(".hidden"), "apple", 1)
+	expectMarked(t, source, ".hidden", true)
+}
+
+func TestCollectionsAreSorted(t *testing.T) {
+	folder := t.TempDir()
+	database := open(t, opendivdb.Config{Path: folder})
+	source := openSource(t, database)
+	for _, collection := range []string{"Berries", "Fruits", "Vegetables"} {
+		write(t, database.Collection(collection), "apple", 1)
+		expectMarked(t, source, collection, true)
+	}
+	rename(t, filepath.Join(folder, "Berries"), filepath.Join(t.TempDir(), "Berries"))
+	states, err := database.Collections()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, state := range states {
+		names = append(names, state.Name)
+	}
+	if !slices.Equal(names, []string{"Berries", "Fruits", "Vegetables"}) {
+		t.Errorf("Collections returned %v", names)
+	}
+}
+
+func TestDocumentsCanChangeDuringAll(t *testing.T) {
+	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
+	for _, id := range []string{"apple", "pear"} {
+		write(t, fruits, id, 1)
+	}
+	for document, err := range fruits.All() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, fruits, document.ID, 2)
+	}
+}

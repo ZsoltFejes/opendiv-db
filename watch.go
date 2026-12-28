@@ -54,7 +54,8 @@ func (c *Changes) take() map[DocumentName]struct{} {
 
 // Next waits until there are changes and returns the names of the changed documents, each once and in no particular order.
 // Whoever reads a document afterwards gets this change or a later one. Collections have the names of their folders, which can
-// differ from the name used for writing in letter case or in how Unicode builds the letters.
+// differ from the name used for writing in letter case or in how Unicode builds the letters. If the folder is missing, the
+// collection has the name used for writing.
 //
 // Next returns the error of ctx when ctx ends, and ErrSubscriptionClosed after Stop.
 func (c *Changes) Next(ctx context.Context) ([]DocumentName, error) {

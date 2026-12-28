@@ -81,40 +81,41 @@ func TestFlushedWrites(t *testing.T) {
 	}
 }
 
-// A flush can only be seen from outside by the time it takes. The fastest of several tries is compared, because other
-// programs can make a write slower but not faster.
+// A flush can only be seen from outside by the time it takes. Other programs can make everything slower for a while, so the
+// three kinds of writes take turns, and the fastest of each kind is compared.
 func TestFlushedWritesWaitForDrive(t *testing.T) {
-	fastest := func(write func() error) time.Duration {
-		shortest := time.Hour
-		for range 10 {
+	path := filepath.Join(t.TempDir(), "file")
+	fruits := open(t, opendivdb.Config{FlushWrites: true}).Collection("Fruits")
+	const writeOnly, writeAndFlush, flushedWrite = 0, 1, 2
+	fastest := [3]time.Duration{time.Hour, time.Hour, time.Hour}
+	for range 10 {
+		for kind, write := range [3]func() error{
+			writeOnly: func() error { return os.WriteFile(path, []byte("content"), 0o644) },
+			writeAndFlush: func() error {
+				file, err := os.Create(path)
+				if err != nil {
+					return err
+				}
+				_, err = file.WriteString("content")
+				return errors.Join(err, file.Sync(), file.Close())
+			},
+			flushedWrite: func() error {
+				_, err := fruits.Write("apple", 1)
+				return err
+			},
+		} {
 			start := time.Now()
 			if err := write(); err != nil {
 				t.Fatal(err)
 			}
-			shortest = min(shortest, time.Since(start))
+			fastest[kind] = min(fastest[kind], time.Since(start))
 		}
-		return shortest
 	}
-	path := filepath.Join(t.TempDir(), "file")
-	writeOnly := fastest(func() error { return os.WriteFile(path, []byte("content"), 0o644) })
-	writeAndFlush := fastest(func() error {
-		file, err := os.Create(path)
-		if err != nil {
-			return err
-		}
-		_, err = file.WriteString("content")
-		return errors.Join(err, file.Sync(), file.Close())
-	})
-	if writeAndFlush < 10*writeOnly {
-		t.Skipf("flushing is too fast here to be noticed: %v instead of %v", writeAndFlush, writeOnly)
+	if fastest[writeAndFlush] < 10*fastest[writeOnly] {
+		t.Skipf("flushing is too fast here to be noticed: %v instead of %v", fastest[writeAndFlush], fastest[writeOnly])
 	}
-	fruits := open(t, opendivdb.Config{FlushWrites: true}).Collection("Fruits")
-	flushedWrite := fastest(func() error {
-		_, err := fruits.Write("apple", 1)
-		return err
-	})
-	if flushedWrite < writeAndFlush/2 {
-		t.Errorf("a write took %v, but flushing alone takes %v", flushedWrite, writeAndFlush)
+	if fastest[flushedWrite] < fastest[writeAndFlush]/2 {
+		t.Errorf("a write took %v, but flushing alone takes %v", fastest[flushedWrite], fastest[writeAndFlush])
 	}
 }
 

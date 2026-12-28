@@ -82,7 +82,8 @@ func (s State) clone() State {
 }
 
 // File is the identity file of one folder. It is complete after a power failure at any moment, with the state before or
-// after the last change. It is safe for concurrent use, but nothing else may change the file.
+// after the last change. It is safe for concurrent use. If another program changes the file, every method except Reload
+// returns ErrReplaced.
 type File struct {
 	folder      string
 	flushFile   func(file *os.File) error
@@ -91,12 +92,15 @@ type File struct {
 	mutex    sync.Mutex
 	state    State
 	checksum string
-	// folderFlushed is false after a new version of the file replaced the old one, until that is on the drive too.
-	folderFlushed bool
+	// attempted is a counter that SetCount could not flush, or 0. The file can have it already.
+	attempted uint64
+	// fileFlushed and folderFlushed are false if the content of the file or its place in the folder may not be on the drive.
+	// The program that wrote it before can have ended just before flushing.
+	fileFlushed, folderFlushed bool
 }
 
 func newFile(folder string) *File {
-	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: drive.FlushFolder, folderFlushed: true}
+	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: drive.FlushFolder}
 }
 
 // Create writes the file for a folder that has none.
@@ -125,6 +129,39 @@ func Load(folder string) (*File, error) {
 		return nil, fmt.Errorf("%w: %s: %w", ErrDamaged, file.path(), err)
 	}
 	return file, nil
+}
+
+// Reload takes over what another program wrote to the file. It returns ErrReplaced if the file belongs to another database, or
+// if something is missing in it that was there before, because then it is an older version.
+func (f *File) Reload() error {
+	current, err := Load(f.folder)
+	if err != nil {
+		return err
+	}
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	if !current.state.follows(f.state) {
+		return fmt.Errorf("%w: %s", ErrReplaced, f.path())
+	}
+	f.state, f.checksum, f.attempted = current.state, current.checksum, 0
+	f.fileFlushed, f.folderFlushed = false, false
+	return nil
+}
+
+// follows reports whether the state can be a later one of the same database.
+func (s State) follows(earlier State) bool {
+	if s.ID != earlier.ID || s.Role != earlier.Role {
+		return false
+	}
+	for collection, mark := range earlier.Marks {
+		if s.Marks[collection] != mark {
+			return false
+		}
+	}
+	return len(earlier.Runs) == 0 || slices.ContainsFunc(s.Runs, func(run Run) bool {
+		last := earlier.Runs[len(earlier.Runs)-1]
+		return run.ID == last.ID && run.Count >= last.Count
+	})
 }
 
 func (f *File) path() string {
@@ -158,12 +195,10 @@ func (f *File) Check() error {
 
 // check is called with the mutex held.
 func (f *File) check() error {
-	file, err := f.open(os.O_RDONLY)
-	if err != nil {
+	return f.withFile(os.O_RDONLY, func(file *os.File) error {
+		_, err := f.freeSlot(file)
 		return err
-	}
-	_, err = f.freeSlot(file)
-	return errors.Join(err, file.Close())
+	})
 }
 
 // Change replaces the state by what change makes of it. It is on the drive when Change returns.
@@ -178,8 +213,8 @@ func (f *File) Change(change func(state *State)) error {
 	return f.replace(changed)
 }
 
-// SetCount sets the counter of the last run, which can only rise. It is on the drive when SetCount returns. It needs no
-// more space, so it also works when the drive is full.
+// SetCount sets the counter of the last run, which can only rise. It is on the drive when SetCount returns. It overwrites a
+// part of the file, so on most file systems it also works when the drive is full.
 func (f *File) SetCount(count uint64) error {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
@@ -190,40 +225,49 @@ func (f *File) SetCount(count uint64) error {
 	if count < last.Count {
 		return fmt.Errorf("counting in identity file: %d is less than %d", count, last.Count)
 	}
-	if count > last.Count {
-		if err := f.writeSlot(count); err != nil {
-			return err
-		}
-		last.Count = count
+	if err := f.withFile(os.O_RDWR, func(file *os.File) error { return f.writeCount(file, count) }); err != nil {
+		return err
 	}
+	last.Count = count
 	return f.finishReplacing()
 }
 
-func (f *File) writeSlot(count uint64) error {
-	file, err := f.open(os.O_RDWR)
+// writeCount is called with the mutex held.
+func (f *File) writeCount(file *os.File, count uint64) error {
+	slot, err := f.freeSlot(file)
 	if err != nil {
 		return err
 	}
-	slot, err := f.freeSlot(file)
-	if err == nil {
-		_, err = file.WriteAt(encodeSlot(count), int64(slot)*slotDistance)
+	if !f.fileFlushed {
+		if err := f.flushFile(file); err != nil {
+			return fmt.Errorf("writing identity file: %w", err)
+		}
+		f.fileFlushed = true
 	}
-	if err == nil {
-		err = f.flushFile(file)
+	if count == lastCount(f.state) {
+		return nil
 	}
-	return errors.Join(err, file.Close())
+	f.attempted = count
+	if _, err := file.WriteAt(encodeSlot(count), int64(slot)*slotDistance); err != nil {
+		return fmt.Errorf("writing identity file: %w", err)
+	}
+	if err := f.flushFile(file); err != nil {
+		return fmt.Errorf("writing identity file: %w", err)
+	}
+	f.attempted = 0
+	return nil
 }
 
-// open is called with the mutex held.
-func (f *File) open(flags int) (*os.File, error) {
+// withFile is called with the mutex held.
+func (f *File) withFile(flags int, use func(file *os.File) error) error {
 	file, err := os.OpenFile(f.path(), flags, 0)
 	if isMissing(err) {
-		return nil, fmt.Errorf("%w: %s", ErrMissing, f.path())
+		return fmt.Errorf("%w: %s", ErrMissing, f.path())
 	}
 	if err != nil {
-		return nil, fmt.Errorf("opening identity file: %w", err)
+		return fmt.Errorf("opening identity file: %w", err)
 	}
-	return file, nil
+	return errors.Join(use(file), file.Close())
 }
 
 // freeSlot returns the slot that can be overwritten, because the other one has the counter that is on the drive. It returns
@@ -234,13 +278,15 @@ func (f *File) freeSlot(file *os.File) (int, error) {
 		return 0, fmt.Errorf("%w: %w", ErrReplaced, err)
 	}
 	count, slot, valid := decodeSlots(header)
-	if !valid || string(header[bodyStart:]) != f.checksum || count < lastCount(f.state) {
-		return 0, fmt.Errorf("%w: %s", ErrReplaced, f.path())
+	if valid && string(header[bodyStart:]) == f.checksum {
+		switch {
+		case count == lastCount(f.state):
+			return (slot + 1) % slotCount, nil
+		case f.attempted != 0 && count == f.attempted:
+			return slot, nil // Nobody knows whether this counter is on the drive.
+		}
 	}
-	if count > lastCount(f.state) {
-		return slot, nil // An earlier attempt to write this counter failed, so it may not be on the drive.
-	}
-	return (slot + 1) % slotCount, nil
+	return 0, fmt.Errorf("%w: %s", ErrReplaced, f.path())
 }
 
 // replace is called with the mutex held, or before anything else can use the file.
@@ -257,7 +303,8 @@ func (f *File) replace(state State) error {
 	if err != nil {
 		return errors.Join(fmt.Errorf("writing identity file: %w", err), removeFile(temporaryPath))
 	}
-	f.state, f.checksum, f.folderFlushed = state.clone(), checksum, false
+	f.state, f.checksum, f.attempted = state.clone(), checksum, 0
+	f.fileFlushed, f.folderFlushed = true, false
 	return f.finishReplacing()
 }
 

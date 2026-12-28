@@ -1,11 +1,14 @@
 package opendivdb_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -268,4 +271,147 @@ func TestStoreRefusesInvalidNames(t *testing.T) {
 		t.Error("Store accepted data that is not JSON")
 	}
 	expectUnchanged(t, folder, before)
+}
+
+func TestReplacedDocumentDoesNotComeBack(t *testing.T) {
+	replica := openReplica(t, opendivdb.Config{CacheLimit: 1})
+	fruits := replica.Database().Collection("Fruits")
+	for round := range 500 {
+		apple := newDocument("Fruits", "apple", strconv.Itoa(round))
+		store(t, replica, newDocument("Fruits", "pear", strconv.Itoa(round))) // Pushes the apple out of the cache.
+		var workers sync.WaitGroup
+		for range 4 {
+			workers.Go(func() {
+				if _, err := fruits.Document("apple"); err != nil && !errors.Is(err, opendivdb.ErrNotFound) {
+					t.Errorf("Document: %v", err)
+				}
+			})
+		}
+		workers.Go(func() { store(t, replica, apple) })
+		workers.Wait()
+		expectDocument(t, replica.Database(), apple)
+		if t.Failed() {
+			t.Fatalf("in round %d", round)
+		}
+	}
+}
+
+// The file may be on a damaged part of the drive, for example. A new one can take its place.
+func TestFileWithoutPermissionInReplica(t *testing.T) {
+	folder := t.TempDir()
+	replica := openReplica(t, opendivdb.Config{Path: folder})
+	path := filepath.Join(folder, "Fruits", "apple")
+	for range 2 {
+		apple := newDocument("Fruits", "apple", `1`)
+		store(t, replica, apple)
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.ReadFile(path); err == nil {
+			t.Skip("this user can read everything")
+		}
+		apple.Data = json.RawMessage(`2`)
+		store(t, replica, apple)
+		expectDocument(t, replica.Database(), apple)
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		remove(t, replica, "Fruits", "apple")
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Remove kept the file: %v", err)
+		}
+	}
+}
+
+func TestPlaceOfDocumentIsTaken(t *testing.T) {
+	folder := t.TempDir()
+	replica := openReplica(t, opendivdb.Config{Path: folder})
+	writeFile(t, "", folder, "Fruits", "apple", "a file")
+	writeFile(t, "", folder, "Vegetables")
+	for document, want := range map[string]opendivdb.OccupiedError{
+		"Fruits":     {Collection: "Fruits", ID: "apple"},
+		"Vegetables": {Collection: "Vegetables"},
+	} {
+		var occupied *opendivdb.OccupiedError
+		if err := replica.Store(newDocument(document, "apple", `1`)); !errors.As(err, &occupied) || *occupied != want {
+			t.Errorf("Store returned %v, want %v", err, &want)
+		}
+		remove(t, replica, document, "apple")
+	}
+}
+
+func TestStoreRefusesIDThatChanges(t *testing.T) {
+	for disk, folder := range testFolders(t) {
+		replica := openReplica(t, opendivdb.Config{Path: folder})
+		if err := replica.Store(newDocument("Fruits", "\xff", `1`)); !errors.Is(err, opendivdb.ErrInvalidName) {
+			t.Errorf("on the %s, Store returned %v, want ErrInvalidName", disk, err)
+		}
+	}
+}
+
+// Some systems lead from another name to the same file, for example Windows from "apple." to "apple".
+func TestOtherNameOfTheSameFile(t *testing.T) {
+	folder := t.TempDir()
+	replica := openReplica(t, opendivdb.Config{Path: folder})
+	apple, pear := newDocument("Fruits", "apple", `1`), newDocument("Fruits", "pear", `2`)
+	store(t, replica, apple)
+	link(t, "apple", filepath.Join(folder, "Fruits", "pear"))
+	var occupied *opendivdb.OccupiedError
+	if err := replica.Store(pear); !errors.As(err, &occupied) || *occupied != (opendivdb.OccupiedError{Collection: "Fruits", ID: "apple"}) {
+		t.Errorf("Store returned %v, want the document in this file", err)
+	}
+	expectDocument(t, replica.Database(), apple)
+
+	// A copy of the file is not the place of the other document. It is damaged and can be replaced.
+	if err := os.Remove(filepath.Join(folder, "Fruits", "pear")); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(filepath.Join(folder, "Fruits", "apple"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, string(content), folder, "Fruits", "pear")
+	store(t, replica, pear)
+	expectDocument(t, replica.Database(), pear)
+	expectDocument(t, replica.Database(), apple)
+}
+
+func TestNoNoticeWithoutChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		replica := openReplica(t, opendivdb.Config{})
+		apple := newDocument("Fruits", "apple", `1`)
+		store(t, replica, apple)
+		changes := replica.Database().WatchChanges()
+		defer changes.Stop()
+		store(t, replica, apple)
+		remove(t, replica, "Fruits", "pear")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if names, err := changes.Next(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Next returned %v, %v, want no change", names, err)
+		}
+	})
+}
+
+func TestRemovedCopyDoesNotComeBack(t *testing.T) {
+	replica := openReplica(t, opendivdb.Config{CacheLimit: 1})
+	fruits := replica.Database().Collection("Fruits")
+	for round := range 500 {
+		store(t, replica, newDocument("Fruits", "apple", `1`))
+		store(t, replica, newDocument("Fruits", "pear", strconv.Itoa(round))) // Pushes the apple out of the cache.
+		var workers sync.WaitGroup
+		for range 4 {
+			workers.Go(func() {
+				if _, err := fruits.Document("apple"); err != nil && !errors.Is(err, opendivdb.ErrNotFound) {
+					t.Errorf("Document: %v", err)
+				}
+			})
+		}
+		workers.Go(func() { remove(t, replica, "Fruits", "apple") })
+		workers.Wait()
+		expectMissing(t, replica.Database(), "Fruits", "apple")
+		if t.Failed() {
+			t.Fatalf("in round %d", round)
+		}
+	}
 }

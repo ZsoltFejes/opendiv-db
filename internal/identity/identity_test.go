@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -189,6 +190,16 @@ func TestCountNeverFalls(t *testing.T) {
 	file := create(t, folder, mainState)
 	setCount(t, file, 7)
 	setCount(t, file, 7)
+	rename := func(from, to string) {
+		if err := os.Rename(filepath.Join(folder, from), filepath.Join(folder, to)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename(FileName, "elsewhere")
+	if err := file.SetCount(7); !errors.Is(err, ErrMissing) {
+		t.Errorf("SetCount with the same count returned %v without the file, want ErrMissing", err)
+	}
+	rename("elsewhere", FileName)
 	if err := file.SetCount(6); err == nil {
 		t.Error("SetCount accepted a lower count")
 	}
@@ -241,6 +252,9 @@ func TestFailedFlush(t *testing.T) {
 	}
 	if loaded, err := Load(folder); err != nil || !reflect.DeepEqual(loaded.State(), mainState) {
 		t.Errorf("the old state is gone: %v", err)
+	}
+	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 1 {
+		t.Errorf("files after the failed change: %v, %v, want one", entries, err)
 	}
 	if err := file.SetCount(7); !errors.Is(err, errFlush) {
 		t.Errorf("SetCount returned %v, want the error of the flush", err)
@@ -382,5 +396,136 @@ func TestRetryKeepsTheCounterOnTheDrive(t *testing.T) {
 	}
 	if got := loadedCount(t, folder); got != 9 {
 		t.Errorf("count is %d, want 9", got)
+	}
+}
+
+func TestCountOfAnotherProgram(t *testing.T) {
+	folder := t.TempDir()
+	create(t, folder, mainState)
+	first, err := Load(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Load(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setCount(t, first, 9)
+	for name, operation := range map[string]func() error{
+		"Check":    second.Check,
+		"SetCount": func() error { return second.SetCount(7) },
+		"Change":   func() error { return second.Change(func(state *State) { state.ID = "changed" }) },
+	} {
+		if err := operation(); !errors.Is(err, ErrReplaced) {
+			t.Errorf("%s after another program counted returned %v, want ErrReplaced", name, err)
+		}
+	}
+	if got := loadedCount(t, folder); got != 9 {
+		t.Errorf("count is %d, want the 9 of the other program", got)
+	}
+}
+
+func TestReload(t *testing.T) {
+	folder := t.TempDir()
+	path := filepath.Join(folder, FileName)
+	create(t, folder, mainState)
+	older := readContent(t, path)
+	first, err := Load(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Load(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setCount(t, first, 9)
+	if err := first.Change(func(state *State) {
+		state.Runs = append(state.Runs, Run{ID: "third", Count: 1})
+		state.Marks["Herbs"] = "a new mark"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if got, want := second.State(), first.State(); !reflect.DeepEqual(got, want) {
+		t.Errorf("after Reload the state is %+v, want %+v", got, want)
+	}
+	setCount(t, second, 2)
+
+	current := readContent(t, path)
+	for name, change := range map[string]func(state *State){
+		"another ID":     func(state *State) { state.ID = "another" },
+		"another role":   func(state *State) { state.Role = Backup },
+		"a missing run":  func(state *State) { state.Runs = state.Runs[:2] },
+		"a lower count":  func(state *State) { state.Runs[2].Count = 1 },
+		"a missing mark": func(state *State) { delete(state.Marks, "Fruits") },
+		"another mark":   func(state *State) { state.Marks["Fruits"] = "changed" },
+	} {
+		state := second.State()
+		change(&state)
+		writeContent(t, path, encodeWithVersion(t, state, formatVersion))
+		if err := second.Reload(); !errors.Is(err, ErrReplaced) {
+			t.Errorf("Reload with %s returned %v, want ErrReplaced", name, err)
+		}
+	}
+	writeContent(t, path, older)
+	if err := second.Reload(); !errors.Is(err, ErrReplaced) {
+		t.Errorf("Reload of an older version returned %v, want ErrReplaced", err)
+	}
+	writeContent(t, path, current)
+	if err := second.Check(); err != nil {
+		t.Errorf("a failed Reload changed the state: %v", err)
+	}
+}
+
+// The program before may have ended between writing and flushing.
+func TestLoadedFileIsFlushedFirst(t *testing.T) {
+	folder := t.TempDir()
+	create(t, folder, mainState)
+	file, err := Load(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flushed []string
+	file.flushFile = func(*os.File) error { flushed = append(flushed, "file"); return nil }
+	file.flushFolder = func(string) error { flushed = append(flushed, "folder"); return nil }
+	setCount(t, file, 6)
+	setCount(t, file, 6)
+	if want := []string{"file", "folder"}; !slices.Equal(flushed, want) {
+		t.Errorf("flushed %v, want %v once", flushed, want)
+	}
+}
+
+func TestRealFlushesAreUsed(t *testing.T) {
+	file := newFile(t.TempDir())
+	closed, err := os.Create(filepath.Join(t.TempDir(), "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.flushFile(closed); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("flushing a closed file returned %v, want ErrClosed", err)
+	}
+	if err := file.flushFolder(filepath.Join(file.folder, "nothing")); runtime.GOOS != "windows" && !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("flushing a missing folder returned %v, want ErrNotExist", err)
+	}
+}
+
+func TestOlderCountOfZero(t *testing.T) {
+	folder := t.TempDir()
+	path := filepath.Join(folder, FileName)
+	create(t, folder, State{ID: "main", Role: Main, Runs: []Run{{ID: "first"}}})
+	older := readContent(t, path)
+	file, err := Load(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setCount(t, file, 5)
+	writeContent(t, path, older)
+	if err := file.Check(); !errors.Is(err, ErrReplaced) {
+		t.Errorf("Check returned %v, want ErrReplaced", err)
 	}
 }

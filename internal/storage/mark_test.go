@@ -77,3 +77,20 @@ func TestMarkDoesNotCreateCollection(t *testing.T) {
 		}
 	}
 }
+
+func TestRealFlushIsUsedForMarks(t *testing.T) {
+	store, err := New(t.TempDir(), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := os.Create(filepath.Join(t.TempDir(), "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.flushMark(closed); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("flushing a closed file returned %v, want ErrClosed", err)
+	}
+}

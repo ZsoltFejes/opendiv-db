@@ -399,7 +399,7 @@ func TestFolderName(t *testing.T) {
 	}
 	want := map[string]string{"Fruits": "Fruits", "Berries": "Berries", "Vegetables": "Vegetables", "fruits": "fruits"}
 	if _, err := os.Stat(filepath.Join(directory, "fruits")); err == nil {
-		want["fruits"] = "Fruits" // This disk ignores case.
+		want["fruits"], want["berries"] = "Fruits", "Berries" // This disk ignores case.
 	}
 	for collection, folder := range want {
 		if got, err := store.FolderName(collection); err != nil || got != folder {
