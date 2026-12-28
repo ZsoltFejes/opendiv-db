@@ -16,7 +16,7 @@ Every change to this project follows the SOLID principles and the Go standards (
 
 ## What this is
 
-A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v3`, no `main`) that stores JSON documents on disk: a collection is a folder, a document is one file, optionally encrypted. `README.md` describes the public API and its behaviour.
+A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v3`, no `main`) that stores JSON documents on disk: a collection is a folder, a document is one file, optionally encrypted. The package `replication` keeps a live backup of a database in a second program. `README.md` describes the public API and its behaviour.
 
 ## Commands
 
@@ -26,21 +26,39 @@ go test -race -run '^TestWhere$' .                              # single test
 go test -run '^$' -bench . -benchmem                            # all benchmarks
 go test -run '^$' -bench '^BenchmarkWriteSerial$/^encrypted$' -benchmem
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...           # known vulnerabilities
+go test ./replication -run TestRandomInterruptions -seeds 200   # more random interruptions of the backup
+```
+
+Some tests need a disk that tells letter case apart next to one that does not. On a Mac:
+
+```
+hdiutil create -size 200m -fs "Case-sensitive APFS" -volname case .tmp/case.dmg
+hdiutil attach .tmp/case.dmg -mountpoint .tmp/test-disk
+OPENDIVDB_TEST_DISK="$PWD/.tmp/test-disk" go test ./...
 ```
 
 Run staticcheck with `go run` and the version given above. An installed binary built with an older Go version fails on this module.
 
 ## Architecture
 
-Dependencies point one way: `Collection` and `Query` → `repository` → `internal/storage` and `internal/cache`. `Open` in `database.go` chooses the cipher and puts the parts together. The internal packages do not know each other or documents.
+Dependencies point one way: `replication` → the public API → `repository` → `internal/storage` and `internal/cache`. `Open` in `database.go` chooses the cipher and puts the parts together. The internal packages do not know each other or documents.
 
 - **`repository.go`** coordinates files, cache and change notices. Everything that has to stay consistent between them belongs here.
 - **`query.go`** runs a query with a `matcher`: `everything` or `filter` (`filter.go`). `Collection.Documents` and `Collection.Subscribe` are queries that match everything. A new kind of condition is a new `matcher`.
 - **`internal/storage`** maps names to files and checks the names. It works with bytes and defines the `Cipher` interface.
 - **`internal/encryption`** has the two implementations of `Cipher`: `AESGCM` and `None`.
 - **`internal/cache`** is a generic least-recently-used cache. It has no goroutine: expired values are dropped when the cache is used.
+- **`internal/identity`** is the file `.opendivdb-identity`, which says which database a folder belongs to, whether it is a main copy or a backup, and how far copying got.
+- **`source.go`, `replica.go`, `stored.go`, `watch.go`** are what the core offers for copying: `Source` for the main copy, `Replica` for the backup, reading past the cache, and the names of changed documents. They know nothing about networks.
 
-The library starts no goroutines, so there is no `Close`.
+The core starts no goroutines, so there is no `Close`.
+
+### `replication`
+
+`Server` (`server.go`, `answers.go`, `changelog.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
+
+- A backup follows the numbered changes of a **session**, which is one run of the server. After a new session or too many changes, only a **comparison** finds what it missed.
+- `ListenAndServe` and `Run` end everything that they started before they return.
 
 ## Rules that are easy to break
 
@@ -49,6 +67,9 @@ The library starts no goroutines, so there is no `Close`.
 - **Similar names** can be the same file, depending on the disk: names that differ only in letter case or in how Unicode builds the letters. Everything kept per document or collection is found by `nameKey` (`names.go`), never by the plain name, and a cached document counts only if its names match exactly.
 - **Writes** go to a temporary file in `<collection>/.opendivdb`, which is then renamed into place, so readers never see half a document. With `Config.FlushWrites`, the file is flushed before the rename; the folder is not, so a power failure can undo the last writes but not damage a document. The folder is inside the collection because a collection can be a link to another volume. `Open` removes temporary files older than an hour; younger ones can belong to a program that is still running.
 - **Files that may not be documents** (`mayBeOtherFile`: names that start with `.` or end in `.tmp`) are skipped unless they contain a document with that ID. If one is readable, `Open` takes the key as right, but unreadable ones do not make it wrong. Any other file that is not the document its name says is reported as `ErrUnreadable`.
+- **The counter in the identity file** recognises a main copy that was restored to an earlier state. The server reads the documents of an answer first and then calls `Source.Advance`; the backup calls `Replica.Follow` before it stores them. In any other order, a restored main copy could go unnoticed.
+- **Nothing is deleted in a backup without an answer about exactly this document.** A document that is not in a list may only have been missed. The server checks the identity file after reading, so that an empty folder in the place of the database is an error and not a database without documents. While a comparison settles what is missing, no changes are fetched, so a document that is created again comes back with the next ones.
+- **A changed message or meaning** needs a new version in `pathPrefix` (`protocol.go`), because both programs are not updated at the same time.
 - **Numbers in filters** (`number.go`): integers are compared exactly, because `float64` confuses large ones. Floats are compared as `float64`, because the file holds their shortest text and not their exact value.
 
 ## File format
@@ -63,7 +84,4 @@ Encrypted files start with the header `ODIVDB\x00\x01`. Files without it are rea
 
 - The public API is tested from outside, in package `opendivdb_test`; each internal package has its own tests.
 - Anything that depends on time, or on nothing happening, runs in a `testing/synctest` bubble instead of sleeping. Time stands still in a bubble until everything waits, so two writes get the same `UpdatedAt` unless the test waits in between.
-
-## Replication
-
-`replication.go` is commented out, because its protocol is unfinished. It is the reference for a separate package that will build on the change notices, and it does not compile when uncommented.
+- Both sides of `replication` run in one bubble, connected in memory by `network` (`network_test.go`) with the real encryption. It can cut or slow down connections. Changes that are noticed together have no order, so a test that needs one waits after each write.
