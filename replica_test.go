@@ -6,7 +6,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
@@ -302,27 +305,35 @@ func TestPromoteForgetsTheOldMainCopy(t *testing.T) {
 func TestPositionBelongsToItsSource(t *testing.T) {
 	replica := openReplica(t, opendivdb.Config{})
 	followed := make(chan struct{})
-	go func() {
-		defer close(followed)
-		for round := range 40 {
-			name := strconv.Itoa(round % 2)
-			if err := replica.Follow(name, opendivdb.Position{Run: name, Count: uint64(round + 1)}); err != nil {
-				t.Errorf("Follow: %v", err)
+	var readers sync.WaitGroup
+	var readCount atomic.Int64
+	for range 8 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-followed:
+					return
+				default:
+				}
+				if source, position := replica.Position(); source != position.Run {
+					t.Errorf("Position returned %q with %v", source, position)
+				}
+				readCount.Add(1)
 			}
+		})
+	}
+	for round := range 40 {
+		// Without waiting, the next change comes before the readers get their turn, and they hardly read at all.
+		for enough := readCount.Load() + 100; readCount.Load() < enough; {
+			runtime.Gosched()
 		}
-	}()
-	for running := true; running; {
-		select {
-		case <-followed:
-			running = false
-		default:
-		}
-		if source, position := replica.Position(); source != position.Run {
-			t.Errorf("Position returned %q with %v", source, position)
-			running = false
+		name := strconv.Itoa(round % 2)
+		if err := replica.Follow(name, opendivdb.Position{Run: name, Count: uint64(round + 1)}); err != nil {
+			t.Errorf("Follow: %v", err)
 		}
 	}
-	<-followed
+	close(followed)
+	readers.Wait()
 }
 
 func TestDatabaseKeepsItsFolder(t *testing.T) {

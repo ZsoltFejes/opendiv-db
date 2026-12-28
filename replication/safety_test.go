@@ -320,6 +320,40 @@ func TestFolderLostAfterChanges(t *testing.T) {
 	})
 }
 
+// Without permission to list the folder, its documents can still be read, but nobody can say which ones are missing.
+func TestChangesInFolderThatCannotBeListed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		write(t, both.database, "Fruits", "apple", 1)
+		write(t, both.database, "Fruits", "pear", 1)
+		both.start(t)
+		both.expectEqual(t)
+		folder := filepath.Join(both.mainFolder, "Fruits")
+		if err := os.Chmod(folder, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(folder, 0o755)
+		if _, err := os.ReadDir(folder); err == nil {
+			t.Skip("this user can read everything")
+		}
+		both.connection.interrupt() // So that both changes arrive together.
+		remove(t, both.database, "Fruits", "pear")
+		write(t, both.database, "Fruits", "apple", 2)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		fruits := both.backup.Database().Collection("Fruits")
+		if apple, err := fruits.Document("apple"); err != nil || string(apple.Data) != "2" {
+			t.Errorf("the changed document is %s, %v, want 2", apple.Data, err)
+		}
+		if _, err := fruits.Document("pear"); err != nil {
+			t.Errorf("the missing document was not kept: %v", err)
+		}
+		if status := both.backup.Status(); status.NotCopiedCount != 1 || status.NotCopied[0].ID != "pear" {
+			t.Errorf("the status is %+v, want the missing document in it", status)
+		}
+	})
+}
+
 // Deletions that arrive as changes are no loss, even if the comparison is still running.
 func TestDeletedDuringComparison(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
