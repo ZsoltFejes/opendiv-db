@@ -71,7 +71,7 @@ func (c *ownedConnection) Close() error {
 }
 
 // errUnreachable reports that a request got no connection in time.
-var errUnreachable = errors.New("the server cannot be reached")
+var errUnreachable = errors.New("no connection to the server")
 
 // forRequest returns the context for a request, which also ends with Close, and when the request has waited for a connection for
 // longestWait. The cause is errUnreachable then. Time does not count while the request has a connection. release must be called
@@ -111,7 +111,7 @@ func (d *Database) forRequest(ctx context.Context) (running context.Context, rel
 func (d *Database) unreachable() error {
 	if failure := d.lastFailure.Load(); failure != nil {
 		// Only the text, because the failure can be a context.DeadlineExceeded, and no context of the caller has ended.
-		return fmt.Errorf("%w: no connection within %v, and the last attempt failed: %v", errUnreachable, longestWait, *failure)
+		return fmt.Errorf("%w within %v, and the last attempt failed: %v", errUnreachable, longestWait, *failure)
 	}
-	return fmt.Errorf("%w: no connection within %v", errUnreachable, longestWait)
+	return fmt.Errorf("%w within %v", errUnreachable, longestWait)
 }
