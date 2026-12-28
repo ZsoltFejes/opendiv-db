@@ -1,0 +1,247 @@
+package opendivdb_test
+
+import (
+	"errors"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"testing"
+
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+)
+
+const identityFile = ".opendivdb-identity"
+
+func openReplica(t testing.TB, config opendivdb.Config) *opendivdb.Replica {
+	t.Helper()
+	if config.Path == "" {
+		config.Path = t.TempDir()
+	}
+	replica, err := opendivdb.OpenReplica(config)
+	if err != nil {
+		t.Fatalf("OpenReplica: %v", err)
+	}
+	return replica
+}
+
+// contents returns the content and time of every file and folder in folder.
+func contents(t testing.TB, folder string) map[string]string {
+	t.Helper()
+	found := make(map[string]string)
+	err := filepath.WalkDir(folder, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		content := ""
+		if info.Mode().IsRegular() {
+			read, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			content = string(read)
+		}
+		found[path] = info.ModTime().String() + content
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+func expectUnchanged(t testing.TB, folder string, before map[string]string) {
+	t.Helper()
+	if after := contents(t, folder); !maps.Equal(before, after) {
+		t.Errorf("the folder was changed, it had %d entries and has %d", len(before), len(after))
+	}
+}
+
+func TestOpenRefusesBackup(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	openReplica(t, config)
+	before := contents(t, config.Path)
+	if _, err := opendivdb.Open(config); !errors.Is(err, opendivdb.ErrReplica) {
+		t.Errorf("Open returned %v, want ErrReplica", err)
+	}
+	expectUnchanged(t, config.Path, before)
+	openReplica(t, config)
+}
+
+func TestOpenReplicaRefusesOtherFolders(t *testing.T) {
+	database := t.TempDir()
+	write(t, open(t, opendivdb.Config{Path: database}).Collection("Fruits"), "apple", 1)
+	mainCopy := t.TempDir()
+	openReplica(t, opendivdb.Config{Path: mainCopy})
+	if err := opendivdb.Promote(mainCopy); err != nil {
+		t.Fatal(err)
+	}
+	emptyCollection := t.TempDir()
+	if err := os.Mkdir(filepath.Join(emptyCollection, ".Fruits"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherFile := t.TempDir()
+	writeFile(t, "a letter", otherFile, "letter.txt")
+	for name, folder := range map[string]string{
+		"a database": database, "a main copy": mainCopy, "an empty collection": emptyCollection, "another file": otherFile,
+	} {
+		before := contents(t, folder)
+		if _, err := opendivdb.OpenReplica(opendivdb.Config{Path: folder}); !errors.Is(err, opendivdb.ErrNotReplica) {
+			t.Errorf("OpenReplica with %s returned %v, want ErrNotReplica", name, err)
+		}
+		expectUnchanged(t, folder, before)
+	}
+}
+
+func TestOpenReplicaAcceptsUnusedFolders(t *testing.T) {
+	withHiddenFile := t.TempDir()
+	writeFile(t, "of the operating system", withHiddenFile, ".DS_Store")
+	missing := filepath.Join(t.TempDir(), "new", "folder")
+	for _, folder := range []string{t.TempDir(), withHiddenFile, missing} {
+		openReplica(t, opendivdb.Config{Path: folder})
+		if _, err := opendivdb.Open(opendivdb.Config{Path: folder}); !errors.Is(err, opendivdb.ErrReplica) {
+			t.Errorf("after OpenReplica, Open returned %v, want ErrReplica", err)
+		}
+	}
+}
+
+func TestOpenReplicaChecksConfig(t *testing.T) {
+	if _, err := opendivdb.OpenReplica(opendivdb.Config{}); err == nil {
+		t.Error("OpenReplica accepted a config without a path")
+	}
+	encrypted := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
+	write(t, open(t, encrypted).Collection("Fruits"), "apple", 1)
+	folder := t.TempDir()
+	openReplica(t, opendivdb.Config{Path: folder, EncryptionKey: testKey})
+	if err := os.CopyFS(folder, os.DirFS(encrypted.Path)); err != nil {
+		t.Fatal(err)
+	}
+	openReplica(t, opendivdb.Config{Path: folder, EncryptionKey: testKey})
+	if _, err := opendivdb.OpenReplica(opendivdb.Config{Path: folder, EncryptionKey: "another key"}); !errors.Is(err, opendivdb.ErrWrongKey) {
+		t.Errorf("OpenReplica returned %v, want ErrWrongKey", err)
+	}
+}
+
+func TestReplicaIsReadOnly(t *testing.T) {
+	folder := t.TempDir()
+	openReplica(t, opendivdb.Config{Path: folder})
+	database := t.TempDir()
+	write(t, open(t, opendivdb.Config{Path: database}).Collection("Fruits"), "apple", 1)
+	if err := os.CopyFS(folder, os.DirFS(database)); err != nil {
+		t.Fatal(err)
+	}
+	fruits := openReplica(t, opendivdb.Config{Path: folder}).Database().Collection("Fruits")
+	before := contents(t, folder)
+	if _, err := fruits.Write("apple", 2); !errors.Is(err, opendivdb.ErrReadOnly) {
+		t.Errorf("Write returned %v, want ErrReadOnly", err)
+	}
+	if _, err := fruits.Add(2); !errors.Is(err, opendivdb.ErrReadOnly) {
+		t.Errorf("Add returned %v, want ErrReadOnly", err)
+	}
+	if err := fruits.Delete("apple"); !errors.Is(err, opendivdb.ErrReadOnly) {
+		t.Errorf("Delete returned %v, want ErrReadOnly", err)
+	}
+	expectUnchanged(t, folder, before)
+	if document := read(t, fruits, "apple"); string(document.Data) != "1" {
+		t.Errorf("the document has %s, want 1", document.Data)
+	}
+	expectResult(t, subscribe(t, fruits), "apple")
+}
+
+func TestPositionSurvivesReopen(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	replica := openReplica(t, config)
+	if source, position := replica.Position(); source != "" || position != (opendivdb.Position{}) {
+		t.Errorf("a new replica follows %q from %v", source, position)
+	}
+	for _, step := range []struct {
+		source   string
+		position opendivdb.Position
+	}{
+		{"one", opendivdb.Position{Run: "first", Count: 5}},
+		{"one", opendivdb.Position{Run: "first", Count: 5}},
+		{"one", opendivdb.Position{Run: "first", Count: 6}},
+		{"one", opendivdb.Position{Run: "second", Count: 1}},
+		{"two", opendivdb.Position{Run: "second", Count: 1}},
+	} {
+		if err := replica.Follow(step.source, step.position); err != nil {
+			t.Fatalf("Follow(%q, %v): %v", step.source, step.position, err)
+		}
+		for _, current := range []*opendivdb.Replica{replica, openReplica(t, config)} {
+			if source, position := current.Position(); source != step.source || position != step.position {
+				t.Errorf("replica follows %q from %v, want %q from %v", source, position, step.source, step.position)
+			}
+		}
+	}
+	if err := replica.Follow("two", opendivdb.Position{Run: "second"}); err == nil {
+		t.Error("Follow accepted an earlier position")
+	}
+}
+
+func TestPromote(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	replica := openReplica(t, config)
+	if err := replica.Check(); err != nil {
+		t.Errorf("Check: %v", err)
+	}
+	if err := opendivdb.Promote(config.Path); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	write(t, open(t, config).Collection("Fruits"), "apple", 1)
+	if _, err := opendivdb.OpenReplica(config); !errors.Is(err, opendivdb.ErrNotReplica) {
+		t.Errorf("OpenReplica after Promote returned %v, want ErrNotReplica", err)
+	}
+	if err := replica.Check(); !errors.Is(err, opendivdb.ErrIdentity) {
+		t.Errorf("Check of the replica that was open returned %v, want ErrIdentity", err)
+	}
+	if err := replica.Follow("one", opendivdb.Position{Run: "first", Count: 1}); !errors.Is(err, opendivdb.ErrIdentity) {
+		t.Errorf("Follow of the replica that was open returned %v, want ErrIdentity", err)
+	}
+	ordinary := t.TempDir()
+	for name, folder := range map[string]string{"a main copy": config.Path, "an ordinary folder": ordinary, "nothing": filepath.Join(ordinary, "nothing")} {
+		if err := opendivdb.Promote(folder); !errors.Is(err, opendivdb.ErrNotReplica) {
+			t.Errorf("Promote of %s returned %v, want ErrNotReplica", name, err)
+		}
+	}
+}
+
+func TestDamagedIdentityFile(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	write(t, open(t, config).Collection("Fruits"), "apple", 1)
+	writeFile(t, "damaged", config.Path, identityFile)
+	read(t, open(t, config).Collection("Fruits"), "apple")
+	if _, err := opendivdb.OpenReplica(config); !errors.Is(err, opendivdb.ErrIdentity) {
+		t.Errorf("OpenReplica returned %v, want ErrIdentity", err)
+	}
+	if err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrIdentity) {
+		t.Errorf("Promote returned %v, want ErrIdentity", err)
+	}
+}
+
+func TestOpenCreatesNoIdentityFile(t *testing.T) {
+	folder := t.TempDir()
+	write(t, open(t, opendivdb.Config{Path: folder}).Collection("Fruits"), "apple", 1)
+	if _, err := os.Stat(filepath.Join(folder, identityFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a database without replication has an identity file: %v", err)
+	}
+}
+
+func TestNamesOfTheLibraryAreReserved(t *testing.T) {
+	folder := t.TempDir()
+	replicaFolder := t.TempDir()
+	openReplica(t, opendivdb.Config{Path: replicaFolder})
+	if _, err := os.Stat(filepath.Join(replicaFolder, identityFile)); err != nil {
+		t.Errorf("the identity file has another name: %v", err)
+	}
+	database := open(t, opendivdb.Config{Path: folder})
+	for _, name := range []string{identityFile, ".OpenDivDB-Identity", identityFile + ".new"} {
+		if _, err := database.Collection(name).Write("apple", 1); !errors.Is(err, opendivdb.ErrInvalidName) {
+			t.Errorf("Write to collection %q returned %v, want ErrInvalidName", name, err)
+		}
+	}
+	write(t, database.Collection(".opendivdb"), "apple", 1)
+}

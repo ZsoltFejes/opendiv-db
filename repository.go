@@ -27,6 +27,8 @@ type repository struct {
 	changes   *changeNotices
 	locks     [lockCount]sync.Mutex
 	lockSeed  maphash.Seed
+	// readOnly makes write and delete return ErrReadOnly. It does not change after opening.
+	readOnly bool
 }
 
 func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Duration) *repository {
@@ -106,6 +108,9 @@ func (r *repository) read(collection, id string) (Document, error) {
 }
 
 func (r *repository) write(collection, id string, data json.RawMessage) (Document, error) {
+	if r.readOnly {
+		return Document{}, fmt.Errorf("writing document %s/%s: %w", collection, id, ErrReadOnly)
+	}
 	document, err := r.replace(collection, id, data)
 	if err != nil {
 		return Document{}, err
@@ -133,6 +138,9 @@ func (r *repository) replace(collection, id string, data json.RawMessage) (Docum
 }
 
 func (r *repository) delete(collection, id string) error {
+	if r.readOnly {
+		return fmt.Errorf("deleting document %s/%s: %w", collection, id, ErrReadOnly)
+	}
 	if err := r.remove(collection, id); err != nil {
 		return err
 	}
