@@ -150,13 +150,39 @@ func TestEncodeRefusesTextsThatJSONWouldChange(t *testing.T) {
 	}
 }
 
+type writingItself struct{ Name string }
+
+func (writingItself) MarshalJSON() ([]byte, error) { return []byte(`"itself"`), nil }
+
+type writingItselfByPointer struct{ Name string }
+
+func (*writingItselfByPointer) MarshalJSON() ([]byte, error) { return []byte(`"itself"`), nil }
+
+type writingText struct{ Name string }
+
+func (writingText) MarshalText() ([]byte, error) { return []byte("itself"), nil }
+
 // TestEncodeRefusesOtherTypes makes sure that nothing is sent that Decode would read as something else.
 func TestEncodeRefusesOtherTypes(t *testing.T) {
 	type embedding struct{ protocol.Problem }
 	type hiding struct{ name string }
+	type leavingOut struct {
+		Name string `json:"-"`
+	}
+	type quoting struct {
+		Number int `json:"number,string"`
+	}
+	type leavingOutZero struct {
+		Number int `json:"number,omitzero"`
+	}
+	type withTwoOptions struct {
+		Number int `json:"number,omitempty,string"`
+	}
 	for _, message := range []any{
 		nil, map[string]opendivdb.Document{}, []byte("text"), []any{1}, embedding{}, hiding{name: "a"},
 		opendivdb.CollectionState{Name: "a"}, 1.5, func() {},
+		leavingOut{}, quoting{}, leavingOutZero{}, withTwoOptions{}, writingItself{}, &writingItself{}, writingItselfByPointer{},
+		&writingItselfByPointer{}, writingText{},
 	} {
 		if err := protocol.Encode(io.Discard, message); err == nil {
 			t.Errorf("Encode accepted %T", message)
@@ -169,6 +195,20 @@ func TestEncodeRefusesBrokenData(t *testing.T) {
 	err := protocol.Encode(io.Discard, document("a", `{"Text":"`+secret+`"`))
 	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Errorf("Encode returned %v, want an error without the data", err)
+	}
+}
+
+func TestEncodeChecksDocumentInAfter(t *testing.T) {
+	broken := opendivdb.Document{ID: "a", Data: json.RawMessage(`{"Text":"secret"`)}
+	err := protocol.Encode(io.Discard, protocol.Query{After: &broken})
+	if !errors.Is(err, opendivdb.ErrInvalidFilter) || strings.Contains(err.Error(), "secret") {
+		t.Errorf("broken data: Encode returned %v, want ErrInvalidFilter without the data", err)
+	}
+	// The server refuses a document without data, because it has no field to sort by.
+	var received protocol.Query
+	sendAndReceive(t, protocol.Query{After: &opendivdb.Document{ID: "a"}}, &received)
+	if received.After == nil || received.After.ID != "a" || string(received.After.Data) != "null" {
+		t.Errorf("no data: got %+v", received.After)
 	}
 }
 
@@ -215,9 +255,58 @@ func TestDecodeRefusesBrokenMessages(t *testing.T) {
 
 func TestDecodeReturnsErrorOfReader(t *testing.T) {
 	broken := errors.New("connection is broken")
-	reader := io.MultiReader(strings.NewReader(`{}`), iotest.ErrReader(broken))
-	if err := protocol.Decode(reader, new(protocol.Message)); !errors.Is(err, broken) {
-		t.Errorf("Decode returned %v, want the error of the reader", err)
+	for name, decode := range map[string]func(io.Reader, any) error{"Decode": protocol.Decode, "DecodeRequest": protocol.DecodeRequest} {
+		reader := io.MultiReader(strings.NewReader(`{}`), iotest.ErrReader(broken))
+		if err := decode(reader, new(protocol.Query)); !errors.Is(err, broken) || errors.Is(err, protocol.ErrInvalidMessage) {
+			t.Errorf("%s returned %v, want only the error of the reader", name, err)
+		}
+	}
+}
+
+func TestDecodeIgnoresUnknownFields(t *testing.T) {
+	line := `{"later":1,"removed":["a"],"changed":[{"position":0,"later":1,"document":{"ID":"b","later":1,"Data":{"later":1}}}]}`
+	var message protocol.Message
+	if err := protocol.Decode(strings.NewReader(line), &message); err != nil || len(message.Removed) != 1 || message.Changed[0].Document.ID != "b" {
+		t.Errorf("Decode returned %v and %+v", err, message)
+	}
+}
+
+func TestDecodeRequest(t *testing.T) {
+	limit := 5
+	after := document("a", unusualData)
+	sent := protocol.Query{
+		Where:   &protocol.Filter{Field: "Number", Operator: opendivdb.Less, Value: protocol.Value{Type: "integer", Text: "5"}},
+		OrderBy: &protocol.Order{Field: "Number", Direction: opendivdb.Ascending},
+		After:   &after,
+		Limit:   &limit,
+	}
+	var received protocol.Query
+	if err := protocol.DecodeRequest(strings.NewReader(encode(t, sent)), &received); err != nil || !reflect.DeepEqual(received, sent) {
+		t.Errorf("DecodeRequest returned %v and %+v, want %+v", err, received, sent)
+	}
+	received = protocol.Query{}
+	if err := protocol.DecodeRequest(strings.NewReader("{\n\t\"limit\": 5\n}\n\n"), &received); err != nil || received.Limit == nil || *received.Limit != 5 {
+		t.Errorf("several lines: DecodeRequest returned %v and %+v", err, received)
+	}
+}
+
+func TestDecodeRequestRefuses(t *testing.T) {
+	for name, body := range map[string]string{
+		"unknown field":            `{"limit":5,"skip":5}`,
+		"unknown field in filter":  `{"where":{"field":"a","operator":"==","value":{"type":"text","text":"a"},"ignore_case":true}}`,
+		"unknown field in value":   `{"where":{"field":"a","operator":"==","value":{"type":"text","text":"a","ignore_case":true}}}`,
+		"unknown field in order":   `{"order_by":{"field":"a","direction":"ascending","nulls":"last"}}`,
+		"unknown field in after":   `{"after":{"ID":"a","Data":1,"Version":1}}`,
+		"nothing":                  "",
+		"only a line break":        "\n",
+		"broken":                   `{"limit":5`,
+		"another type":             `{"limit":"5"}`,
+		"a second query":           "{}\n{\"limit\":5}",
+		"something else behind it": `{}x`,
+	} {
+		if err := protocol.DecodeRequest(strings.NewReader(body), new(protocol.Query)); !errors.Is(err, protocol.ErrInvalidMessage) {
+			t.Errorf("%s: DecodeRequest returned %v, want ErrInvalidMessage", name, err)
+		}
 	}
 }
 

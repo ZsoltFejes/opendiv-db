@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"slices"
 	"testing"
 	"time"
 
@@ -132,7 +131,7 @@ func TestRestoreRefusesBrokenValues(t *testing.T) {
 		"time":    {"", "a", "1", "1.a", "a.000000001", "1.5", "1.-00000001", "1.0000000001", "99999999999999999999.000000000"},
 	}
 	for kind, broken := range texts {
-		for _, text := range slices.Clone(broken) {
+		for _, text := range broken {
 			if value, err := (protocol.Value{Type: kind, Text: text}).Restore(); !errors.Is(err, opendivdb.ErrInvalidFilter) {
 				t.Errorf("%s %q: Restore returned %v, %v, want ErrInvalidFilter", kind, text, value, err)
 			}

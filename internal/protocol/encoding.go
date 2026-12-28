@@ -3,6 +3,7 @@ package protocol
 import (
 	"bufio"
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +23,7 @@ import (
 // Order, and ErrInvalidName if it is anywhere else, because all other texts in messages are names or come from ProblemOf.
 //
 // A message consists of structs with exported fields, pointers, slices, strings, integers, bools, times and
-// json.RawMessage. Encode returns an error for anything else.
+// json.RawMessage. The only option in the tag of a field is omitempty. Encode returns an error for anything else.
 func Encode(writer io.Writer, message any) error {
 	var line bytes.Buffer
 	if err := appendValue(&line, reflect.ValueOf(message)); err != nil {
@@ -35,9 +36,9 @@ func Encode(writer io.Writer, message any) error {
 	return nil
 }
 
-// Decode reads one message, which ends with a line break or with the end of reader, into message, which must be a
-// pointer to an empty one. It returns io.EOF if there is no message any more, and ErrInvalidMessage for a line that is
-// not one.
+// Decode is for clients. It reads one message, which ends with a line break or with the end of reader, into message, which
+// must be a pointer to an empty one. It returns io.EOF if there is no message any more, and ErrInvalidMessage for a line
+// that is not one. It ignores fields that message does not have.
 //
 // To read several messages from one stream, give the same *bufio.Reader to each call: Decode then takes nothing from it
 // that comes after the line. From any other reader, it may read more than the message, and what it read too much is lost.
@@ -61,9 +62,32 @@ func Decode(reader io.Reader, message any) error {
 	return nil
 }
 
-// textChecker is a part of a message with texts that are not names.
-type textChecker interface {
-	checkTexts() error
+// DecodeRequest is for the server. It reads the body of a request, which is one message, into message, which must be a
+// pointer to an empty one. It returns ErrInvalidMessage if there is anything else in the body or nothing at all, and also
+// for a field that message does not have at any depth: a newer client expects it to change the answer.
+//
+// The whole body is held in memory, so the caller has to limit how much reader returns.
+func DecodeRequest(reader io.Reader, message any) error {
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return fmt.Errorf("receiving message: %w", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(message); err == io.EOF {
+		return fmt.Errorf("%w: the body is empty", ErrInvalidMessage)
+	} else if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidMessage, err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("%w: there is something after its end", ErrInvalidMessage)
+	}
+	return nil
+}
+
+// checker is a part of a message that can be wrong in a way that only the part itself knows.
+type checker interface {
+	check() error
 }
 
 // appendValue is used instead of json.Marshal, which writes some characters of a json.RawMessage in another way, and
@@ -78,12 +102,16 @@ func appendValue(line *bytes.Buffer, value reflect.Value) error {
 	case reflect.TypeFor[time.Time]():
 		return appendJSON(line, value)
 	}
-	switch value.Kind() {
-	case reflect.Pointer:
+	if value.Kind() == reflect.Pointer {
 		if value.IsNil() {
 			return appendJSON(line, value)
 		}
 		return appendValue(line, value.Elem())
+	}
+	if hasOwnEncoding(value.Type()) {
+		return unsupported(value.Type())
+	}
+	switch value.Kind() {
 	case reflect.Struct:
 		return appendStruct(line, value)
 	case reflect.Slice:
@@ -99,13 +127,19 @@ func appendValue(line *bytes.Buffer, value reflect.Value) error {
 	return unsupported(value.Type())
 }
 
+// hasOwnEncoding also finds methods that only a pointer to the type has, because encoding/json calls them in some places.
+func hasOwnEncoding(kind reflect.Type) bool {
+	pointer := reflect.PointerTo(kind)
+	return pointer.Implements(reflect.TypeFor[json.Marshaler]()) || pointer.Implements(reflect.TypeFor[encoding.TextMarshaler]())
+}
+
 func unsupported(kind reflect.Type) error {
 	return fmt.Errorf("type %s cannot be part of a message", kind)
 }
 
 func appendStruct(line *bytes.Buffer, value reflect.Value) error {
-	if checker, found := reflect.TypeAssert[textChecker](value); found {
-		if err := checker.checkTexts(); err != nil {
+	if part, found := reflect.TypeAssert[checker](value); found {
+		if err := part.check(); err != nil {
 			return err
 		}
 	}
@@ -117,6 +151,9 @@ func appendStruct(line *bytes.Buffer, value reflect.Value) error {
 			return unsupported(value.Type())
 		}
 		name, options, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name == "-" || options != "" && options != "omitempty" {
+			return unsupported(value.Type())
+		}
 		if name == "" {
 			name = field.Name
 		}

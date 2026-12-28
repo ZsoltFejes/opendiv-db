@@ -81,7 +81,8 @@ func sameVersion(first, second opendivdb.Document) bool {
 
 // Apply returns the result after previous, which stays as it is. The two share the data of documents that did not change.
 // If the message is a problem, Apply returns its error. If the message does not fit to previous, Apply returns
-// ErrInvalidMessage.
+// ErrInvalidMessage. Nil means that there is no result before, so only a complete result fits to it. The result is
+// never nil, also if it is empty.
 func (m Message) Apply(previous []opendivdb.Document) ([]opendivdb.Document, error) {
 	if m.Problem != nil {
 		return nil, m.Problem.Err()
@@ -111,6 +112,9 @@ func (m Message) unchanged(previous []opendivdb.Document) ([]opendivdb.Document,
 			return nil, fmt.Errorf("%w: a complete result removes documents", ErrInvalidMessage)
 		}
 		return nil, nil
+	}
+	if previous == nil {
+		return nil, fmt.Errorf("%w: a difference without a result before", ErrInvalidMessage)
 	}
 	// gone has the IDs that must not stay, and whether the message removes them for good.
 	gone := make(map[string]bool, len(m.Changed)+len(m.Removed))

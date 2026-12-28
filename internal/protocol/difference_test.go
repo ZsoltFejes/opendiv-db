@@ -121,6 +121,40 @@ func TestDifferenceFallsBackToComplete(t *testing.T) {
 	}
 }
 
+func TestEmptyResults(t *testing.T) {
+	empty := documents()
+	for name, test := range map[string]struct {
+		previous, current []opendivdb.Document
+		complete          bool
+	}{
+		"first result":           {nil, empty, true},
+		"all documents are gone": {documents("a"), empty, false},
+		"still empty":            {empty, empty, false},
+		"first document":         {empty, documents("a"), false},
+	} {
+		var message protocol.Message
+		sendAndReceive(t, protocol.Difference(test.previous, test.current), &message)
+		if message.Complete != test.complete {
+			t.Errorf("%s: Complete is %v", name, message.Complete)
+		}
+		// DeepEqual tells an empty slice from nil, which would mean that there is no result.
+		if applied, err := message.Apply(test.previous); err != nil || !reflect.DeepEqual(applied, test.current) {
+			t.Errorf("%s: Apply returned %#v, %v, want %#v", name, applied, err, test.current)
+		}
+	}
+}
+
+func TestApplyRefusesDifferenceToNothing(t *testing.T) {
+	for name, message := range map[string]protocol.Message{
+		"no change": {},
+		"added":     {Changed: []protocol.Placed{placed(0, "a")}},
+	} {
+		if applied, err := message.Apply(nil); applied != nil || !errors.Is(err, protocol.ErrInvalidMessage) {
+			t.Errorf("%s: Apply returned %v, %v, want ErrInvalidMessage", name, applied, err)
+		}
+	}
+}
+
 func TestApplyReturnsProblem(t *testing.T) {
 	_, problem := protocol.ProblemOf(opendivdb.ErrInvalidFilter)
 	if applied, err := (protocol.Message{Problem: &problem}).Apply(documents("a")); applied != nil || !errors.Is(err, opendivdb.ErrInvalidFilter) {

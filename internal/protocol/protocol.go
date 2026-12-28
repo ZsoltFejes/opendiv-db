@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"unicode/utf8"
 
@@ -12,6 +13,11 @@ import (
 )
 
 // The paths of the requests. They start with the version of the protocol.
+//
+// These changes keep the version: another request, another field in an answer that a client can do without, because clients
+// ignore fields that they do not know, and another field in a request, because older servers refuse it instead of answering
+// something else. Everything else needs a new version, for example another meaning of a field, a field in an answer that a
+// client must understand, or another way to calculate VersionOf.
 const (
 	PingPath        = "/v1/ping"
 	CollectionsPath = "/v1/collections"
@@ -22,11 +28,21 @@ const (
 
 // Query says which documents of a collection are wanted. The zero value means all of them.
 type Query struct {
-	Where   *Filter             `json:"where,omitempty"`
-	OrderBy *Order              `json:"order_by,omitempty"`
-	After   *opendivdb.Document `json:"after,omitempty"`
+	Where   *Filter `json:"where,omitempty"`
+	OrderBy *Order  `json:"order_by,omitempty"`
+	// After has only the ID and the data of the document to start after. The rest does not count, and some times that a
+	// program can put into a document cannot be sent.
+	After *opendivdb.Document `json:"after,omitempty"`
 	// Limit is a pointer, because a limit of 0 is an error and not the same as none.
 	Limit *int `json:"limit,omitempty"`
+}
+
+// check finds broken data in After, which the package also refuses as a start of a query.
+func (q Query) check() error {
+	if q.After != nil && len(q.After.Data) > 0 && !json.Valid(q.After.Data) {
+		return fmt.Errorf("%w: the data of document %q to start after is not valid JSON", opendivdb.ErrInvalidFilter, q.After.ID)
+	}
+	return nil
 }
 
 // Filter has the arguments of Collection.Where. Whether they are valid is decided by the server.
@@ -36,7 +52,7 @@ type Filter struct {
 	Value    Value              `json:"value"`
 }
 
-func (f Filter) checkTexts() error {
+func (f Filter) check() error {
 	return checkFilterTexts(f.Field, string(f.Operator), f.Value.Type, f.Value.Text)
 }
 
@@ -46,7 +62,7 @@ type Order struct {
 	Direction opendivdb.Direction `json:"direction"`
 }
 
-func (o Order) checkTexts() error {
+func (o Order) check() error {
 	return checkFilterTexts(o.Field, string(o.Direction))
 }
 
@@ -59,10 +75,15 @@ func checkFilterTexts(texts ...string) error {
 	return nil
 }
 
-// VersionOf returns a text that changes whenever the document is written. It is the SHA-256 of its time and data in
-// hexadecimal digits. The time zone does not matter.
+// VersionOf returns a text that is the same for two documents only if their names, times and data are the same. The time zone
+// does not matter. The text is a SHA-256 in hexadecimal digits.
 func VersionOf(document opendivdb.Document) string {
-	content := make([]byte, 0, 16+len(document.Data))
+	content := make([]byte, 0, 32+len(document.Collection)+len(document.ID)+len(document.Data))
+	// The lengths keep a letter at the end of one name apart from the same letter at the start of the next one.
+	for _, name := range []string{document.Collection, document.ID} {
+		content = binary.BigEndian.AppendUint64(content, uint64(len(name)))
+		content = append(content, name...)
+	}
 	content = binary.BigEndian.AppendUint64(content, uint64(document.UpdatedAt.Unix()))
 	content = binary.BigEndian.AppendUint64(content, uint64(document.UpdatedAt.Nanosecond()))
 	content = append(content, document.Data...)

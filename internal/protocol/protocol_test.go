@@ -33,12 +33,17 @@ func TestVersionSurvivesEncoding(t *testing.T) {
 	}
 }
 
-func TestVersionDependsOnTimeAndData(t *testing.T) {
+func TestVersionDependsOnEverything(t *testing.T) {
 	original := document("a", `{"Number":1}`)
 	later := document("a", `{"Number":1}`)
 	later.UpdatedAt = updatedAt.Add(time.Nanosecond)
 	muchLater := document("a", `{"Number":1}`)
 	muchLater.UpdatedAt = updatedAt.Add(time.Second)
+	inOtherCollection := document("a", `{"Number":1}`)
+	inOtherCollection.Collection = "messages"
+	// Together, the two names have the same letters as before.
+	otherwiseSplit := document("sa", `{"Number":1}`)
+	otherwiseSplit.Collection = "Message"
 	version := protocol.VersionOf(original)
 	if len(version) != 64 {
 		t.Errorf("the version is %q, want 64 hexadecimal digits", version)
@@ -47,6 +52,9 @@ func TestVersionDependsOnTimeAndData(t *testing.T) {
 		"a nanosecond later": later,
 		"a second later":     muchLater,
 		"other data":         document("a", `{"Number":2}`),
+		"other ID":           document("A", `{"Number":1}`),
+		"other collection":   inOtherCollection,
+		"names split":        otherwiseSplit,
 		"no document":        {},
 	} {
 		if protocol.VersionOf(other) == version {
