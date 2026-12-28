@@ -31,11 +31,12 @@ err = fruits.Delete("apple")
 
 - Everything can be used from several goroutines at once.
 - Only one `Database` may use a folder at a time, and nothing else should change the files while it is open: documents in memory would not match them.
+- The program needs permission to list the folder and to create files in it. `Open` tries both and returns an error if one is missing.
 - Give the database a folder of its own. Files that are not documents make `Documents` return `ErrUnreadable`, except files whose names start with `.` or end in `.tmp`.
-- Collection names and document IDs become file names. They cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The document ID `.opendivdb` is reserved. Whether `Apple` and `apple` are the same document depends on the disk; on most Macs they are.
+- Collection names and document IDs become file names. They cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The document ID `.opendivdb`, the collection name `lost+found` and collection names that start with `.opendivdb-` are reserved. Whether `Apple` and `apple` are the same document depends on the disk; on most Macs they are.
 - `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
 - A program that stops during a write leaves the old document intact. A power failure can damage the documents written last, unless `FlushWrites` is on. With or without it, the last writes and deletes before a power failure can be missing.
-- Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrSubscriptionClosed`.
+- Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrUnavailable`, `ErrSubscriptionClosed`, and for backups `ErrReplica`, `ErrNotReplica`, `ErrReadOnly` and `ErrIdentity`.
 
 ## Filters
 
@@ -112,16 +113,108 @@ Changed files are detected and reported as `ErrUnreadable`, and so are files tha
 
 Databases written by versions 1 and 2 can be opened with the same key and salt. Their encrypted documents use an older format, which does not detect changed content. A document gets the current format when it is written again.
 
+## Live backup
+
+The package `replication` keeps a copy of a database in a second program, best on another machine. Usually a change arrives there within a fraction of a second. It is a copy of the current documents, not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. To go back in time, make snapshots of the backup's folder as well.
+
+The program with the main copy uses its database as before and also runs a `Server`:
+
+```go
+server, err := replication.NewServer(database, key)
+if err != nil {
+	return err
+}
+err = server.ListenAndServe(ctx, ":7400") // until ctx ends
+```
+
+The other program runs a `Backup`. Its folder must be new, or have been used for a backup before:
+
+```go
+backup, err := replication.OpenBackup(opendivdb.Config{Path: "backup"}, "main.example:7400", key)
+if err != nil {
+	return err
+}
+err = backup.Run(ctx) // until ctx ends
+```
+
+- **Key:** Both programs need the same random key with at least 26 characters. Create it with `openssl rand -hex 32`. Do not invent one, because a stranger who can reach the port can try out guesses without being noticed. It encrypts the connection and proves to each side who the other one is, so no certificates are needed. Whoever has it can read the whole database. It has nothing to do with `EncryptionKey`, which can be different on both sides.
+- **Network:** The backup connects to the main copy. It must reach the port directly, through a VPN or through port forwarding. A proxy that decrypts HTTPS cannot be in between.
+- **Reading:** `backup.Database()` can be read and subscribed to at any time. Its methods that change documents return `ErrReadOnly`.
+- **Interruptions:** `Run` keeps trying while the main copy cannot be reached, and then copies everything that it missed. If the network goes silent without closing the connection, the backup notices that after 90 seconds. It also compares both copies about every 10 minutes, less often if that takes long, and repairs differences.
+- **Cost:** Writes on the main copy do not wait for the network, only for a moment if the server is just reading the same document. On a fast network, the backup has a change about 10 ms later. During a comparison, the backup needs about 300 bytes of memory for each of its documents.
+
+`backup.Status()` tells whether the main copy answers, when the backup last had every change, why nothing is copied at the moment, and which documents could not be copied. Watch it, because a backup that has not worked for weeks looks like any other folder. Raise an alarm if
+
+- `Run` returned an error,
+- `NotCopiedCount` stays above 0, or
+- `UpToDate` is more than an hour old. It stands still until both copies were compared after one of the programs was started. That takes about a minute for 200,000 small documents, and a first copy somewhat longer.
+
+### When documents are missing on the main copy
+
+Documents that are deleted through the library while the backup is connected are deleted in the backup too, however many they are. Only if more than 100,000 documents change faster than the backup can follow, it compares both copies instead.
+
+If a comparison finds that documents are missing on the main copy, it looks at each collection. The backup keeps its documents and reports the collection in `Status` if
+
+- the folder of the collection is gone, or
+- at least 10 documents and more than half of those that the backup had are missing.
+
+It still copies new and changed documents of this collection, and follows all others. From then on, comparisons delete nothing in this collection, also after a restart, until you decide what happens next:
+
+- **They were lost:** Stop the program with the main copy, copy the files from the collection's folder in the backup to the main copy, and start it again. This works if both use the same `EncryptionKey` and `Salt`.
+- **They were deleted on purpose:** Stop the backup, delete the collection's folder there, and start it again.
+
+Smaller losses are followed like any deletion.
+
+If a single document is damaged on the main copy, the backup reports it and keeps its good version. Read it from `backup.Database()` and write it on the main copy again.
+
+### When the main copy is another one
+
+`Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. Then either follow the main copy as it is, by starting the backup with an empty folder, or make the backup the main copy.
+
+If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. On the main copy, delete the file, which makes it a different database. In both cases, start the backup with an empty folder then.
+
+### Making the backup the main copy
+
+Stop the backup and call `Promote` once for its folder:
+
+```go
+if err := opendivdb.Promote("backup"); err != nil {
+	return err
+}
+```
+
+After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more.
+
+### Containers and Kubernetes
+
+- Put the folder on a volume, and run the program as a user who can write to it.
+- Only one program may use a folder at a time. In Kubernetes, use a StatefulSet, or a Deployment with one replica and the strategy `Recreate`, so that the old pod ends before the new one starts.
+- Reach the main copy through a Service. An Ingress that decrypts HTTPS does not work.
+- `Run` returns an error only if it cannot go on by itself, for example because a volume is missing. Starting it again does no harm, and helps if the volume is back.
+
+### Limits
+
+- The last changes before the main copy breaks can be missing in the backup.
+- Documents that the main copy loses in a power failure are removed from the backup too. With `FlushWrites`, these are at most the very last ones.
+- If a single collection of the main copy is restored to an earlier state, the backup follows it.
+- If the disk of the backup ignores letter case and that of the main copy does not, only one of `Apple` and `apple` can be copied. The other is reported.
+- If the disk of the main copy ignores letter case and a program deletes or replaces `apple` under the name `APPLE`, the backup notices that only with the next comparison.
+- Use IDs that are valid UTF-8. Other bytes are replaced in the document, so the backup notices deletions only with the next comparison, and it can have only one of two IDs that differ in nothing else.
+- The server accepts 100 connections at a time, so that strangers cannot use up the files that the main program may open. They can still keep backups from connecting, so do not offer the port to the internet.
+- The main copy has a file `.opendivdb-identity` in its folder, by which the backup recognises it. Without the file, it is a different database.
+- The server needs to write a little to the drive before it sends documents, so a full drive can also stop the copying.
+- On Windows, a power failure just after the first backup connected can lead to `ErrSafetyStop` although nothing is wrong.
+- The top folder of a macOS volume cannot be used for a backup, because it has hidden folders. Use a folder inside it.
+
 ## Testing
 
 ```
 go test -race ./...
-go test -run '^$' -bench . -benchmem
+go test -run '^$' -bench . -benchmem ./...
 ```
 
 ## TODO
 
-- Replication between nodes (`replication.go` holds the unfinished start, switched off)
 - Document version control
 - Document TLS
 - Add users support

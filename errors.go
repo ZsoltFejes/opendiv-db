@@ -19,6 +19,17 @@ var (
 	ErrWrongKey = errors.New("documents cannot be read with this key")
 	// ErrInvalidFilter reports a filter that cannot be applied to a document or at all.
 	ErrInvalidFilter = errors.New("invalid filter")
-	// ErrSubscriptionClosed reports that Unsubscribe was called.
+	// ErrReplica reports that a folder belongs to a replica. Only OpenReplica opens it, until Promote is called.
+	ErrReplica = errors.New("folder belongs to a replica")
+	// ErrNotReplica reports that a folder has something in it that is not a replica.
+	ErrNotReplica = errors.New("folder does not belong to a replica")
+	// ErrReadOnly reports an attempt to change a document of a replica.
+	ErrReadOnly = errors.New("database is read-only")
+	// ErrUnavailable reports a collection whose folder cannot be read, or is a link that leads nowhere.
+	ErrUnavailable = errors.New("collection is not available")
+	// ErrIdentity reports that the identity file of a folder is missing, damaged or from another database. It says which
+	// database the folder belongs to, for example after a volume was disconnected.
+	ErrIdentity = errors.New("folder cannot be identified")
+	// ErrSubscriptionClosed reports that Subscription.Unsubscribe or Changes.Stop was called.
 	ErrSubscriptionClosed = errors.New("subscription is closed")
 )

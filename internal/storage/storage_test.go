@@ -389,3 +389,24 @@ func TestIDsListsFilesOnly(t *testing.T) {
 		t.Errorf("IDs of a missing collection returned %v, %v", ids, err)
 	}
 }
+
+func TestFolderName(t *testing.T) {
+	directory := t.TempDir()
+	store := newStore(t, directory, encryption.None{})
+	write(t, store, "Fruits", "apple", "1")
+	if err := os.Symlink(filepath.Join(directory, "Fruits"), filepath.Join(directory, "Berries")); err != nil {
+		t.Skipf("this system has no links: %v", err)
+	}
+	want := map[string]string{"Fruits": "Fruits", "Berries": "Berries", "Vegetables": "Vegetables", "fruits": "fruits"}
+	if _, err := os.Stat(filepath.Join(directory, "fruits")); err == nil {
+		want["fruits"], want["berries"] = "Fruits", "Berries" // This disk ignores case.
+	}
+	for collection, folder := range want {
+		if got, err := store.FolderName(collection); err != nil || got != folder {
+			t.Errorf("FolderName(%q) returned %q, %v, want %q", collection, got, err, folder)
+		}
+	}
+	if _, err := store.FolderName(".."); !errors.Is(err, storage.ErrInvalidName) {
+		t.Errorf("FolderName(..) returned %v, want ErrInvalidName", err)
+	}
+}
