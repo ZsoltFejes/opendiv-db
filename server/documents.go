@@ -70,7 +70,7 @@ func (s *Server) answer(exchange *exchange) error {
 // failDifferently answers with ErrInvalidMessage, but with a status that says more.
 func (e *exchange) failDifferently(status int, reason string) error {
 	_, problem := protocol.ProblemOf(fmt.Errorf("%w: %s", protocol.ErrInvalidMessage, reason))
-	e.failWithStatus(status, problem)
+	e.fail(status, problem)
 	return nil
 }
 

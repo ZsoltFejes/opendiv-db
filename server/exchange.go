@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"syscall"
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
@@ -21,14 +23,30 @@ func (s *session) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	defer exchange.abandonBody()
 	defer s.reportPanic(request)
 	if !s.password.isIn(request) {
-		s.wrongPasswords.add(request.RemoteAddr)
+		s.summary.add(wrongPassword, request.RemoteAddr)
 		exchange.refuse()
 		return
 	}
+	connectionOf(request).trust()
 	exchange.wait()
 	if err := s.answer(exchange); err != nil {
-		exchange.fail(err)
+		status, problem := protocol.ProblemOf(err)
+		if status >= http.StatusInternalServerError {
+			s.summary.add(serverError(problem.Code, err), request.RemoteAddr)
+		}
+		exchange.fail(status, problem)
 	}
+}
+
+// serverError returns the kind of an error for the log. It has only the part of the text that comes from the system, such as
+// "no space left on device", because the rest could have the content of a document in it.
+func serverError(code string, err error) kind {
+	failed := kind{level: slog.LevelError, message: "could not answer requests because of errors on this side", code: code}
+	var cause syscall.Errno
+	if errors.As(err, &cause) {
+		failed.cause = cause.Error()
+	}
+	return failed
 }
 
 // reportPanic writes to the log where a panic happened, but not its text, which could have the content of a document in it.
@@ -69,7 +87,7 @@ func (e *exchange) refuse() {
 	header := e.writer.Header()
 	header.Set("Connection", "close")
 	header.Set("WWW-Authenticate", `Basic realm="opendivdb", charset="UTF-8"`)
-	e.fail(protocol.ErrWrongPassword)
+	e.fail(protocol.ProblemOf(protocol.ErrWrongPassword))
 }
 
 // wait takes back the time limit that net/http has set for the answer. It counts only when there is something to send.
@@ -82,7 +100,7 @@ func (e *exchange) limitReading() {
 }
 
 func (e *exchange) limitWriting() {
-	_ = e.controller.SetWriteDeadline(time.Now().Add(longestPause))
+	_ = e.controller.SetWriteDeadline(time.Now().Add(longestStandstill))
 }
 
 // abandonBody is called before an answer and at the end, also after a panic. With HTTP/1.1, net/http would otherwise wait for
@@ -142,12 +160,7 @@ func (e *exchange) sendNothing() {
 	e.writer.WriteHeader(http.StatusNoContent)
 }
 
-func (e *exchange) fail(err error) {
-	status, problem := protocol.ProblemOf(err)
-	e.failWithStatus(status, problem)
-}
-
-func (e *exchange) failWithStatus(status int, problem protocol.Problem) {
+func (e *exchange) fail(status int, problem protocol.Problem) {
 	_ = e.sendWithStatus(status, protocol.Failure{Problem: problem}) // A problem can always be encoded.
 }
 

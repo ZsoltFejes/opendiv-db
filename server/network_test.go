@@ -123,7 +123,7 @@ func serverGoroutines() string {
 	stacks = stacks[:runtime.Stack(stacks, true)]
 	var running []string
 	for _, stack := range strings.Split(string(stacks), "\n\n") {
-		for _, name := range []string{"/server/session.go:", "/server/password.go:", "/server/exchange.go:", "http.(*conn)", "http.(*Server)", "http2.(*serverConn)"} {
+		for _, name := range []string{"/server/session.go:", "/server/connection.go:", "/server/summary.go:", "/server/exchange.go:", "http.(*conn)", "http.(*Server)", "http2.(*serverConn)"} {
 			if strings.Contains(stack, name) {
 				running = append(running, stack)
 				break
@@ -309,11 +309,15 @@ func (s *setup) dialEncrypted(t testing.TB, nextProtocol string) (encrypted *tls
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { plain.Close() })
-	encrypted = tls.Client(plain, &tls.Config{RootCAs: s.authorities, ServerName: "db.example", NextProtos: []string{nextProtocol}})
+	encrypted = encrypt(plain, s.authorities, nextProtocol)
 	if err := encrypted.HandshakeContext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	return encrypted, plain
+}
+
+func encrypt(plain net.Conn, authorities *x509.CertPool, nextProtocol string) *tls.Conn {
+	return tls.Client(plain, &tls.Config{RootCAs: authorities, ServerName: "db.example", NextProtos: []string{nextProtocol}})
 }
 
 // expectEnd reads what the server sends until it closes the connection, and checks how long that takes.

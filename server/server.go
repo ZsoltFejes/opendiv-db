@@ -27,11 +27,18 @@ const (
 
 // Strangers can connect, so everything that a connection can wait for has a limit.
 const (
-	// longestGreeting is how long a client has for setting up the encryption, and for the beginning of a request.
+	// longestGreeting is how long a client has from connecting to a request with the right password. The connections of all
+	// others are closed then. It is also the limit for the beginning of each later request, and for answers of net/http.
 	longestGreeting = 10 * time.Second
-	// longestPause is how long nothing may move in the body of a request, or in an answer. Slow transfers go on for as long as
-	// they take.
+	// strangersAtOnce is how many clients that have not sent the password yet are listened to at the same time. Together with
+	// largestHeader, requestsPerConnection and largestFrame, it limits how much memory strangers can use.
+	strangersAtOnce = 40
+	// longestPause is how long nothing may arrive in the body of a request. Slow transfers go on for as long as they take.
 	longestPause = 30 * time.Second
+	// longestStandstill is how long an answer may stand still. It is much longer than longestPause, because the server does not
+	// see each byte that a client reads: Linux wakes a waiting writer only when a third of its send buffer is free. That
+	// buffer can have 4 MB, so a client must read about 5 KB per second. HTTP/2 notices a dead client by its missing pings.
+	longestStandstill = 5 * time.Minute
 	// longestIdle is how long a connection stays open without a request.
 	longestIdle = 2 * time.Minute
 	// After pingAfter without a word from the client, HTTP/2 asks whether it is still there. It has pingAnswerTime to answer.
@@ -39,10 +46,12 @@ const (
 	pingAnswerTime = 15 * time.Second
 	// stoppingTime is how long requests in progress can go on when the server stops.
 	stoppingTime = 5 * time.Second
-	// largestHeader has room for the longest names that any disk accepts, many times over.
-	largestHeader = 64 << 10
+	// largestHeader has room for the longest names that any disk accepts, also if each of their bytes is escaped.
+	largestHeader = 8 << 10
 	// requestsPerConnection is for HTTP/2. A client that has more at the same time opens another connection.
-	requestsPerConnection = 250
+	requestsPerConnection = 100
+	// largestFrame is the smallest limit that HTTP/2 allows. The server reserves this much memory when a frame begins.
+	largestFrame = 16 << 10
 )
 
 // Config describes a server.
@@ -151,7 +160,7 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	var err error
 	go func() {
 		defer close(served)
-		err = web.ServeTLS(boundListener{Listener: listener, ctx: connected}, "", "")
+		err = web.ServeTLS(session.guard(listener, connected), "", "")
 	}()
 	s.config.Log.Info("clients can connect", "address", listener.Addr().String())
 

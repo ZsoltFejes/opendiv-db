@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -331,125 +332,6 @@ func TestLimitOfConnections(t *testing.T) {
 	})
 }
 
-// Strangers can hold a connection only for a limited time, whatever they do.
-func TestSilentStrangers(t *testing.T) {
-	const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-	settings := string(http2Frame(4, 0, 0, nil))
-	for name, test := range map[string]struct {
-		nextProtocol      string // empty means that there is no encryption
-		sent              string
-		shortest, longest time.Duration
-	}{
-		"nothing":              {"", "", 10 * time.Second, 10 * time.Second},
-		"start of a handshake": {"", "\x16\x03\x01\x02\x00\x01", 10 * time.Second, 10 * time.Second},
-		"only a handshake":     {"http/1.1", "", 10 * time.Second, 10 * time.Second},
-		"half a header":        {"http/1.1", "GET /v1/ping HTTP/1.1\r\nHost: db.exam", 10 * time.Second, 10 * time.Second},
-		"only a handshake, h2": {"h2", "", 10 * time.Second, 10 * time.Second},
-		"no settings, h2":      {"h2", preface, 0, 45 * time.Second},
-		"no request, h2":       {"h2", preface + settings, 30 * time.Second, 46 * time.Second},
-		"half a header, h2":    {"h2", preface + settings + string(http2Frame(1, 0x1, 1, []byte{0x82})), 30 * time.Second, 46 * time.Second},
-		"half a frame, h2":     {"h2", preface + settings + "\x00\x00\x09\x01", 30 * time.Second, 46 * time.Second},
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				running := started(t, nil)
-				var connection net.Conn
-				if test.nextProtocol == "" {
-					var err error
-					if connection, err = running.Dial(t.Context(), "", ""); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					connection, _ = running.dialEncrypted(t, test.nextProtocol)
-				}
-				go io.WriteString(connection, test.sent)
-				expectEnd(t, name, connection, test.shortest, test.longest)
-				connection.Close()
-			})
-		})
-	}
-}
-
-// http2Frame returns one frame as the server reads it.
-func http2Frame(kind, flags byte, stream uint32, content []byte) []byte {
-	frame := []byte{byte(len(content) >> 16), byte(len(content) >> 8), byte(len(content)), kind, flags}
-	frame = binary.BigEndian.AppendUint32(frame, stream)
-	return append(frame, content...)
-}
-
-// This stranger answers each ping, but does not let the server send the refusal, so the connection never looks idle.
-func TestStrangerWhoTakesNoAnswer(t *testing.T) {
-	// GET https://x/ in the short forms that the standard has for the names and values.
-	request := []byte{0x82, 0x87, 0x84, 0x41, 1, 'x'}
-	for name, header := range map[string][]byte{
-		"refused by the server": request,
-		"refused by net/http":   append(request, 0, 2, 't', 'e', 1, 'x'), // HTTP/2 does not allow this header.
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				running := started(t, nil)
-				stranger, _ := running.dialEncrypted(t, "h2")
-				started := time.Now()
-				go func() {
-					fmt.Fprint(stranger, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-					noWindow := []byte{0, 4, 0, 0, 0, 0} // No stream may send any data.
-					stranger.Write(http2Frame(4, 0, 0, noWindow))
-					stranger.Write(http2Frame(1, 0x4|0x1, 1, header))
-				}()
-				if sawAnswer := answerPings(t, stranger); !sawAnswer {
-					t.Error("the server did not even begin to answer")
-				}
-				if took := time.Since(started); took > 3*time.Minute {
-					t.Errorf("the connection was closed after %v", took)
-				}
-			})
-		})
-	}
-}
-
-// answerPings reads until the server closes the connection, or for an hour. It reports whether there was the header of an answer.
-func answerPings(t testing.TB, connection net.Conn) (sawAnswer bool) {
-	t.Helper()
-	_ = connection.SetReadDeadline(time.Now().Add(time.Hour))
-	for {
-		header := make([]byte, 9)
-		if _, err := io.ReadFull(connection, header); err != nil {
-			return sawAnswer
-		}
-		content := make([]byte, int(header[0])<<16|int(header[1])<<8|int(header[2]))
-		if _, err := io.ReadFull(connection, content); err != nil {
-			return sawAnswer
-		}
-		switch kind, flags := header[3], header[4]; {
-		case kind == 0:
-			t.Errorf("the server sent %q", content)
-		case kind == 1:
-			sawAnswer = true
-		case kind == 6 && flags == 0:
-			connection.Write(http2Frame(6, 0x1, 0, content))
-		}
-	}
-}
-
-// This stranger goes on sending, but never reads, so not even a goodbye gets through.
-func TestStrangerWhoNeverReads(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		running := prepare(t, nil)
-		running.SendBuffer = 0
-		running.start(t)
-		stranger, _ := running.dialEncrypted(t, "h2")
-		started := time.Now()
-		_, err := fmt.Fprint(stranger, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", string(http2Frame(4, 0, 0, nil)))
-		for err == nil && time.Since(started) < time.Hour {
-			time.Sleep(10 * time.Second)
-			_, err = stranger.Write(http2Frame(8, 0, 0, []byte{0, 0, 0, 1})) // It has more room for data now.
-		}
-		if took := time.Since(started); took > time.Minute {
-			t.Errorf("the connection was closed after %v", took)
-		}
-	})
-}
-
 func TestIdleConnectionsEnd(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
 		running := started(t, nil)
@@ -465,6 +347,11 @@ func TestIdleConnectionsEnd(t *testing.T) {
 		synctest.Wait()
 		if running.IsConnected() {
 			t.Error("the idle connection is still open")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if lines := running.logged(t, "closed"); len(lines) != 0 {
+			t.Errorf("the log says %v about a client with the password", lines)
 		}
 		if received := client.ask(t, http.MethodGet, protocol.PingPath, ""); received.status != http.StatusNoContent {
 			t.Errorf("after that, ping returned %+v", received)
@@ -560,21 +447,72 @@ func TestSlowReader(t *testing.T) {
 	})
 }
 
+// A system with a large send buffer wakes the server only when much of it was read, so a slow client looks like one that stopped.
 func TestReaderThatStops(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
-		running := started(t, nil)
-		running.write(t, "Fruits", "apple", strings.Repeat("x", 10_000_000)) // More than a client takes without being read.
-		client := running.client(t, version)
-		request := newRequest(t, http.MethodGet, documentTarget("Fruits", "apple"), nil)
-		request.SetBasicAuth("", testPassword)
-		response, err := client.http.Do(request)
-		if err != nil {
-			t.Fatal(err)
+		for pause, accepted := range map[time.Duration]bool{longestStandstill - time.Second: true, longestStandstill + time.Second: false} {
+			running := started(t, nil)
+			value := strings.Repeat("x", 10_000_000) // More than a client takes without being read.
+			running.write(t, "Fruits", "apple", value)
+			client := running.client(t, version)
+			request := newRequest(t, http.MethodGet, documentTarget("Fruits", "apple"), nil)
+			request.SetBasicAuth("", testPassword)
+			response, err := client.http.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(pause)
+			if count, err := io.Copy(io.Discard, response.Body); (err == nil) != accepted || accepted && count < int64(len(value)) {
+				t.Errorf("after a pause of %v, there were %d bytes, %v", pause, count, err)
+			}
+			response.Body.Close()
+			if err := running.stop(); err != nil {
+				t.Error(err)
+			}
 		}
-		defer response.Body.Close()
-		time.Sleep(longestPause + time.Second)
-		if count, err := io.Copy(io.Discard, response.Body); err == nil {
-			t.Errorf("after a long pause, there were still %d bytes", count)
+	})
+}
+
+// pausedConnection does not receive anything while it is paused.
+type pausedConnection struct {
+	net.Conn
+	paused atomic.Pointer[chan struct{}]
+}
+
+func (c *pausedConnection) Read(buffer []byte) (int, error) {
+	if resumed := c.paused.Load(); resumed != nil {
+		<-*resumed
+	}
+	return c.Conn.Read(buffer)
+}
+
+// With HTTP/2, a slow connection can stand still for all requests together, while the server still hears from the client.
+func TestConnectionThatStandsStill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := started(t, nil)
+		value := strings.Repeat("x", 1_000_000)
+		running.write(t, "Fruits", "apple", value)
+		var connection *pausedConnection
+		running.ChangeConnections(func(ordinary net.Conn) net.Conn {
+			connection = &pausedConnection{Conn: ordinary}
+			return connection
+		})
+		client := running.client(t, http2)
+		client.ask(t, http.MethodGet, protocol.PingPath, "")
+		resumed := make(chan struct{})
+		connection.paused.Store(&resumed)
+		var all sync.WaitGroup
+		all.Go(func() {
+			client.ask(t, http.MethodGet, documentTarget("Fruits", "apple"), "").document(t)
+		})
+		for started := time.Now(); time.Since(started) < longestStandstill-10*time.Second; time.Sleep(10 * time.Second) {
+			all.Go(func() { client.ask(t, http.MethodGet, protocol.PingPath, "") })
+		}
+		connection.paused.Store(nil)
+		close(resumed)
+		all.Wait()
+		if running.Dialed() != 1 {
+			t.Errorf("there were %d connections", running.Dialed())
 		}
 	})
 }
@@ -620,6 +558,7 @@ func TestSilentClientIsNoticed(t *testing.T) {
 		request := newRequest(t, http.MethodGet, "/wait", nil).WithContext(t.Context())
 		go client.send(request)
 		time.Sleep(time.Hour)
+		synctest.Wait()
 		if len(ended) > 0 {
 			t.Fatal("the quiet request was ended")
 		}

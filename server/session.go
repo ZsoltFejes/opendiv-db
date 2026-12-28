@@ -20,22 +20,29 @@ type session struct {
 	connections     sync.WaitGroup
 	connectionCount atomic.Int64
 
-	wrongPasswords     *summary
-	refusedConnections *summary
-	summaries          sync.WaitGroup
-	allRequestsEnded   chan struct{}
+	summary          *summary
+	summaryWritten   sync.WaitGroup
+	allRequestsEnded chan struct{}
 }
 
 func newSession(server *Server) *session {
 	started := &session{
-		Server:             server,
-		wrongPasswords:     newSummary(server.config.Log, "refused requests without the right password"),
-		refusedConnections: newSummary(server.config.Log, "closed connections because there were too many"),
-		allRequestsEnded:   make(chan struct{}),
+		Server:           server,
+		summary:          newSummary(server.config.Log),
+		allRequestsEnded: make(chan struct{}),
 	}
-	started.summaries.Go(func() { started.wrongPasswords.writeUntil(started.allRequestsEnded) })
-	started.summaries.Go(func() { started.refusedConnections.writeUntil(started.allRequestsEnded) })
+	started.summaryWritten.Go(func() { started.summary.writeUntil(started.allRequestsEnded) })
 	return started
+}
+
+// guard returns a listener whose connections end with connected, and which keeps strangers from using up the server.
+func (s *session) guard(listener net.Listener, connected context.Context) net.Listener {
+	return guardedListener{
+		Listener: listener,
+		ctx:      connected,
+		places:   make(chan struct{}, strangersAtOnce),
+		expired:  func(address string) { s.summary.add(slowStranger, address) },
+	}
 }
 
 // webServer returns the HTTP server of the session, whose requests have the context connected.
@@ -44,18 +51,22 @@ func (s *session) webServer(connected context.Context) *http.Server {
 		Handler:     s,
 		TLSConfig:   &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{s.config.Certificate}},
 		BaseContext: func(net.Listener) context.Context { return connected },
-		ConnState:   s.countConnection,
+		ConnContext: withConnection,
+		ConnState:   s.followConnection,
 
-		ReadHeaderTimeout: longestGreeting, // It is also the limit for setting up the encryption.
-		IdleTimeout:       longestIdle,
-		// This is for what net/http answers itself, for example to a broken request. An exchange sets its own limits.
-		WriteTimeout:   longestPause,
+		// There is no IdleTimeout, because the connections have their own. With HTTP/2, net/http starts the timer for it again
+		// when a connection with open requests is closed, and keeps the connection in memory until the timer ends.
+		ReadHeaderTimeout: longestGreeting,
+		// This is for what net/http answers itself, for example to a broken request. An exchange sets its own limits. The
+		// shorter one of this and ReadHeaderTimeout is also the limit for setting up the encryption.
+		WriteTimeout:   longestGreeting,
 		MaxHeaderBytes: largestHeader,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams: requestsPerConnection,
+			MaxReadFrameSize:     largestFrame,
 			SendPingTimeout:      pingAfter,
 			PingTimeout:          pingAnswerTime,
-			WriteByteTimeout:     longestPause,
+			WriteByteTimeout:     longestStandstill,
 		},
 
 		// Otherwise net/http answers "OPTIONS *" itself, without a password.
@@ -66,14 +77,17 @@ func (s *session) webServer(connected context.Context) *http.Server {
 	}
 }
 
-func (s *session) countConnection(connection net.Conn, state http.ConnState) {
+// followConnection is called by net/http when the state of a connection changes.
+func (s *session) followConnection(connection net.Conn, state http.ConnState) {
 	switch state {
 	case http.StateNew:
 		s.connections.Add(1)
 		if s.connectionCount.Add(1) > int64(s.config.MaxConnections) {
-			s.refusedConnections.add(connection.RemoteAddr().String())
+			s.summary.add(refusedConnection, connection.RemoteAddr().String())
 			connection.Close()
 		}
+	case http.StateActive, http.StateIdle:
+		guardedBelow(connection).setIdle(state == http.StateIdle)
 	case http.StateClosed:
 		s.connectionCount.Add(-1)
 		s.connections.Done()
@@ -103,15 +117,16 @@ func (s *session) stop(web *http.Server, connected context.Context, disconnect c
 	s.requests.endAll()
 	s.connections.Wait()
 	close(s.allRequestsEnded)
-	s.summaries.Wait()
+	s.summaryWritten.Wait()
 }
 
 // requestCounter waits for requests apart from their connections, because with HTTP/2 a request can still be busy, or not even
 // have started, when its connection is reported as closed.
 type requestCounter struct {
-	mutex   sync.Mutex
+	mutex sync.Mutex
+	ended bool
+	// Requests are counted twice like connections, here for the log.
 	running int
-	ended   bool
 	all     sync.WaitGroup
 }
 
@@ -146,29 +161,4 @@ func (r *requestCounter) endAll() {
 	r.ended = true
 	r.mutex.Unlock()
 	r.all.Wait()
-}
-
-// boundListener accepts connections that close themselves when ctx ends. http.Server closes one after the other and says
-// goodbye to each client before, which takes 5 seconds for each one that does not read.
-type boundListener struct {
-	net.Listener
-	ctx context.Context
-}
-
-func (l boundListener) Accept() (net.Conn, error) {
-	connection, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return &boundConnection{Conn: connection, forget: context.AfterFunc(l.ctx, func() { connection.Close() })}, nil
-}
-
-type boundConnection struct {
-	net.Conn
-	forget func() bool
-}
-
-func (c *boundConnection) Close() error {
-	c.forget()
-	return c.Conn.Close()
 }
