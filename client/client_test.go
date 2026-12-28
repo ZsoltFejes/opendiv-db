@@ -594,6 +594,7 @@ func TestClose(t *testing.T) {
 				t.Errorf("a request in progress ended with %v, want ErrClosed", err)
 			}
 		}
+		synctest.Wait() // The connection is closed in the same moment, but maybe after the last request has ended.
 		if running.IsConnected() {
 			t.Error("the connection is still open")
 		}
