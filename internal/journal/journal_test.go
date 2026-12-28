@@ -1,0 +1,282 @@
+package journal_test
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+)
+
+var path = "db/" + journal.Name(3)
+
+func check(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newDisk(t testing.TB) *simulated.Disk {
+	t.Helper()
+	d := simulated.New(rand.New(rand.NewPCG(1, 1)))
+	check(t, d.CreateFolder("db"))
+	return d
+}
+
+func files() []journal.FileInfo {
+	return []journal.FileInfo{
+		{Number: 1, Part: part.Part{Depth: 1}, Salt: bytes.Repeat([]byte{1}, 32), Length: 100, Records: 5, Last: 9},
+		{Number: 2, Part: part.Part{Depth: 1, Prefix: 1}, Salt: bytes.Repeat([]byte{2}, 32), Length: 1 << 40, Last: 9, Damaged: []uint64{1}},
+	}
+}
+
+func document(number uint64, data string) record.Record {
+	return record.Record{Kind: record.Document, Number: number, Proven: 9, ID: "apple", Time: time.Unix(1, 0).UTC(), Body: []byte(data)}
+}
+
+func write(t testing.TB, j *journal.Journal, r record.Record) {
+	t.Helper()
+	check(t, j.Write(r))
+	j.Commit()
+}
+
+// sample has every kind of record that a journal can have.
+func sample(t testing.TB, d disk.Disk, keys record.Keys) []record.Record {
+	t.Helper()
+	created, err := journal.Create(d, "db", 3, keys, journal.Start{First: 10, Files: files()})
+	check(t, err)
+	records := []record.Record{
+		document(10, "1"),
+		{Kind: record.Deletion, Number: 11, ID: "apple", Time: time.Unix(2, 0).UTC()},
+		journal.ReplacementRecord(12, journal.Replacement{Old: 1, New: files()}),
+		document(13, "2"),
+		journal.ListRecord(14, files()),
+		document(15, "3"),
+		{Kind: record.Closed, Number: 16, Proven: 15},
+	}
+	for _, r := range records {
+		write(t, created, r)
+	}
+	check(t, created.Flush())
+	check(t, created.Close())
+	return records
+}
+
+func read(t testing.TB, d disk.Disk, keys record.Keys) journal.Content {
+	t.Helper()
+	content, err := journal.Read(d, "db", 3, keys)
+	check(t, err)
+	return content
+}
+
+func newKeys(t testing.TB) record.Keys {
+	t.Helper()
+	keys, err := encryption.NewKeys("only for tests, 26 characters", "")
+	check(t, err)
+	return keys
+}
+
+func TestJournalComesBack(t *testing.T) {
+	for name, keys := range map[string]record.Keys{"plain": encryption.Plain{}, "encrypted": newKeys(t)} {
+		d := newDisk(t)
+		records := sample(t, d, keys)
+		content := read(t, d, keys)
+		if content.Start == nil || !reflect.DeepEqual(*content.Start, journal.Start{First: 10, Files: files()}) {
+			t.Errorf("%s: the start came back as %v", name, content.Start)
+		}
+		if !reflect.DeepEqual(content.Records, records) {
+			t.Errorf("%s: the records came back as %v, want %v", name, content.Records, records)
+		}
+		if content.Damaged || !content.Closed {
+			t.Errorf("%s: damaged %t, closed %t, want only closed", name, content.Damaged, content.Closed)
+		}
+		if list, err := journal.Files(content.Records[4]); err != nil || !reflect.DeepEqual(list, files()) {
+			t.Errorf("%s: the list came back as %v, %v", name, list, err)
+		}
+		if replacement, err := journal.ReplacementOf(content.Records[2]); err != nil || !reflect.DeepEqual(replacement, journal.Replacement{Old: 1, New: files()}) {
+			t.Errorf("%s: the replacement came back as %v, %v", name, replacement, err)
+		}
+	}
+}
+
+// Without the header, the list or a replacement, the whole collection could not be read any more.
+func TestOneDamagedSectorHitsOnlyOneCopy(t *testing.T) {
+	const sector = 4096
+	d := newDisk(t)
+	records := sample(t, d, newKeys(t))
+	good := d.Content(path)
+	for start := 0; start < len(good); start += 97 {
+		for _, kind := range []string{"zeros", "garbage", "unreadable"} {
+			damaged := bytes.Clone(good)
+			hit := damaged[start:min(len(good), start+sector)]
+			d.FailReads(path, 0, 0)
+			switch kind {
+			case "zeros":
+				clear(hit)
+			case "garbage":
+				copy(hit, bytes.Repeat([]byte{0xAA}, sector))
+			}
+			d.SetContent(path, damaged)
+			if kind == "unreadable" {
+				// Drives report whole sectors, which begin at multiples of their size.
+				first := int64(start / sector * sector)
+				d.FailReads(path, first, first+sector)
+			}
+			content := read(t, d, newKeys(t))
+			if content.Start == nil {
+				t.Fatalf("%s from %d: the start is gone", kind, start)
+			}
+			found := map[uint64]bool{}
+			for _, r := range content.Records {
+				found[r.Number] = true
+			}
+			for _, r := range records {
+				if (r.Kind == record.List || r.Kind == record.Replaced) && !found[r.Number] {
+					t.Errorf("%s from %d: the record %d is gone", kind, start, r.Number)
+				}
+			}
+		}
+	}
+}
+
+func TestDamageIsSeen(t *testing.T) {
+	d := newDisk(t)
+	sample(t, d, encryption.Plain{})
+	good := d.Content(path)
+	for place := range good {
+		damaged := bytes.Clone(good)
+		damaged[place] ^= 1
+		d.SetContent(path, damaged)
+		if content := read(t, d, encryption.Plain{}); !content.Damaged && !content.Unfinished {
+			t.Fatalf("with byte %d changed, the journal looks undamaged", place)
+		} else if content.Closed {
+			t.Fatalf("with byte %d changed, the journal looks closed", place)
+		}
+	}
+	for length := range good {
+		d.SetContent(path, good[:length])
+		content, err := journal.Read(d, "db", 3, encryption.Plain{})
+		if err == nil && content.Closed || err != nil && !errors.Is(err, record.ErrDamaged) {
+			t.Fatalf("with %d bytes, Read returned closed %t, %v", length, content.Closed, err)
+		}
+	}
+}
+
+// An interrupted write leaves something wrong only behind all other records.
+func TestDamageDiffersFromInterruptedWrite(t *testing.T) {
+	d := newDisk(t)
+	created, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 1})
+	check(t, err)
+	var ends []int64
+	for number := range uint64(3) {
+		write(t, created, document(number+1, "1"))
+		ends = append(ends, created.Size())
+	}
+	good := d.Content(path)
+	for _, test := range []struct {
+		place   int64
+		records int
+		damaged bool
+	}{{ends[1] - 1, 2, true}, {ends[2] - 1, 2, false}} {
+		changed := bytes.Clone(good)
+		changed[test.place] ^= 1
+		d.SetContent(path, changed)
+		if content := read(t, d, encryption.Plain{}); len(content.Records) != test.records || content.Damaged != test.damaged || !content.Unfinished {
+			t.Errorf("with byte %d changed, there are %d records, damaged %t, unfinished %t", test.place, len(content.Records), content.Damaged, content.Unfinished)
+		}
+	}
+}
+
+func TestUnusableHeader(t *testing.T) {
+	d := newDisk(t)
+	sample(t, d, newKeys(t))
+	if _, err := journal.Read(d, "db", 3, encryption.Plain{}); !errors.Is(err, record.ErrWrongKey) {
+		t.Errorf("with another key, Read returned %v, want ErrWrongKey", err)
+	}
+	content := d.Content(path)
+	clear(content[:5000])
+	d.SetContent(path, content)
+	if _, err := journal.Read(d, "db", 3, newKeys(t)); !errors.Is(err, record.ErrDamaged) {
+		t.Errorf("without both headers, Read returned %v, want ErrDamaged", err)
+	}
+}
+
+func TestDiscardedWrite(t *testing.T) {
+	d := newDisk(t)
+	created, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 1})
+	check(t, err)
+	write(t, created, document(1, "1"))
+	d.SetSpace(created.Size() + 10)
+	if err := created.Write(document(2, "failed")); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("Write returned %v, want ENOSPC", err)
+	}
+	check(t, created.Discard())
+	d.SetSpace(-1)
+	write(t, created, document(2, "2"))
+	content := read(t, d, encryption.Plain{})
+	if len(content.Records) != 2 || string(content.Records[1].Body) != "2" || content.Damaged || content.Unfinished {
+		t.Errorf("the journal has %v, damaged %t, unfinished %t", content.Records, content.Damaged, content.Unfinished)
+	}
+}
+
+func TestGoingOnAfterClosing(t *testing.T) {
+	d := newDisk(t)
+	records := sample(t, d, encryption.Plain{})
+	opened, err := journal.Open(d, "db", read(t, d, encryption.Plain{}), encryption.Plain{})
+	check(t, err)
+	write(t, opened, document(17, "17"))
+	content := read(t, d, encryption.Plain{})
+	if len(content.Records) != len(records)+1 || content.Records[len(records)].Number != 17 || content.Closed || content.Damaged {
+		t.Errorf("the journal has %v, closed %t, damaged %t", content.Records, content.Closed, content.Damaged)
+	}
+}
+
+// A field that this version does not know can change what the list means.
+func TestListOfNewerVersion(t *testing.T) {
+	r := record.Record{Kind: record.List, Body: []byte(`[{"Number":1,"Compressed":true}]`)}
+	if _, err := journal.Files(r); !errors.Is(err, record.ErrNewerVersion) {
+		t.Errorf("Files returned %v, want ErrNewerVersion", err)
+	}
+}
+
+func BenchmarkJournal(b *testing.B) {
+	folder := b.TempDir()
+	created, err := journal.Create(disk.System{}, folder, 3, encryption.Plain{}, journal.Start{First: 1})
+	check(b, err)
+	r := document(1, strings.Repeat("x", 1000))
+	b.Run("write", func(b *testing.B) {
+		for b.Loop() {
+			write(b, created, r)
+		}
+	})
+	b.Run("write and flush", func(b *testing.B) {
+		for b.Loop() {
+			write(b, created, r)
+			check(b, created.Flush())
+		}
+	})
+	b.Run("read 64 MB", func(b *testing.B) {
+		large, err := journal.Create(disk.System{}, folder, 4, encryption.Plain{}, journal.Start{First: 1})
+		check(b, err)
+		for number := uint64(1); large.Size() < 64<<20; number++ {
+			r.Number, r.ID = number, fmt.Sprint(number)
+			write(b, large, r)
+		}
+		for b.Loop() {
+			_, err := journal.Read(disk.System{}, folder, 4, encryption.Plain{})
+			check(b, err)
+		}
+	})
+}
