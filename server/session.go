@@ -20,6 +20,8 @@ type session struct {
 	requests requestCounter
 	// subscriptions has a value for each one that is open.
 	subscriptions chan struct{}
+	// calculations has a value for each query that calculate runs.
+	calculations chan struct{}
 	// connections are counted twice, because only a WaitGroup can wait, and only a number can be compared.
 	connections     sync.WaitGroup
 	connectionCount atomic.Int64
@@ -36,6 +38,7 @@ func newSession(serving context.Context, server *Server) *session {
 		Server:           server,
 		serving:          serving,
 		subscriptions:    make(chan struct{}, server.config.MaxSubscriptions),
+		calculations:     make(chan struct{}, calculationsAtOnce),
 		summary:          newSummary(server.config.Log),
 		allRequestsEnded: make(chan struct{}),
 	}

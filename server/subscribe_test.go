@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -204,6 +205,37 @@ func TestPlacesOfSubscriptions(t *testing.T) {
 		}
 		running.start(t)
 		expectPlaces("after a restart", 2)
+	})
+}
+
+// listeners returns how many subscriptions the database notifies about changes. Nothing else shows one that was left behind.
+func (s *setup) listeners() int {
+	synctest.Wait()
+	collections := reflect.ValueOf(s.database).Elem().FieldByName("repository").Elem().FieldByName("changes").Elem().FieldByName("listeners")
+	count := 0
+	for _, collection := range collections.Seq2() {
+		count += collection.Len()
+	}
+	return count
+}
+
+func TestDatabaseForgetsSubscriptions(t *testing.T) {
+	eachVersion(t, func(t *testing.T, version string) {
+		running := started(t, nil)
+		client := running.client(t, version)
+		var open []*subscriber
+		for _, collection := range []string{"Fruits", "Fruits", "Numbers"} {
+			open = append(open, client.subscribe(t, subscribeTarget(collection), "{}"))
+		}
+		if count := running.listeners(); count != 3 {
+			t.Fatalf("the database notifies %d subscriptions, want 3", count)
+		}
+		for _, subscriber := range open {
+			subscriber.leave()
+		}
+		if count := running.listeners(); count != 0 {
+			t.Errorf("after all have left, the database still notifies %d subscriptions", count)
+		}
 	})
 }
 

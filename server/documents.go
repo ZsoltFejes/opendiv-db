@@ -229,7 +229,11 @@ func (s *Server) query(exchange *exchange, names names) error {
 	if err != nil {
 		return err
 	}
-	documents, err := selected.Documents()
+	ctx := exchange.request.Context()
+	documents, err := exchange.session.calculate(ctx, selected.Documents)
+	if ctx.Err() != nil {
+		panic(http.ErrAbortHandler) // Nobody waits for the answer any more.
+	}
 	if err != nil {
 		return err
 	}

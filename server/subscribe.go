@@ -27,7 +27,14 @@ func (s *Server) subscribe(exchange *exchange, names names) error {
 		return err
 	}
 	defer subscription.Unsubscribe()
-	exchange.sendResults(subscription.Next)
+	first := true
+	exchange.sendResults(func(ctx context.Context) ([]opendivdb.Document, error) {
+		if !first {
+			return subscription.Next(ctx) // It waits for a change, and must not keep a place meanwhile.
+		}
+		first = false
+		return exchange.session.calculate(ctx, func() ([]opendivdb.Document, error) { return subscription.Next(ctx) })
+	})
 	return nil
 }
 
