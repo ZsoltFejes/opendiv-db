@@ -284,3 +284,43 @@ func TestDamage(t *testing.T) {
 		t.Error("the file is still there")
 	}
 }
+
+// Both disks go on from the same state, with everything that is not flushed, and know nothing of each other.
+func TestCloneIsIndependent(t *testing.T) {
+	d := newDisk(t, 1)
+	file := create(t, d, "db/file", "flushed")
+	check(t, file.Flush())
+	check(t, d.FlushFolder("db"))
+	if _, err := file.WriteAt([]byte("changed"), 0); err != nil {
+		t.Fatal(err)
+	}
+	create(t, d, "db/new", "new")
+	d.FailReads("db/file", 100, 200)
+	clone := d.Clone(rand.New(rand.NewPCG(1, 2)))
+	for _, name := range []string{"db/file", "db/new"} {
+		if got, want := string(clone.Content(name)), string(d.Content(name)); got != want {
+			t.Errorf("%s is %q in the clone, want %q", name, got, want)
+		}
+	}
+	check(t, clone.Remove("db/new"))
+	clone.SetContent("db/file", []byte("other"))
+	if got := string(d.Content("db/file")); got != "changed" || d.Content("db/new") == nil {
+		t.Errorf("after changing the clone, the first disk has %q", got)
+	}
+	lost := 0
+	for seed := range uint64(runs) {
+		clone := d.Clone(rand.New(rand.NewPCG(seed, 2)))
+		clone.FailPower()
+		if string(clone.Content("db/file")) != "changed" {
+			lost++
+		}
+		opened, err := clone.Open("db/file")
+		check(t, err)
+		if _, err := opened.ReadAt(make([]byte, 200), 0); !errors.Is(err, syscall.EIO) {
+			t.Errorf("reading the bad part returned %v, want EIO", err)
+		}
+	}
+	if lost == 0 || lost == runs {
+		t.Errorf("the change that was not flushed was lost %d times in %d runs", lost, runs)
+	}
+}

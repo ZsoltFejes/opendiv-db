@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
@@ -61,7 +62,10 @@ func (s *Shelf) recover(found foundFiles, contents []journal.Content) error {
 	if err := r.completeFiles(); err != nil {
 		return err
 	}
-	return r.finish()
+	if err := r.goOn(); err != nil {
+		return err
+	}
+	return r.removeLeftovers()
 }
 
 // find finds the last state, and reads the data files as far as necessary. It changes nothing. It reports false if the collection was
@@ -112,7 +116,12 @@ func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 		if from, isRead := r.readFrom[number]; isRead && from <= position {
 			continue
 		}
-		if err := r.readDataFile(number, position); err != nil {
+		// Before a missing write, the journals have everything that the flushed part of the files has.
+		neededFrom := uint64(0)
+		if isWhole {
+			neededFrom = r.state.last + 1
+		}
+		if err := r.readDataFile(number, position, neededFrom); err != nil {
 			return false, err
 		}
 		r.readFrom[number], hasNew = position, true
@@ -120,7 +129,9 @@ func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 	return hasNew, nil
 }
 
-func (r *recovery) readDataFile(number uint64, position int64) error {
+// readDataFile reads a data file from position on. It keeps only the writes from number neededFrom on that are not known, because all
+// data files together can be larger than the memory.
+func (r *recovery) readDataFile(number uint64, position int64, neededFrom uint64) error {
 	file, err := r.openDataFile(number)
 	if errors.Is(err, record.ErrDamaged) {
 		r.unreadable[number] = true
@@ -143,8 +154,14 @@ func (r *recovery) readDataFile(number uint64, position int64) error {
 		r.hasRecords = true
 		if !r.past.isPartOf(number) {
 			r.past.see(one)
-		} else if err := r.past.add(one); err != nil {
+			continue
+		}
+		isKnown, err := r.past.knows(one)
+		if err != nil {
 			return err
+		}
+		if !isKnown && one.Number >= neededFrom {
+			r.past.writes[one.Number] = one
 		}
 	}
 	return nil
@@ -216,7 +233,8 @@ func (r *recovery) startAgain() error {
 	return r.shelf.create()
 }
 
-// openMembers opens the data files of the state, and finds out which of them are not as long as they were on the drive.
+// openMembers opens the data files of the state, and finds out which of them are not as long as they were on the drive, or need a write
+// that is missing.
 func (r *recovery) openMembers() error {
 	s := r.shelf
 	files := make([]*member, 0, len(r.state.files))
@@ -229,37 +247,56 @@ func (r *recovery) openMembers() error {
 	}
 	s.members.Store(newMembers(files)) // From here on, release closes them.
 	for _, one := range files {
-		size, err := one.file.Size()
+		size, err := one.size()
 		if err != nil && !errors.Is(err, record.ErrDamaged) {
 			return err
 		}
-		if err != nil || size < one.flushed.Length {
-			r.damaged[one], r.isDamaged = true, true
-		}
+		r.damaged[one] = err != nil || size < one.flushed.Length || !r.past.reaches(one.last, r.state)
+		// A recovery that was interrupted can have found the damage first.
+		r.isDamaged = r.isDamaged || r.damaged[one] || len(one.damaged) > 0
 	}
 	return nil
 }
 
-// keepWrites puts everything that is needed into a new journal, and removes the old ones. They must be gone before the first new
-// write, because they can have records with numbers that are used again.
+// keepWrites puts everything that the old journals have into a new one, and removes them. They must be gone before the first new write,
+// because they can have records with numbers that are used again.
 func (r *recovery) keepWrites() error {
 	s := r.shelf
-	records := make([]record.Record, 0, r.state.last+1-r.state.first)
-	for number := r.state.first; number <= r.state.last; number++ {
-		records = append(records, r.past.writes[number])
-	}
-	var err error
-	if s.journal, err = s.createJournal(journal.Start{First: r.state.first, Files: r.state.base}, records); err != nil {
+	created, err := s.createJournal(r.state.start, r.past.between(r.state.start.First-1, r.state.last))
+	if err != nil {
 		return err
 	}
-	// The last program can have ended before it flushed the folder above.
-	if err := s.flushFolders(); err != nil {
-		return err
+	s.journal = created
+	if err := r.vouch(); err != nil {
+		// The old journals are still there. If the drive is full, each attempt would need more space otherwise.
+		s.journal = nil
+		return errors.Join(err, created.Close(), s.removeFiles(journal.Name, []uint64{created.Number()}))
 	}
 	if err := s.removeFiles(journal.Name, r.journals); err != nil {
 		return err
 	}
 	return s.flushFolder()
+}
+
+// vouch lets the new journal say what it has, because it is the only one from now on. It could not do that before it was flushed,
+// because a power failure would look like damage then. The record has no number, because behind a gap, the old journals and the ends of
+// the data files can still have writes with the next numbers.
+func (r *recovery) vouch() error {
+	// The last program can have ended before it flushed the folder above.
+	if err := r.shelf.flushFolders(); err != nil {
+		return err
+	}
+	return r.write(journal.RepeatedStart(r.state.start, r.state.last))
+}
+
+// write adds a record to the new journal and flushes it.
+func (r *recovery) write(added record.Record) error {
+	target := r.shelf.journal
+	if err := target.Write(added); err != nil {
+		return err
+	}
+	target.Commit()
+	return target.Flush()
 }
 
 // completeFiles gives each data file the writes that it does not have. What is behind the flushed part is written again, because
@@ -268,7 +305,9 @@ func (r *recovery) completeFiles() error {
 	s := r.shelf
 	for _, one := range s.members.Load().sorted {
 		if r.damaged[one] {
-			follower, err := s.createMember(followerOf(one, r.past.lastOfEach(one.part, r.state.last)))
+			follower, err := s.createMember(followerOf(one, func(file *datafile.File) error {
+				return file.Append(r.past.lastOfEach(one.part, r.state.last)...)
+			}))
 			if err != nil {
 				return err
 			}
@@ -286,46 +325,31 @@ func (r *recovery) completeFiles() error {
 		}
 		one.flushed, one.last = one.file.Extent(), r.state.last
 	}
-	// The next journal must never name a file that can still get lost.
+	// The journal must never name a file that can still get lost.
 	return s.flushFolder()
 }
 
 func (r *recovery) completeFile(one *member) error {
-	var missing []record.Record
-	for number := max(r.state.first, one.last+1); number <= r.state.last; number++ {
-		if found := r.past.writes[number]; isIn(one.part, found) {
-			missing = append(missing, found)
-		}
-	}
-	if err := one.file.Cut(); err != nil {
+	writes := r.past.between(one.last, r.state.last)
+	missing := slices.DeleteFunc(writes, func(found record.Record) bool { return !isIn(one.part, found) })
+	if err := one.file.Append(missing...); err != nil {
 		return err
 	}
-	return one.file.Append(missing...)
+	// The file is cut only now, so that it has the last writes at each moment, like the journal.
+	return one.file.Cut()
 }
 
-// finish starts the journal for new writes, and removes everything that is not needed any more.
-func (r *recovery) finish() error {
+// goOn makes the journal usable for new writes. Everything is on the drive, and no file has a write that does not count, so the numbers
+// can be used again.
+func (r *recovery) goOn() error {
 	s := r.shelf
-	s.next, s.proven = r.state.last+1, r.state.last
-	started, err := s.createJournal(journal.Start{First: s.next, Files: s.list()}, nil)
-	if err != nil {
+	list := journal.ListRecord(r.state.last+1, s.list())
+	list.Proven = r.state.last
+	if err := r.write(list); err != nil {
 		return err
 	}
-	old := s.journal
-	s.journal = started
-	if err := old.Close(); err != nil {
-		return fmt.Errorf("closing journal: %w", err)
-	}
-	if err := s.flushFolder(); err != nil {
-		return err
-	}
-	if err := s.removeFiles(journal.Name, []uint64{old.Number()}); err != nil {
-		return err
-	}
-	if err := r.removeLeftovers(); err != nil {
-		return err
-	}
-	return s.flushFolder()
+	s.next, s.proven = list.Number+1, list.Number
+	return nil
 }
 
 // removeLeftovers removes the data files that are in no list. If anything can be missing, they get another name instead.
@@ -354,5 +378,5 @@ func (r *recovery) removeLeftovers() error {
 			return fmt.Errorf("setting a file aside: %w", err)
 		}
 	}
-	return nil
+	return s.flushFolder()
 }

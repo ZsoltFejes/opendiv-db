@@ -50,8 +50,10 @@ func ReplacementRecord(number uint64, replacement Replacement) record.Record {
 	return record.Record{Kind: record.Replaced, Number: number, Body: encode(replacement)}
 }
 
-func startRecord(start Start) record.Record {
-	return record.Record{Kind: record.Start, Body: encode(start)}
+// RepeatedStart returns the start of a journal once more, for a place behind records that are flushed. It says so without using a
+// number.
+func RepeatedStart(start Start, proven uint64) record.Record {
+	return record.Record{Kind: record.Start, Proven: proven, Body: encode(start)}
 }
 
 // encode cannot fail, because the values have nothing that JSON does not know.

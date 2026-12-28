@@ -91,15 +91,22 @@ func (s *Shelf) openMember(info journal.FileInfo) (*member, error) {
 	return &member{part: info.Part, file: file, damaged: info.Damaged, flushed: extent, last: info.Last}, nil
 }
 
-// isComplete reports whether the file is as long as the journal says. The file is closed again until it is needed.
-func (m *member) isComplete() (bool, error) {
+// size returns the size of the file. The file is closed again until it is needed, because a collection can have more files than a program
+// can have open.
+func (m *member) size() (int64, error) {
 	size, err := m.file.Size()
+	if err != nil {
+		return 0, err
+	}
+	_, err = m.file.CloseHandle()
+	return size, err
+}
+
+// isComplete reports whether the file is as long as the journal says.
+func (m *member) isComplete() (bool, error) {
+	size, err := m.size()
 	if errors.Is(err, record.ErrDamaged) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	_, err = m.file.CloseHandle()
 	return size == m.flushed.Length, err
 }

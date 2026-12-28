@@ -1,12 +1,33 @@
 package shelf
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+)
 
 // LastWrite returns the number of the last write that counts.
 func (s *Shelf) LastWrite() uint64 {
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	return s.next - 1
+}
+
+// LastChange returns the number of the last change of a document. Unlike LastWrite, it does not count what the shelf wrote for itself,
+// like a list of the data files after a recovery.
+func (s *Shelf) LastChange() (uint64, error) {
+	content, err := journal.Read(s.disk, s.folder, s.journal.Number(), s.settings.Keys)
+	if err != nil || content.Start == nil {
+		return 0, err
+	}
+	last := content.Start.First - 1
+	for _, r := range content.Records {
+		if r.Kind == record.Document || r.Kind == record.Deletion {
+			last = max(last, r.Number)
+		}
+	}
+	return last, nil
 }
 
 // LastFlushed returns the number of the last write that is known to be on the drive.

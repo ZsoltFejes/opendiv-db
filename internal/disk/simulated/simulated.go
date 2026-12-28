@@ -98,6 +98,41 @@ func (c change) apply(content []byte) []byte {
 	return content
 }
 
+// Clone returns another disk that goes on from the same state, with a new program. Of the settings, it has only the parts that cannot
+// be read.
+func (d *Disk) Clone(random *rand.Rand) *Disk {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return &Disk{random: random, top: d.top.clone(make(map[*node]*node)), left: -1, space: -1}
+}
+
+// clone needs the nodes that were cloned already, because a file is in the names, the flushed names and the changes of its folder.
+func (n *node) clone(done map[*node]*node) *node {
+	if n == nil || done[n] != nil {
+		return done[n]
+	}
+	cloned := &node{
+		isFolder: n.isFolder, content: bytes.Clone(n.content), flushed: bytes.Clone(n.flushed), pending: slices.Clone(n.pending),
+		bytesRead: n.bytesRead, unreadableFrom: n.unreadableFrom, unreadableTo: n.unreadableTo,
+	}
+	done[n] = cloned
+	if !n.isFolder {
+		return cloned
+	}
+	cloneNames := func(names map[string]*node) map[string]*node {
+		clones := make(map[string]*node, len(names))
+		for name, target := range names {
+			clones[name] = target.clone(done)
+		}
+		return clones
+	}
+	cloned.names, cloned.flushedNames = cloneNames(n.names), cloneNames(n.flushedNames)
+	for _, change := range n.pendingNames {
+		cloned.pendingNames = append(cloned.pendingNames, cloneNames(change))
+	}
+	return cloned
+}
+
 // StopAfter stops the program after a number of operations that change something. Restart or FailPower starts it again.
 func (d *Disk) StopAfter(operations int) {
 	d.mutex.Lock()

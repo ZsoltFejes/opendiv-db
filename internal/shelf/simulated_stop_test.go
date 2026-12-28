@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
@@ -100,95 +101,157 @@ func (p *program) run() error {
 		reopen,
 		write(8, "13"), flush,
 		func() error { return s.Close() },
+		func() error { return p.loseDataFile() },
+		reopen,
+		write(9, "14"), flush,
 	)
+}
+
+// loseDataFile removes the last data file. Then only the journal has its documents.
+func (p *program) loseDataFile() error {
+	p.isDamaged = true
+	path, err := p.lastFile(".data")
+	if err == nil {
+		p.disk.SetContent(path, nil)
+	}
+	return err
 }
 
 // damage changes a byte in the last file of a kind, near its beginning.
 func (p *program) damage(ending string) error {
-	entries, err := p.disk.Entries(folder)
+	path, err := p.lastFile(ending)
 	if err != nil {
 		return err
 	}
 	p.isDamaged = true
-	var path string
-	for _, entry := range entries {
-		if len(entry.Name) > len(ending) && entry.Name[len(entry.Name)-len(ending):] == ending {
-			path = folder + "/" + entry.Name
-		}
-	}
 	content := p.disk.Content(path)
 	content[min(len(content)-1, 90)] ^= 1
 	p.disk.SetContent(path, content)
 	return nil
 }
 
-// check opens the collection after the program was stopped. That is stopped too, at another operation. It reports whether it was.
-func (p *program) check(stopAt int, isPowerFailure bool) (isStopped bool, err error) {
-	interrupt := func() {
-		if isPowerFailure {
-			p.disk.FailPower()
-		} else {
-			p.disk.Restart()
+func (p *program) lastFile(ending string) (path string, err error) {
+	entries, err := p.disk.Entries(folder)
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name, ending) {
+			path = folder + "/" + entry.Name
 		}
 	}
-	interrupt()
+	return path, err
+}
+
+// onOwnDisk returns the program with a copy of the disk, so that it can end in several ways.
+func (p *program) onOwnDisk(seed uint64) *program {
+	other := *p
+	other.disk = p.disk.Clone(rand.New(rand.NewPCG(seed, 6)))
+	return &other
+}
+
+func (p *program) interrupt(isPowerFailure bool) {
+	if isPowerFailure {
+		p.disk.FailPower()
+	} else {
+		p.disk.Restart()
+	}
+}
+
+// uninterrupted returns what is found on a copy of the disk if nothing stops recovery.
+func (p *program) uninterrupted(isPowerFailure bool) (found, error) {
+	s, err := shelf.Open(p.disk.Clone(rand.New(rand.NewPCG(1, 5))), folder, shelf.Settings{Keys: encryption.Plain{}})
+	if err != nil {
+		return found{}, fmt.Errorf("does not open: %w", err)
+	}
+	return p.compare(s, isPowerFailure)
+}
+
+// check opens the collection after the program was stopped. That is stopped too, at another operation. It reports whether it was. The
+// reference is what must be found, or nil if that depends on what a power failure takes now.
+func (p *program) check(stopAt int, reference *found) (isStopped bool, err error) {
+	isPowerFailure := reference == nil
+	p.interrupt(isPowerFailure)
+	if reference == nil {
+		known, err := p.uninterrupted(isPowerFailure)
+		if err != nil {
+			return false, err
+		}
+		reference = &known
+	}
 	settings := shelf.Settings{Keys: encryption.Plain{}}
 	p.disk.StopAfter(stopAt)
-	if s, err := shelf.Open(p.disk, folder, settings); err == nil {
-		p.disk.StopAfter(-1)
-		return false, p.compare(s, isPowerFailure)
+	if _, err := shelf.Open(p.disk, folder, settings); err == nil {
+		return false, nil
 	} else if !errors.Is(err, simulated.ErrStopped) {
 		return false, fmt.Errorf("does not open: %w", err)
 	}
-	interrupt()
+	p.interrupt(isPowerFailure)
 	s, err := shelf.Open(p.disk, folder, settings)
 	if err != nil {
 		return false, fmt.Errorf("does not open after an interrupted recovery: %w", err)
 	}
-	return true, p.compare(s, isPowerFailure)
+	known, err := p.compare(s, isPowerFailure)
+	if err != nil {
+		return false, fmt.Errorf("after an interrupted recovery: %w", err)
+	}
+	if err := known.expectSame(*reference); err != nil {
+		return false, fmt.Errorf("after an interrupted recovery: %w", err)
+	}
+	return true, nil
 }
 
-func (p *program) compare(s *shelf.Shelf, isPowerFailure bool) error {
+func (p *program) compare(s *shelf.Shelf, isPowerFailure bool) (found, error) {
 	known, err := readAll(s)
 	if err != nil {
-		return err
+		return found{}, err
 	}
 	index, err := p.history.reached(known)
 	if err != nil {
-		return err
+		return found{}, err
 	}
 	if earliest := p.history.earliest(isPowerFailure); index < earliest {
-		return fmt.Errorf("write %d is the last one, and write %d must be there", index, earliest)
+		return found{}, fmt.Errorf("write %d is the last one, and write %d must be there", index, earliest)
 	}
 	if known.isDamaged && !p.isDamaged {
-		return errors.New("documents are unreadable without damage")
+		return found{}, errors.New("documents are unreadable without damage")
 	}
-	return nil
+	return known, nil
 }
 
 // A program that creates, writes, damages and recovers a collection is stopped at each operation, and then its recovery at each of its
 // operations.
 func TestStopAtEveryOperation(t *testing.T) {
 	t.Parallel()
+	const shares = 4 // They run side by side.
 	for _, isPowerFailure := range []bool{false, true} {
-		t.Run(fmt.Sprintf("power failure %t", isPowerFailure), func(t *testing.T) {
-			t.Parallel()
-			stops := 0
-			for limit, isComplete := 0, false; !isComplete; limit++ {
-				for stopAt, isStopped := 0, true; isStopped; stopAt++ {
-					p, err := newProgram(uint64(limit*1000+stopAt), limit+2) // The first two operations prepare the disk.
+		for share := range shares {
+			t.Run(fmt.Sprintf("power failure %t, share %d", isPowerFailure, share), func(t *testing.T) {
+				t.Parallel()
+				stops := 0
+				for limit, isComplete := share, false; !isComplete; limit += shares {
+					p, err := newProgram(uint64(limit), limit+2) // The first two operations prepare the disk.
 					check(t, err)
 					err = p.run()
 					if isComplete = err == nil; !isComplete && !errors.Is(err, simulated.ErrStopped) {
 						t.Fatalf("stopped at operation %d, the program ended with %v", limit, err)
 					}
-					if isStopped, err = p.check(stopAt, isPowerFailure); err != nil {
-						t.Fatalf("stopped at operation %d, and recovery at operation %d: %v", limit, stopAt, err)
+					var reference *found
+					if !isPowerFailure {
+						p.interrupt(false)
+						known, err := p.uninterrupted(false)
+						if err != nil {
+							t.Fatalf("stopped at operation %d: %v", limit, err)
+						}
+						reference = &known
 					}
-					stops++
+					for stopAt, isStopped := 0, true; isStopped; stopAt++ {
+						// Each time, the power failure takes something else.
+						if isStopped, err = p.onOwnDisk(uint64(limit*1000+stopAt)).check(stopAt, reference); err != nil {
+							t.Fatalf("stopped at operation %d, and recovery at operation %d: %v", limit, stopAt, err)
+						}
+						stops++
+					}
 				}
-			}
-			t.Logf("RESULT stops: %d", stops)
-		})
+				t.Logf("RESULT stops: %d", stops)
+			})
+		}
 	}
 }

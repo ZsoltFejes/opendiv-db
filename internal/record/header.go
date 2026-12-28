@@ -44,7 +44,7 @@ var checksums = crc32.MakeTable(crc32.Castagnoli)
 type Cipher interface {
 	// Seal appends the encrypted content to target. Additional is not encrypted, but Open needs the same.
 	Seal(target, plain, additional []byte) []byte
-	// Open returns an error if anything was changed.
+	// Open returns the content in its own memory, or an error if anything was changed.
 	Open(sealed, additional []byte) ([]byte, error)
 	// Overhead is how many bytes longer the encrypted content is. It is 0 if nothing is encrypted.
 	Overhead() int

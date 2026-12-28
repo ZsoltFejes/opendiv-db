@@ -3,7 +3,9 @@ package shelf_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -16,6 +18,12 @@ import (
 )
 
 const folder = "db/Orders"
+
+// The tests open small collections very often and keep nothing, so by default the garbage collector would take most of the time.
+func TestMain(m *testing.M) {
+	debug.SetGCPercent(1000)
+	m.Run()
+}
 
 func check(t testing.TB, err error) {
 	t.Helper()
@@ -96,6 +104,8 @@ type flushHook struct {
 	disk.Disk
 	before func(path string) error
 	after  func(path string) error
+	// size is called with the size of a file before the shelf learns it.
+	size func(path string, size int64) int64
 }
 
 type hookedFile struct {
@@ -138,7 +148,55 @@ func (f hookedFile) WriteAt(data []byte, offset int64) (int, error) {
 	return count, err
 }
 
+func (f hookedFile) Size() (int64, error) {
+	size, err := f.File.Size()
+	if err == nil && f.hook.size != nil {
+		size = f.hook.size(f.path, size)
+	}
+	return size, err
+}
+
 var errTest = errors.New("only for this test")
+
+// startJournal puts an empty journal in the place of that of a closed collection. So the data files have the only copy of everything.
+func startJournal(t testing.TB, d *simulated.Disk) {
+	t.Helper()
+	list, last := lastList(t, d)
+	for index := range list {
+		list[index].Last = last // Close flushed all files.
+	}
+	var number uint64
+	for _, old := range files(t, d, "") {
+		var used uint64
+		_, _ = fmt.Sscanf(old, folder+"/%d", &used) // The lock has no number.
+		number = max(number, used+1)
+	}
+	for _, old := range files(t, d, ".journal") {
+		d.SetContent(old, nil)
+	}
+	created, err := journal.Create(d, folder, number, encryption.Plain{}, journal.Start{First: last + 1, Files: list})
+	check(t, err)
+	check(t, created.Flush())
+	check(t, created.Close())
+	check(t, d.FlushFolder(folder))
+}
+
+// lastList returns the last list of data files in the only journal, and its number.
+func lastList(t testing.TB, d disk.Disk) (list []journal.FileInfo, number uint64) {
+	t.Helper()
+	for _, r := range journalRecords(t, d) {
+		if r.Kind == record.List {
+			var err error
+			list, err = journal.Files(r)
+			check(t, err)
+			number = r.Number
+		}
+	}
+	if list == nil {
+		t.Fatal("the journal has no list")
+	}
+	return list, number
+}
 
 // state returns what a user learns about a document: its data, "missing" or "unreadable".
 func state(t testing.TB, s *shelf.Shelf, id string) string {
@@ -161,6 +219,11 @@ func expectStates(t testing.TB, s *shelf.Shelf, want map[string]string) {
 			t.Errorf("document %s is %s, want %s", id, got, wanted)
 		}
 	}
+}
+
+// countRecords returns how many records a file has. Copies count too.
+func countRecords(d *simulated.Disk, path string) int {
+	return bytes.Count(d.Content(path), []byte("\xffODR"))
 }
 
 // damageRecord changes a byte in the head of a record. The records of a file are counted from 0, and copies count too.

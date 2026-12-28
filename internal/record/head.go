@@ -22,7 +22,7 @@ const (
 	List
 	// Replaced says which data files took the place of another one.
 	Replaced
-	// Start is the first record of a journal.
+	// Start is the first record of a journal. It has no number. Repeated later, its Proven says what is flushed.
 	Start
 	// Closed is the last record of a journal after which everything was flushed.
 	Closed

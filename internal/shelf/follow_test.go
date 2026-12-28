@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"syscall"
@@ -16,15 +17,15 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
-// damaged returns a disk with a collection whose only data file is damaged. The journal does not have the documents old and older,
-// because recovery started a new one.
+// damaged returns a disk with a collection whose only data file is damaged. The journal does not have the documents old and older.
 func damaged(t testing.TB) *simulated.Disk {
 	t.Helper()
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "old", "1")
 	write(t, s, "older", "1")
-	d.Restart()
+	check(t, s.Close())
+	startJournal(t, d)
 	s = open(t, d, plain())
 	write(t, s, "new", "1")
 	check(t, s.Close())
@@ -115,10 +116,11 @@ func TestFollowerTakesNothingFromBeforeAGap(t *testing.T) {
 	d := damaged(t)
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
+	path := files(t, d, ".journal")[0]
+	before := countRecords(d, path)
 	write(t, s, "apple", "2")
 	write(t, s, "pear", "1")
-	// These are two copies of the start, "new", two copies of the list, and the writes above.
-	damageRecord(t, d, files(t, d, ".journal")[0], 6)
+	damageRecord(t, d, path, before)
 	expectStates(t, s, map[string]string{"apple": "unreadable", "new": "unreadable", "pear": "1"})
 }
 
@@ -230,18 +232,13 @@ func TestFailedFlushOfReplacementKeepsItsFile(t *testing.T) {
 		}
 		d.FailPower()
 		s = open(t, d, plain())
-		// The journal still has all writes. Without the replacement, recovery does not know that the first file is damaged.
-		switch got := state(t, s, "new"); got {
-		case "1":
+		// Without the replacement, recovery does not know that the first file is damaged. The journal still has all writes.
+		if len(s.DataFiles()) == 2 {
 			kept++
-		case "unreadable":
+		} else {
 			lost++
-		default:
-			t.Errorf("seed %d: the document is %s", seed, got)
 		}
-		if again := state(t, s, "old"); again != state(t, s, "new") {
-			t.Errorf("seed %d: the document old is %s", seed, again)
-		}
+		expectStates(t, s, map[string]string{"old": "1", "new": "1"})
 	}
 	if kept == 0 || lost == 0 {
 		t.Errorf("the replacement was kept %d times and lost %d times, want both", kept, lost)
@@ -348,8 +345,9 @@ func TestFollowerCanBeDamagedToo(t *testing.T) {
 	d := damaged(t)
 	s := open(t, d, plain())
 	check(t, s.Delete("old"))
-	d.Restart()
-	s = open(t, d, plain()) // with a new journal
+	check(t, s.Close())
+	startJournal(t, d)
+	s = open(t, d, plain())
 	write(t, s, "newest", "1")
 	check(t, s.Close())
 	second := files(t, d, ".data")[1]
@@ -413,4 +411,94 @@ func TestReplacementIsInTheJournal(t *testing.T) {
 
 func encodedHeader(d *simulated.Disk, number uint64) (record.Header, error) {
 	return record.DecodeHeader(d.Content(fmt.Sprintf("%s/%010d.data", folder, number)), encryption.Plain{})
+}
+
+// Another folder has taken the place of that of the collection. Its files are not those of the collection.
+func TestNoFollowerInAnotherFolder(t *testing.T) {
+	d := damaged(t)
+	s := open(t, d, plain())
+	check(t, d.Rename(folder, "db/Old"))
+	check(t, d.CreateFolder(folder))
+	write(t, open(t, d, plain()), "old", "of another collection")
+	before := allFiles(t, d)
+	if _, err := s.Read("old"); !errors.Is(err, shelf.ErrUnreadable) {
+		t.Errorf("Read returned %v, want ErrUnreadable", err)
+	}
+	if err := s.Delete("old"); err == nil {
+		t.Error("Delete returned no error")
+	}
+	if after := allFiles(t, d); !maps.Equal(after, before) {
+		t.Errorf("the other folder has the files %q now, want %q", slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
+	}
+}
+
+// Somebody else writes to the journal while it is read, and that write fails and is taken back.
+func TestFollowerReadsOnlyCommittedWrites(t *testing.T) {
+	d := damaged(t)
+	hook := &flushHook{Disk: d}
+	s := open(t, hook, plain())
+	path := files(t, d, ".journal")[0]
+	reads := 0
+	hook.size = func(changed string, size int64) int64 {
+		if changed != path {
+			return size
+		}
+		reads++
+		return size + 100
+	}
+	check(t, s.Delete("new"))
+	if reads == 0 {
+		t.Error("the size of the journal was never read")
+	}
+	expectStates(t, s, map[string]string{"new": "missing", "old": "unreadable"})
+}
+
+// Without the reason, nobody could find out that only space is missing.
+func TestReadersLearnWhyThereIsNoFollower(t *testing.T) {
+	d := damaged(t)
+	s := open(t, d, plain())
+	d.SetSpace(0)
+	_, readErr := s.Read("old")
+	scanErr := s.Scan(func() error { return nil }, func(shelf.Document) error { return nil })
+	var afterErr error
+	for _, err := range s.After(0, "") {
+		afterErr = err
+	}
+	for name, err := range map[string]error{"Read": readErr, "Scan": scanErr, "After": afterErr} {
+		var damage *shelf.DamageError
+		if !errors.As(err, &damage) || !errors.Is(err, record.ErrDamaged) || !errors.Is(err, syscall.ENOSPC) {
+			t.Errorf("%s returned %v, want the damage and ENOSPC", name, err)
+		}
+	}
+}
+
+// Every call would read the journal otherwise, as long as the drive is full.
+func TestNoSpaceIsFoundOutFirst(t *testing.T) {
+	d := damaged(t)
+	s := open(t, d, plain())
+	d.SetSpace(0)
+	path := files(t, d, ".journal")[0]
+	before := d.BytesRead(path)
+	if _, err := s.Read("old"); !errors.Is(err, shelf.ErrUnreadable) {
+		t.Errorf("Read returned %v, want ErrUnreadable", err)
+	}
+	if after := d.BytesRead(path); after != before {
+		t.Errorf("Read read %d bytes of the journal", after-before)
+	}
+}
+
+// Both the journal and the data file are damaged while the program runs. New writes must go on, because the next recovery can do no
+// more either.
+func TestFollowerWithoutReadableJournal(t *testing.T) {
+	d := damaged(t)
+	s := open(t, d, plain())
+	path := files(t, d, ".journal")[0]
+	content := d.Content(path)
+	for _, header := range []int{0, 4096} {
+		content[header+20] ^= 1
+	}
+	d.SetContent(path, content)
+	expectStates(t, s, map[string]string{"old": "unreadable"})
+	write(t, s, "new", "2")
+	expectStates(t, s, map[string]string{"old": "unreadable", "new": "2"})
 }

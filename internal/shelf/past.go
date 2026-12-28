@@ -2,7 +2,6 @@ package shelf
 
 import (
 	"bytes"
-	"cmp"
 	"fmt"
 	"slices"
 
@@ -39,6 +38,7 @@ func newPast(journals []journal.Content) (*past, error) {
 	for _, content := range journals {
 		if content.Start != nil {
 			p.starts = append(p.starts, *content.Start)
+			p.flushed = max(p.flushed, content.Proven)
 			p.describe(content.Start.Files)
 		}
 		for _, r := range content.Records {
@@ -84,15 +84,24 @@ func (p *past) decode(r record.Record) error {
 	return nil
 }
 
-// add returns an error if another write is known by the same number. One of the two is not from this collection as it is now, and
-// nobody can say which.
+// add adds a write unless it is known already.
 func (p *past) add(r record.Record) error {
-	p.see(r)
-	if known, isKnown := p.writes[r.Number]; isKnown && !isSameWrite(known, r) {
-		return fmt.Errorf("%w: there are two different writes with the number %d", record.ErrDamaged, r.Number)
+	isKnown, err := p.knows(r)
+	if err == nil && !isKnown {
+		p.writes[r.Number] = r
 	}
-	p.writes[r.Number] = r
-	return nil
+	return err
+}
+
+// knows returns an error if another write is known by the same number. One of the two is not from this collection as it is now, and
+// nobody can say which.
+func (p *past) knows(r record.Record) (bool, error) {
+	p.see(r)
+	known, isKnown := p.writes[r.Number]
+	if isKnown && !isSameWrite(known, r) {
+		return true, fmt.Errorf("%w: there are two different writes with the number %d", record.ErrDamaged, r.Number)
+	}
+	return isKnown, nil
 }
 
 // see notes what a record says about others.
@@ -123,29 +132,30 @@ func (p *past) highest() uint64 {
 
 // state is a collection after one of its writes.
 type state struct {
-	// base are the data files when write first-1 was the last one, and files are those after write last.
-	base, files []journal.FileInfo
-	first, last uint64
+	// start is that of the journal from which the state was reached.
+	start journal.Start
+	// files are the data files after write last. Their sizes can be older.
+	files []journal.FileInfo
+	last  uint64
 }
 
-// latest returns the last state that can be reached from the start of a journal without a missing write. It reports false if no
-// list of data files can be reached.
+// latest returns the last state that can be reached from the start of a journal without a missing write. If there are several ways to
+// it, the longest one counts, because the writes on it can be the only copies of what a data file had. Latest reports false if no list
+// of data files can be reached.
 func (p *past) latest() (latest state, found bool) {
-	// Of several journals that start with the same write, the last one has the newest list.
-	starts := slices.Clone(p.starts)
-	slices.Reverse(starts)
-	slices.SortStableFunc(starts, func(one, other journal.Start) int { return cmp.Compare(other.First, one.First) })
-	for _, start := range starts {
-		if reached := p.walk(start); reached.files != nil {
-			return reached, true
+	for _, start := range p.starts {
+		reached := p.walk(start)
+		isBetter := reached.last > latest.last || reached.last == latest.last && reached.start.First <= latest.start.First
+		if reached.files != nil && (!found || isBetter) {
+			latest, found = reached, true
 		}
 	}
-	return state{}, false
+	return latest, found
 }
 
 // walk goes from write to write until one is missing.
 func (p *past) walk(start journal.Start) state {
-	reached := state{base: start.Files, files: start.Files, first: start.First, last: start.First - 1}
+	reached := state{start: start, files: start.Files, last: start.First - 1}
 	for {
 		next, isKnown := p.writes[reached.last+1]
 		if !isKnown {
@@ -154,14 +164,32 @@ func (p *past) walk(start journal.Start) state {
 		reached.last++
 		switch next.Kind {
 		case record.List:
-			reached.base = p.lists[next.Number]
-			reached.files, reached.first = reached.base, next.Number+1
+			reached.files = p.lists[next.Number]
 		case record.Replaced:
 			if reached.files != nil {
 				reached.files = replaceFiles(reached.files, p.replacements[next.Number])
 			}
 		}
 	}
+}
+
+// between returns the writes behind one number up to another, which are all known.
+func (p *past) between(before, last uint64) []record.Record {
+	var writes []record.Record
+	for number := before + 1; number <= last; number++ {
+		writes = append(writes, p.writes[number])
+	}
+	return writes
+}
+
+// reaches reports whether all writes behind a number are known up to the state.
+func (p *past) reaches(before uint64, reached state) bool {
+	for number := before + 1; number < reached.start.First; number++ {
+		if _, isKnown := p.writes[number]; !isKnown {
+			return false
+		}
+	}
+	return true
 }
 
 // replaceFiles returns the data files after a replacement. The list can have the new files already, because it can be from a later

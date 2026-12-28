@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"path/filepath"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
@@ -15,6 +16,8 @@ import (
 type Content struct {
 	// Start is nil if it cannot be read.
 	Start *Start
+	// Proven is the last write that was on the drive when the start was written or repeated.
+	Proven uint64
 	// Records are all others that can be read, in the order of the file and each once.
 	Records []record.Record
 	// Damaged says that something is wrong before the last record. Unfinished says that something is wrong behind it, which can
@@ -31,16 +34,21 @@ type Content struct {
 // Read reads a journal as far as possible. It returns record.ErrDamaged if there is no usable header, and record.ErrWrongKey or
 // record.ErrNewerVersion if this program must not use the file.
 func Read(d disk.Disk, folder string, number uint64, keys record.Keys) (Content, error) {
+	return ReadPart(d, folder, number, math.MaxInt64, keys)
+}
+
+// ReadPart does the same with the first size bytes. Somebody can write behind them meanwhile.
+func ReadPart(d disk.Disk, folder string, number uint64, size int64, keys record.Keys) (Content, error) {
 	path := filepath.Join(folder, Name(number))
-	content, err := read(d, path, number, keys)
+	content, err := read(d, path, number, size, keys)
 	if err != nil {
 		return Content{}, fmt.Errorf("reading %s: %w", path, err)
 	}
 	return content, nil
 }
 
-func read(d disk.Disk, path string, number uint64, keys record.Keys) (Content, error) {
-	stored, complete, err := readFile(d, path)
+func read(d disk.Disk, path string, number uint64, size int64, keys record.Keys) (Content, error) {
+	stored, complete, err := readFile(d, path, size)
 	if err != nil {
 		return Content{}, err
 	}
@@ -60,7 +68,7 @@ func read(d disk.Disk, path string, number uint64, keys record.Keys) (Content, e
 	return reader.found, nil
 }
 
-func readFile(d disk.Disk, path string) (stored []byte, complete bool, err error) {
+func readFile(d disk.Disk, path string, size int64) (stored []byte, complete bool, err error) {
 	file, err := d.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, fmt.Errorf("%w: %w", record.ErrDamaged, err)
@@ -68,10 +76,7 @@ func readFile(d disk.Disk, path string) (stored []byte, complete bool, err error
 	if err != nil {
 		return nil, false, err
 	}
-	size, err := file.Size()
-	if err == nil {
-		stored, complete, err = disk.ReadAround(file, 0, size)
-	}
+	stored, complete, err = disk.ReadAround(file, 0, size)
 	return stored, complete, errors.Join(err, file.Close())
 }
 
@@ -96,8 +101,10 @@ func readHeader(stored []byte, number uint64, keys record.Keys) (header record.H
 	return first, intact, nil
 }
 
+// isZero is for the space between two copies, which is never longer than copyDistance.
 func isZero(content []byte) bool {
-	return len(bytes.TrimLeft(content, "\x00")) == 0
+	var zeros [copyDistance]byte
+	return bytes.Equal(content, zeros[:len(content)])
 }
 
 type reader struct {
@@ -106,6 +113,8 @@ type reader struct {
 	found  Content
 	// seen has the numbers of the records that were found, because some are there twice.
 	seen map[uint64]bool
+	// lastKind is that of the last record, also if that is a start.
+	lastKind record.Kind
 }
 
 func (r *reader) readAll() error {
@@ -121,8 +130,7 @@ func (r *reader) readAll() error {
 		r.found.last = position
 		position += size
 	}
-	last := len(r.found.Records) - 1
-	r.found.Closed = !r.found.Damaged && r.found.Start != nil && last >= 0 && r.found.Records[last].Kind == record.Closed
+	r.found.Closed = !r.found.Damaged && r.found.Start != nil && r.lastKind == record.Closed
 	return nil
 }
 
@@ -170,7 +178,9 @@ func (r *reader) search(position int64) error {
 }
 
 func (r *reader) add(stored record.Stored) error {
+	r.lastKind = stored.Kind
 	if stored.Kind == record.Start {
+		r.found.Proven = max(r.found.Proven, stored.Proven)
 		start, err := decode[Start](stored.Record)
 		r.found.Start = &start
 		return err

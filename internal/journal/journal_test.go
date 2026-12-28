@@ -324,3 +324,45 @@ func TestEmptySize(t *testing.T) {
 		})
 	}
 }
+
+// Recovery repeats the start behind everything that it copied and flushed. The copies can end with record.Closed, but the journal is
+// not closed then.
+func TestRepeatedStartSaysWhatIsFlushed(t *testing.T) {
+	d := newDisk(t)
+	start := journal.Start{First: 1, Files: []journal.FileInfo{{Number: 1, Salt: []byte("salt"), Length: 64}}}
+	created, err := journal.Create(d, "db", 3, encryption.Plain{}, start)
+	check(t, err)
+	write(t, created, document(1, "1"))
+	write(t, created, record.Record{Kind: record.Closed, Number: 2, Proven: 1})
+	if content := read(t, d, encryption.Plain{}); !content.Closed || content.Proven != 0 {
+		t.Errorf("the journal is closed: %t, and its start says that write %d is flushed", content.Closed, content.Proven)
+	}
+	before := int(created.Size())
+	write(t, created, journal.RepeatedStart(start, 2))
+	expectOpenRefused := func(content journal.Content) {
+		t.Helper()
+		if _, err := journal.Open(d, "db", content, encryption.Plain{}); err == nil || content.Closed {
+			t.Errorf("the journal is closed: %t, and Open returned %v", content.Closed, err)
+		}
+	}
+	content := read(t, d, encryption.Plain{})
+	if content.Proven != 2 || len(content.Records) != 2 || content.Damaged || content.Unfinished || !reflect.DeepEqual(*content.Start, start) {
+		t.Errorf("the journal has %+v", content)
+	}
+	expectOpenRefused(content)
+	whole := d.Content(path)
+	for length := before + 1; length < len(whole); length++ {
+		d.SetContent(path, whole[:length])
+		expectOpenRefused(read(t, d, encryption.Plain{}))
+	}
+	// One sector has at most one of the two copies.
+	for sector := before / 4096 * 4096; sector < len(whole); sector += 4096 {
+		damaged := bytes.Clone(whole)
+		clear(damaged[max(before, sector):min(len(whole), sector+4096)])
+		d.SetContent(path, damaged)
+		if content := read(t, d, encryption.Plain{}); content.Proven != 2 {
+			t.Errorf("with the sector at %d damaged, the starts say that write %d is flushed, want 2", sector, content.Proven)
+		}
+		expectOpenRefused(read(t, d, encryption.Plain{}))
+	}
+}

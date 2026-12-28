@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
@@ -59,12 +61,15 @@ func TestRecoveryStartsNewJournal(t *testing.T) {
 	d.Restart()
 	s = open(t, d, plain())
 	expect(t, s, map[string]string{"apple": "1"})
-	if s.LastWrite() != 3 || s.LastFlushed() != 3 {
-		t.Errorf("the last write is %d and the last flushed one %d, want 3", s.LastWrite(), s.LastFlushed())
+	if s.LastWrite() != 4 || s.LastFlushed() != 4 {
+		t.Errorf("the last write is %d and the last flushed one %d, want 4 for the list", s.LastWrite(), s.LastFlushed())
 	}
-	journals := files(t, d, ".journal")
-	if len(journals) != 1 || journals[0] == old || len(journalRecords(t, d)) != 0 {
-		t.Errorf("there are the journals %v with %v, want one that is new and empty", journals, journalRecords(t, d))
+	records := journalRecords(t, d)
+	if journals := files(t, d, ".journal"); len(journals) != 1 || journals[0] == old || len(records) != 4 {
+		t.Errorf("there are the journals %v with %d records, want a new one with the three writes and a list", journals, len(records))
+	}
+	if list, number := lastList(t, d); number != 4 || records[3].Proven != 3 || list[0].Records != 3 || list[0].Last != 3 {
+		t.Errorf("the list is %+v with number %d", list, number)
 	}
 }
 
@@ -179,8 +184,11 @@ func TestDamageInConfirmedPartIsAnError(t *testing.T) {
 		prepare func(t *testing.T, d *simulated.Disk, s *shelf.Shelf)
 		want    string
 	}{
-		"closed":           {func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.Close()) }, "2"}, // The journal has it.
-		"with new journal": {func(_ *testing.T, d *simulated.Disk, _ *shelf.Shelf) { d.Restart() }, "unreadable"},
+		"closed": {func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.Close()) }, "2"}, // The journal has it.
+		"with new journal": {func(t *testing.T, d *simulated.Disk, s *shelf.Shelf) {
+			check(t, s.Close())
+			startJournal(t, d)
+		}, "unreadable"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := newDisk(t)
@@ -199,6 +207,7 @@ func TestDamageInConfirmedPartIsAnError(t *testing.T) {
 
 // Without the journal, only the data files say what was flushed.
 func TestCutJournalIsNoticed(t *testing.T) {
+	t.Parallel()
 	for _, isReopened := range []bool{false, true} {
 		d := newDisk(t)
 		s := open(t, d, flushing())
@@ -400,9 +409,8 @@ func TestReplacementThatIsInTheListAlready(t *testing.T) {
 	s = open(t, d, plain())
 	expect(t, s, map[string]string{"apple": "1", "pear": "1"})
 	check(t, s.Close())
-	records := journalRecords(t, d)
-	if list, err := journal.Files(records[0]); err != nil || len(list) != 1 || list[0].Records != 2 {
-		t.Errorf("the list is %+v, %v, want one file with 2 records", list, err)
+	if list, _ := lastList(t, d); len(list) != 1 || list[0].Records != 2 {
+		t.Errorf("the list is %+v, want one file with 2 records", list)
 	}
 }
 
@@ -466,17 +474,18 @@ func TestRecoveryFindsBothJournals(t *testing.T) {
 	expect(t, open(t, d, plain()), map[string]string{"apple": "2"})
 }
 
-// A recovery that is stopped after its last journal was written has done everything already. The next one must not start other files
+// A recovery that is stopped after it wrote the list of the data files has done everything already. The next one must not start other files
 // that follow the same damaged one, or a new file that got lost.
 func TestInterruptedRecoveryKeepsFollower(t *testing.T) {
+	t.Parallel()
 	kept := 0
 	for seed := range uint64(20) {
 		for operation, isComplete := 0, false; !isComplete; operation++ {
 			d := diskOf(t, seed)
-			write(t, open(t, d, flushing()), "apple", "1")
-			d.Restart()
-			check(t, open(t, d, plain()).Flush())
-			d.Restart()
+			s := open(t, d, flushing())
+			write(t, s, "apple", "1")
+			check(t, s.Close())
+			startJournal(t, d)
 			d.SetContent(files(t, d, ".data")[0], nil)
 			d.StopAfter(operation)
 			_, err := shelf.Open(d, folder, plain())
@@ -485,11 +494,13 @@ func TestInterruptedRecoveryKeepsFollower(t *testing.T) {
 			var follower uint64
 			for number := range uint64(20) {
 				content, err := journal.Read(d, folder, number, encryption.Plain{})
-				if err == nil && content.Start != nil && len(content.Start.Files) == 1 && len(content.Start.Files[0].Damaged) == 1 {
-					follower = content.Start.Files[0].Number
+				if last := len(content.Records) - 1; err == nil && last >= 0 && content.Records[last].Kind == record.List {
+					list, err := journal.Files(content.Records[last])
+					check(t, err)
+					follower = list[0].Number
 				}
 			}
-			s := open(t, d, plain())
+			s = open(t, d, plain())
 			if got := s.DataFiles(); follower > 0 && !slices.Equal(got, []uint64{1, follower}) || len(got) != 2 {
 				t.Fatalf("seed %d, stopped at operation %d: the data files are %v, want 1 and the one that follows it, %d", seed, operation, got, follower)
 			}
@@ -501,7 +512,7 @@ func TestInterruptedRecoveryKeepsFollower(t *testing.T) {
 		}
 	}
 	if kept < 20 {
-		t.Errorf("recovery got as far as its last journal %d times", kept)
+		t.Errorf("recovery got as far as its list %d times", kept)
 	}
 }
 
@@ -555,37 +566,53 @@ func TestMissingWriteIsInTheFlushedPart(t *testing.T) {
 	expect(t, open(t, d, plain()), map[string]string{"apple": "2", "pear": "1"})
 }
 
-// The journal that recovery writes first needs only what came after the last list, however long the old one is.
-func TestRecoveryCopiesOnlyWhatIsNeeded(t *testing.T) {
-	copies := 0
-	for operation, isComplete := 0, false; !isComplete; operation++ {
-		d := newDisk(t)
-		s := open(t, d, plain())
-		for number := range 5 {
-			write(t, s, fmt.Sprint(number), "1")
-		}
-		check(t, s.Close())
-		s = open(t, d, plain())
-		list := s.LastWrite()
-		write(t, s, "new", "1")
-		old := files(t, d, ".journal")[0]
-		d.Restart()
-		d.StopAfter(operation)
-		_, err := shelf.Open(d, folder, plain())
-		isComplete = err == nil
-		d.Restart()
-		for number := range uint64(20) {
-			content, err := journal.Read(d, folder, number, encryption.Plain{})
-			if err != nil || content.Start == nil || folder+"/"+journal.Name(number) == old {
-				continue
-			}
-			if copies++; content.Start.First <= list {
-				t.Fatalf("the new journal starts with write %d, want one after the list %d", content.Start.First, list)
-			}
-		}
+// withJournals returns a disk with one data file, which has the first write, and with journals that have other writes. The key is the
+// first number of a journal.
+func withJournals(t *testing.T, journals map[uint64][]uint64) *simulated.Disk {
+	t.Helper()
+	d := newDisk(t)
+	check(t, open(t, d, plain()).Close())
+	for _, old := range files(t, d, "") {
+		d.SetContent(old, nil)
 	}
-	if copies == 0 {
-		t.Error("there was never a new journal")
+	numbered := func(number uint64) record.Record {
+		return record.Record{Kind: record.Document, Number: number, ID: fmt.Sprint(number), Body: []byte("1")}
+	}
+	path := createDataFile(t, d, 1, numbered(1))
+	header, err := encodedHeader(d, 1)
+	check(t, err)
+	info := journal.FileInfo{Number: 1, Salt: header.Salt[:], Length: int64(len(d.Content(path))), Records: 1, Last: 1}
+	for first, numbers := range journals {
+		start := journal.Start{First: first, Files: []journal.FileInfo{info}}
+		created, err := journal.Create(d, folder, 10+first, encryption.Plain{}, start)
+		check(t, err)
+		for _, number := range numbers {
+			check(t, created.Write(numbered(number)))
+			created.Commit()
+		}
+		check(t, created.Close())
+	}
+	return d
+}
+
+// Several journals lead to the last write. The new one must have all that they have, because it takes their place.
+func TestRecoveryKeepsEarliestWrites(t *testing.T) {
+	d := withJournals(t, map[uint64][]uint64{2: {2, 3}, 4: {4, 5}})
+	expect(t, open(t, d, plain()), map[string]string{"1": "1", "2": "1", "3": "1", "4": "1", "5": "1"})
+	content, err := journal.Read(d, folder, 15, encryption.Plain{})
+	check(t, err)
+	if content.Start == nil || content.Start.First != 2 || len(content.Records) != 5 {
+		t.Errorf("the new journal has the start %+v and %d records, want the writes from 2 to 5 and a list", content.Start, len(content.Records))
+	}
+}
+
+// Nothing has the writes that the data file needs before those of the journal. It must not go on as if there were none.
+func TestMissingOldWriteIsDamage(t *testing.T) {
+	d := withJournals(t, map[uint64][]uint64{4: {4, 5}})
+	want := map[string]string{"1": "unreadable", "2": "unreadable", "3": "unreadable", "4": "1", "5": "1"}
+	for range 2 {
+		expectStates(t, open(t, d, plain()), want)
+		d.Restart()
 	}
 }
 
@@ -627,8 +654,7 @@ func TestRecoveryKeepsPartsApart(t *testing.T) {
 		s := open(t, d, plain())
 		expectStates(t, s, want)
 		check(t, s.Close())
-		list, err := journal.Files(journalRecords(t, d)[0])
-		check(t, err)
+		list, _ := lastList(t, d)
 		if len(list) != 2 {
 			t.Fatalf("damaged %t: the list is %+v, want two files", isDamaged, list)
 		}
@@ -746,5 +772,169 @@ func TestDocumentsInUnreadableJournal(t *testing.T) {
 			d.SetContent(journalPath, content[:empty])
 			expect(t, open(t, d, settings), map[string]string{})
 		})
+	}
+}
+
+// countedDisk counts the files that are open at the same time.
+type countedDisk struct {
+	disk.Disk
+	open, most int
+	// opened is called before each file is opened.
+	opened func(path string)
+}
+
+type countedFile struct {
+	disk.File
+	disk *countedDisk
+}
+
+func (c *countedDisk) count(file disk.File, err error) (disk.File, error) {
+	if err != nil {
+		return nil, err
+	}
+	c.open++
+	c.most = max(c.most, c.open)
+	return countedFile{file, c}, nil
+}
+
+func (c *countedDisk) Open(path string) (disk.File, error) {
+	if c.opened != nil {
+		c.opened(path)
+	}
+	return c.count(c.Disk.Open(path))
+}
+
+func (c *countedDisk) Create(path string) (disk.File, error) { return c.count(c.Disk.Create(path)) }
+
+func (f countedFile) Close() error {
+	f.disk.open--
+	return f.File.Close()
+}
+
+// manyFiles returns a disk with a collection of 32 data files, each with the same records in the flushed part, and a journal behind
+// them that begins with write first.
+func manyFiles(t testing.TB, first uint64, records func(number uint64) []record.Record) (*simulated.Disk, *journal.Journal) {
+	t.Helper()
+	d := newDisk(t)
+	check(t, open(t, d, plain()).Close())
+	for _, old := range files(t, d, "") {
+		d.SetContent(old, nil)
+	}
+	parts := []part.Part{{}}
+	for range 5 {
+		var halves []part.Part
+		for _, one := range parts {
+			first, second := one.Halves()
+			halves = append(halves, first, second)
+		}
+		parts = halves
+	}
+	infos := make([]journal.FileInfo, 0, len(parts))
+	for index, one := range parts {
+		number := uint64(index + 1)
+		written := records(number)
+		path := createDataFile(t, d, number, written...)
+		header, err := encodedHeader(d, number)
+		check(t, err)
+		infos = append(infos, journal.FileInfo{
+			Number: number, Salt: header.Salt[:], Part: one, Length: int64(len(d.Content(path))), Records: len(written), Last: first - 1,
+		})
+	}
+	created, err := journal.Create(d, folder, 100, encryption.Plain{}, journal.Start{First: first, Files: infos})
+	check(t, err)
+	return d, created
+}
+
+// A program can only have some files open at once, and a collection has any number of them.
+func TestOpeningAndClosingNeedsFewFiles(t *testing.T) {
+	d, created := manyFiles(t, 1, func(uint64) []record.Record { return nil })
+	check(t, created.Close())
+	d.SetContent(folder+"/"+datafile.Name(3), nil) // It needs a new file that follows it.
+	for _, name := range []string{"after a crash", "after closing"} {
+		counted := &countedDisk{Disk: d}
+		s, err := shelf.Open(counted, folder, plain())
+		check(t, err)
+		if counted.most > 5 {
+			t.Errorf("opening %s needs %d files at once", name, counted.most)
+		}
+		afterOpen := counted.open
+		write(t, s, "apple", "1")
+		check(t, s.Close())
+		if counted.most > 5 || counted.open != 0 {
+			t.Errorf("%s, %d files were open and then %d, and closing left %d open", name, afterOpen, counted.most, counted.open)
+		}
+	}
+}
+
+// One missing write makes recovery read all data files as a whole. Together they can be larger than the memory.
+func TestWholeFilesAreNotKeptInMemory(t *testing.T) {
+	const size = 1 << 20
+	body := bytes.Repeat([]byte("x"), size)
+	d, created := manyFiles(t, 33, func(number uint64) []record.Record {
+		return []record.Record{{Kind: record.Document, Number: number, ID: fmt.Sprint(number), Body: body}}
+	})
+	content, err := journal.Read(d, folder, 100, encryption.Plain{})
+	check(t, err)
+	infos := content.Start.Files
+	// The writes from 33 to 40 are missing in the journal, and only these files have them. They are small, but parts of large files.
+	for index := 24; index < 32; index++ {
+		number := uint64(index + 9)
+		header, err := encodedHeader(d, uint64(index+1))
+		check(t, err)
+		file, err := datafile.Open(d, folder, header, datafile.Extent{Length: infos[index].Length}, false, encryption.Plain{})
+		check(t, err)
+		check(t, file.Append(record.Record{Kind: record.Document, Number: number, ID: fmt.Sprint(number), Body: []byte("1")}))
+		check(t, file.Close())
+		infos[index].Length, infos[index].Records = int64(len(d.Content(folder+"/"+datafile.Name(uint64(index+1))))), 2
+	}
+	check(t, created.Close())
+	d.SetContent(folder+"/"+journal.Name(100), nil)
+	created, err = journal.Create(d, folder, 100, encryption.Plain{}, journal.Start{First: 33, Files: infos})
+	check(t, err)
+	check(t, created.Write(record.Record{Kind: record.Document, Number: 41, Proven: 40, ID: "41", Body: []byte("1")}))
+	created.Commit()
+	check(t, created.Close())
+
+	var least, most uint64
+	counted := &countedDisk{Disk: d, opened: func(path string) {
+		if !strings.HasSuffix(path, datafile.Suffix) {
+			return
+		}
+		runtime.GC()
+		var memory runtime.MemStats
+		runtime.ReadMemStats(&memory)
+		if least == 0 {
+			least = memory.HeapAlloc
+		}
+		most = max(most, memory.HeapAlloc)
+	}}
+	s, err := shelf.Open(counted, folder, plain())
+	check(t, err)
+	if used := int64(most - least); used > 5*size {
+		t.Errorf("recovery kept %d bytes in memory, want at most %d", used, 5*size)
+	}
+	if last := s.LastWrite(); last < 41 {
+		t.Errorf("the last write is %d, want at least 41", last)
+	}
+}
+
+// The first recovery found damage and was stopped before it looked at leftover files. The next one must keep them too, because they can
+// have something that is missing.
+func TestInterruptedRecoveryKeepsLeftovers(t *testing.T) {
+	for operation, isComplete := 0, false; !isComplete; operation++ {
+		d := newDisk(t)
+		write(t, open(t, d, plain()), "apple", "2")
+		d.Restart()
+		leftover := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "apple", Body: []byte("1")})
+		before := d.Content(leftover)
+		d.SetContent(files(t, d, ".data")[0], nil)
+		d.StopAfter(operation)
+		_, err := shelf.Open(d, folder, plain())
+		isComplete = err == nil
+		d.Restart()
+		open(t, d, plain())
+		if after := d.Content(leftover + ".damaged"); !bytes.Equal(after, before) {
+			t.Fatalf("interrupted at operation %d, the leftover file was not set aside", operation)
+		}
 	}
 }

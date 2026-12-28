@@ -68,7 +68,7 @@ func (s *Shelf) explain(from *member, id string, err error) error {
 // Read returns a document, ErrNotFound if there is none, or a DamageError.
 func (s *Shelf) Read(id string) (Document, error) {
 	hash := part.Hash(id)
-	for isFollowed := false; ; {
+	for attempt := (followAttempt{}); ; {
 		source, err := s.members.Load().find(hash)
 		if err != nil {
 			return Document{}, err
@@ -77,14 +77,11 @@ func (s *Shelf) Read(id string) (Document, error) {
 		if err != nil && !s.isCurrent(source) {
 			continue // Other files have its documents now, or the collection was closed.
 		}
-		if isFileDamage(err) && !isFollowed {
-			isFollowed = true
-			if s.follow(source) == nil {
-				continue
-			}
+		if attempt.follow(s, source, err) {
+			continue
 		}
 		if err != nil {
-			return Document{}, s.explain(source, id, err)
+			return Document{}, attempt.explain(s, source, id, err)
 		}
 		return source.result(id, stored, state)
 	}
@@ -106,7 +103,7 @@ func (m *member) result(id string, stored record.Stored, state datafile.State) (
 // state. It calls ended before each document, ends with the first error of either function, and with a DamageError if anything is
 // unreadable. Visit must not use the Shelf.
 func (s *Shelf) Scan(ended func() error, visit func(document Document) error) error {
-	for first, isFollowed := uint64(0), false; ; {
+	for first, attempt := uint64(0), (followAttempt{}); ; {
 		source, err := s.members.Load().find(first)
 		if err != nil {
 			return err
@@ -134,20 +131,17 @@ func (s *Shelf) Scan(ended func() error, visit func(document Document) error) er
 		if err != nil && !isStarted && !s.isCurrent(source) {
 			continue
 		}
-		if isFileDamage(err) && !isStarted && !isFollowed {
-			isFollowed = true
-			if s.follow(source) == nil {
-				continue
-			}
+		if !isStarted && attempt.follow(s, source, err) {
+			continue
 		}
 		if err != nil {
-			return s.explain(source, "", err)
+			return attempt.explain(s, source, "", err)
 		}
 		_, last := source.part.Range()
 		if last == math.MaxUint64 {
 			return nil
 		}
-		first, isFollowed = last+1, false
+		first, attempt = last+1, followAttempt{}
 	}
 }
 
@@ -167,7 +161,7 @@ func comparePlaces(one, other place) int {
 func (s *Shelf) After(hash uint64, id string) iter.Seq2[Document, error] {
 	return func(yield func(Document, error) bool) {
 		after := place{hash, id}
-		for first, isFollowed := hash, false; ; {
+		for first, attempt := hash, (followAttempt{}); ; {
 			source, err := s.members.Load().find(first)
 			if err != nil {
 				yield(Document{}, err)
@@ -177,15 +171,12 @@ func (s *Shelf) After(hash uint64, id string) iter.Seq2[Document, error] {
 			if err != nil && !s.isCurrent(source) {
 				continue
 			}
-			if isFileDamage(err) && !isFollowed {
-				isFollowed = true
-				if s.follow(source) == nil {
-					continue
-				}
+			if attempt.follow(s, source, err) {
+				continue
 			}
 			var damage *DamageError
 			if err != nil {
-				if err = s.explain(source, "", err); !errors.As(err, &damage) {
+				if err = attempt.explain(s, source, "", err); !errors.As(err, &damage) {
 					yield(Document{}, err)
 					return
 				}
@@ -202,7 +193,7 @@ func (s *Shelf) After(hash uint64, id string) iter.Seq2[Document, error] {
 			if last == math.MaxUint64 {
 				return
 			}
-			first, isFollowed = last+1, false
+			first, attempt = last+1, followAttempt{}
 		}
 	}
 }

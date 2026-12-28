@@ -87,12 +87,7 @@ func (h *history) observe(s *shelf.Shelf) {
 func (h *history) reached(known found) (index int, err error) {
 	for index = len(h.states) - 1; h.numbers[index] > known.last; index-- {
 	}
-	err = known.compare(h.states[index])
-	if err != nil && index > h.done && known.compare(h.states[h.done]) == nil {
-		// The unfinished write was stopped before it could take the place of the record that says that the shelf was closed.
-		return h.done, nil
-	}
-	if err != nil {
+	if err := known.compare(h.states[index]); err != nil {
 		return 0, fmt.Errorf("after write %d (%d in the shelf): %w", index, known.last, err)
 	}
 	return index, nil
@@ -112,7 +107,7 @@ type found struct {
 	unreadable map[string]bool
 	// isDamaged says that others can be missing too.
 	isDamaged bool
-	// last is the number of the last write before anything was read, because finding damage writes to the journal.
+	// last is the number of the last change of a document.
 	last uint64
 }
 
@@ -129,13 +124,31 @@ func (f found) compare(state map[string]string) error {
 	return nil
 }
 
+// expectSame returns an error if another program found something else in the same files.
+func (f found) expectSame(other found) error {
+	for number := range documentCount {
+		id := documentID(number)
+		data, exists := f.documents[id]
+		otherData, otherExists := other.documents[id]
+		if data != otherData || exists != otherExists || f.unreadable[id] != other.unreadable[id] {
+			return fmt.Errorf("%s is %t %.20q, unreadable %t, and for another program %t %.20q, unreadable %t",
+				id, exists, data, f.unreadable[id], otherExists, otherData, other.unreadable[id])
+		}
+	}
+	return nil
+}
+
 const documentCount = 30
 
 func documentID(number int) string { return fmt.Sprint("document ", number) }
 
 // readAll reads every document, and compares it with what Scan and After say.
 func readAll(s *shelf.Shelf) (found, error) {
-	result := found{documents: map[string]string{}, unreadable: map[string]bool{}, last: s.LastWrite()}
+	last, err := s.LastChange()
+	if err != nil {
+		return found{}, err
+	}
+	result := found{documents: map[string]string{}, unreadable: map[string]bool{}, last: last}
 	for number := range documentCount {
 		id := documentID(number)
 		document, err := s.Read(id)
@@ -149,7 +162,7 @@ func readAll(s *shelf.Shelf) (found, error) {
 		}
 	}
 	scanned := map[string]string{}
-	err := s.Scan(func() error { return nil }, func(document shelf.Document) error {
+	err = s.Scan(func() error { return nil }, func(document shelf.Document) error {
 		scanned[document.ID] = string(document.Data)
 		return nil
 	})

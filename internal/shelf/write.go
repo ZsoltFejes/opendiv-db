@@ -11,8 +11,8 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
 
-// Write stores a document with the current time and returns that. It returns ErrUnavailable if a flush failed, and then it is not
-// known whether the write will count after opening the collection again.
+// Write stores a document with the current time and returns that. If it returns ErrUnavailable, the write can count after opening the
+// collection again, because the drive refused to flush it, or to take it back after another error.
 func (s *Shelf) Write(id string, data []byte) (time.Time, error) {
 	written, _, err := s.change(id, func(*datafile.File) (record.Record, action, error) {
 		return record.Record{Kind: record.Document, ID: id, Body: data}, stamp, nil
@@ -20,7 +20,8 @@ func (s *Shelf) Write(id string, data []byte) (time.Time, error) {
 	return written.Time, err
 }
 
-// Store stores a document with its own time. It reports false if the collection has exactly this version already.
+// Store stores a document with its own time. It reports false if the collection has exactly this version already. After ErrUnavailable,
+// the same is true as for Write.
 func (s *Shelf) Store(document Document) (changed bool, err error) {
 	_, changed, err = s.change(document.ID, func(file *datafile.File) (record.Record, action, error) {
 		wanted := record.Record{Kind: record.Document, ID: document.ID, Time: document.Time, Body: document.Data}
@@ -36,7 +37,8 @@ func (s *Shelf) Store(document Document) (changed bool, err error) {
 	return changed, err
 }
 
-// Delete removes a document. If it returns ErrNotFound with Settings.FlushWrites, the deletion by somebody else is on the drive.
+// Delete removes a document. If it returns ErrNotFound with Settings.FlushWrites, the deletion by somebody else is on the drive. After
+// ErrUnavailable, the same is true as for Write.
 func (s *Shelf) Delete(id string) error {
 	_, deleted, err := s.change(id, func(file *datafile.File) (record.Record, action, error) {
 		state, err := file.State(id)
@@ -63,7 +65,7 @@ const (
 // change writes the record that prepare returns. Nobody else changes the file in between.
 func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Record, action, error)) (written record.Record, changed bool, err error) {
 	hash := part.Hash(id)
-	for isFollowed := false; ; {
+	for attempt := (followAttempt{}); ; {
 		target, err := s.members.Load().find(hash)
 		if err != nil {
 			return record.Record{}, false, err
@@ -78,19 +80,14 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 		if err != nil && !s.isCurrent(target) {
 			continue // The file was closed meanwhile.
 		}
-		if isFileDamage(err) && !isFollowed {
-			isFollowed = true
-			followErr := s.follow(target)
-			if followErr == nil {
-				continue
-			}
-			err = errors.Join(err, followErr)
+		if attempt.follow(s, target, err) {
+			continue
 		}
 		if err == nil && s.settings.FlushWrites {
 			err = s.waitFor(number)
 		}
 		if err != nil {
-			return record.Record{}, false, fmt.Errorf("changing document %s: %w", id, s.explain(target, id, err))
+			return record.Record{}, false, fmt.Errorf("changing document %s: %w", id, attempt.explain(s, target, id, err))
 		}
 		return written, written.Kind != 0, nil
 	}

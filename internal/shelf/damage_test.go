@@ -1,16 +1,23 @@
 package shelf_test
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -92,6 +99,9 @@ func (s *sample) check(t *testing.T, path, content string) (isOpen bool) {
 			s.checkFiles(t, path)
 		}
 		s.disk.Restart()
+		if attempt == 0 && maps.Equal(allFiles(t, s.disk), before) {
+			break // The second program would find the same files as the first one.
+		}
 	}
 	return true
 }
@@ -106,39 +116,105 @@ func (s *sample) checkFiles(t *testing.T, damaged string) {
 	}
 }
 
-func samples(t *testing.T, use func(t *testing.T, s *sample)) {
-	for name, settings := range map[string]shelf.Settings{"plain": plain(), "encrypted": {Keys: newKeys(t)}} {
+// journalSeen is what Open gets to know from a journal.
+type journalSeen struct {
+	content journal.Content
+	err     string
+}
+
+// seeJournal reads a journal with other content, which stays in it.
+func seeJournal(t *testing.T, d *simulated.Disk, keys record.Keys, path, content string) journalSeen {
+	t.Helper()
+	var number uint64
+	_, err := fmt.Sscanf(path, folder+"/%d", &number)
+	check(t, err)
+	d.SetContent(path, []byte(content))
+	seen, err := journal.Read(d, folder, number, keys)
+	if err != nil {
+		return journalSeen{err: err.Error()}
+	}
+	return journalSeen{content: seen}
+}
+
+// damageEverywhere calls damage and check for each place in each file of each kind of sample. A journal is mostly the space between two
+// copies. If it reads exactly like the one before, Open cannot tell them apart, so the collection is not opened again.
+func damageEverywhere(t *testing.T, damage func(content string, place int) string, isAlwaysOpen bool) {
+	const shares = 4 // They run side by side, each with its own disk.
+	for name, settings := range map[string]shelf.Settings{"plain": plain(), "encrypted": {Keys: countingKeys{}}} {
 		for _, isClosed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, closed %t", name, isClosed), func(t *testing.T) {
-				t.Parallel()
-				use(t, newSample(t, settings, isClosed))
-			})
+			for share := range shares {
+				t.Run(fmt.Sprintf("%s, closed %t, share %d", name, isClosed, share), func(t *testing.T) {
+					t.Parallel()
+					s := newSample(t, settings, isClosed)
+					opened, places := 0, 0
+					for _, path := range slices.Sorted(maps.Keys(s.files)) {
+						var previous journalSeen
+						for place := share; place < len(s.files[path]); place += shares {
+							places++
+							content := damage(s.files[path], place)
+							if strings.HasSuffix(path, journal.Suffix) {
+								seen := seeJournal(t, s.disk, settings.Keys, path, content)
+								if place > share && reflect.DeepEqual(seen, previous) {
+									continue
+								}
+								previous = seen
+							}
+							opened++
+							if !s.check(t, path, content) && isAlwaysOpen {
+								t.Fatalf("with damage at byte %d of %s, the collection does not open", place, path)
+							}
+						}
+					}
+					t.Logf("RESULT %d places, opened for %d of them", places, opened)
+				})
+			}
 		}
 	}
 }
 
 func TestEveryChangedByte(t *testing.T) {
 	t.Parallel()
-	samples(t, func(t *testing.T, s *sample) {
-		for _, path := range slices.Sorted(maps.Keys(s.files)) {
-			for place := range len(s.files[path]) {
-				changed := []byte(s.files[path])
-				changed[place] ^= 1 << (place % 8)
-				if !s.check(t, path, string(changed)) {
-					t.Fatalf("with byte %d of %s changed, the collection does not open", place, path)
-				}
-			}
-		}
-	})
+	damageEverywhere(t, func(content string, place int) string {
+		changed := []byte(content)
+		changed[place] ^= 1 << (place % 8)
+		return string(changed)
+	}, true)
 }
 
 func TestEveryCut(t *testing.T) {
 	t.Parallel()
-	samples(t, func(t *testing.T, s *sample) {
-		for _, path := range slices.Sorted(maps.Keys(s.files)) {
-			for length := range len(s.files[path]) {
-				s.check(t, path, s.files[path][:length])
-			}
-		}
-	})
+	damageEverywhere(t, func(content string, place int) string { return content[:place] }, false)
+}
+
+// countingKeys encrypt like those of the library, but with counted nonces. Thousands of random ones would take most of the time.
+type countingKeys struct{}
+
+type countingCipher struct {
+	cipher.AEAD
+	count *atomic.Uint64
+}
+
+func (countingKeys) ForFile(salt []byte) (record.Cipher, [16]byte, error) {
+	key := sha256.Sum256(salt)
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, [16]byte{}, err
+	}
+	aead, err := cipher.NewGCM(block)
+	return countingCipher{aead, new(atomic.Uint64)}, [16]byte{1}, err
+}
+
+func (c countingCipher) Overhead() int { return c.NonceSize() + c.AEAD.Overhead() }
+
+func (c countingCipher) Seal(target, plain, additional []byte) []byte {
+	nonce := make([]byte, c.NonceSize())
+	binary.LittleEndian.PutUint64(nonce, c.count.Add(1))
+	return c.AEAD.Seal(append(target, nonce...), nonce, plain, additional)
+}
+
+func (c countingCipher) Open(sealed, additional []byte) ([]byte, error) {
+	if len(sealed) < c.NonceSize() {
+		return nil, errors.New("there is no nonce")
+	}
+	return c.AEAD.Open(nil, sealed[:c.NonceSize()], sealed[c.NonceSize():], additional)
 }
