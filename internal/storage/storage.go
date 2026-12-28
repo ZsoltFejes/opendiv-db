@@ -60,6 +60,9 @@ func New(directory string, cipher Cipher, flushWrites bool) (*Store, error) {
 	if err := os.MkdirAll(absolute, folderPermissions); err != nil {
 		return nil, fmt.Errorf("creating database folder: %w", err)
 	}
+	if err := checkPermissions(absolute); err != nil {
+		return nil, err
+	}
 	store := &Store{
 		directory: absolute,
 		cipher:    cipher,

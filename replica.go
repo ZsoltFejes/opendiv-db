@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/storage"
 )
 
 // Replica is a database that only follows another one. Its documents change through its own methods and in no other way. It
@@ -40,7 +41,8 @@ func (e *OccupiedError) Error() string {
 }
 
 // OpenReplica returns the replica described by config. The folder must be one that OpenReplica created before, or have
-// nothing in it except files whose names start with a dot; otherwise OpenReplica returns ErrNotReplica.
+// nothing in it except files whose names start with a dot and the folder lost+found of a new Linux volume; otherwise
+// OpenReplica returns ErrNotReplica.
 func OpenReplica(config Config) (*Replica, error) {
 	if err := config.validate(); err != nil {
 		return nil, fmt.Errorf("opening replica: %w", err)
@@ -80,7 +82,8 @@ func checkUnused(folder string) error {
 	}
 	for _, entry := range entries {
 		// Operating systems leave hidden files such as .DS_Store behind.
-		if !entry.Type().IsRegular() || !strings.HasPrefix(entry.Name(), ".") {
+		isHiddenFile := entry.Type().IsRegular() && strings.HasPrefix(entry.Name(), ".")
+		if !isHiddenFile && entry.Name() != storage.LostAndFound {
 			return fmt.Errorf("%w: %s has %q in it", ErrNotReplica, folder, entry.Name())
 		}
 	}

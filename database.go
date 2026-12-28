@@ -23,7 +23,8 @@ type Database struct {
 }
 
 // Open returns the database described by config and creates its folder if it does not exist. It returns ErrWrongKey if
-// the database has documents but config has the wrong key for them, and ErrReplica if the folder belongs to a replica.
+// the database has documents but config has the wrong key for them, and ErrReplica if the folder belongs to a replica. It
+// also returns an error if the program has no permission to list the folder or to create files in it.
 func Open(config Config) (*Database, error) {
 	if err := config.validate(); err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
