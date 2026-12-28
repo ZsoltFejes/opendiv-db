@@ -346,6 +346,51 @@ func TestErrorOfVisitEndsEach(t *testing.T) {
 	}
 }
 
+// Large documents that nobody asks for are not read.
+func TestEachOfReadsOnlyWhatIsWanted(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	for number := range 5 {
+		check(t, file.Append(document(uint64(2*number+1), fmt.Sprint("large ", number), strings.Repeat("x", 1<<20))))
+		check(t, file.Append(document(uint64(2*number+2), fmt.Sprint("small ", number), "1")))
+	}
+	before := d.BytesRead("db/" + datafile.Name(7))
+	var visited []string
+	check(t, file.EachOf(func(id string) bool { return strings.HasPrefix(id, "small") }, func(stored record.Stored, err error) error {
+		visited = append(visited, stored.ID)
+		return err
+	}))
+	if want := []string{"small 0", "small 1", "small 2", "small 3", "small 4"}; !slices.Equal(visited, want) {
+		t.Errorf("EachOf visited %v, want %v", visited, want)
+	}
+	if read := d.BytesRead("db/"+datafile.Name(7)) - before; read > 1<<20 {
+		t.Errorf("EachOf read %d bytes for five small documents", read)
+	}
+}
+
+func TestTryCloseWaitsForNobody(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1"), document(2, "pear", "2")))
+	visits := 0
+	check(t, file.Each(func(_ record.Stored, err error) error {
+		visits++
+		if closed, err := file.TryClose(); closed || err != nil {
+			t.Errorf("while the file was read, TryClose returned %t, %v", closed, err)
+		}
+		return err
+	}))
+	if closed, err := file.TryClose(); visits != 2 || !closed || err != nil {
+		t.Errorf("after %d visits, TryClose returned %t, %v, want that it is closed", visits, closed, err)
+	}
+	if _, _, err := file.Read("apple"); !errors.Is(err, fs.ErrClosed) || file.IsOpen() {
+		t.Errorf("Read returned %v, want ErrClosed", err)
+	}
+	if closed, err := file.TryClose(); !closed || err != nil {
+		t.Errorf("the second time, TryClose returned %t, %v", closed, err)
+	}
+}
+
 func BenchmarkDataFile(b *testing.B) {
 	folder := b.TempDir()
 	file := create(b, disk.System{}, folder)

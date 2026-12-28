@@ -2,10 +2,12 @@ package shelf_test
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math/rand/v2"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
@@ -263,4 +266,60 @@ func damageRecord(t testing.TB, d *simulated.Disk, path string, index int) {
 	}
 	content[place+record.FrameSize] ^= 1
 	d.SetContent(path, content)
+}
+
+// idsIn returns IDs that belong to a part.
+func idsIn(wanted part.Part, count int) (ids []string) {
+	for number := 0; len(ids) < count; number++ {
+		if id := fmt.Sprint("id ", number); wanted.Covers(part.Hash(id)) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// splitting returns settings with which a data file has at most 4 documents, and nothing is cleaned.
+func splitting() shelf.Settings {
+	return shelf.Settings{Keys: encryption.Plain{}, Limits: shelf.Limits{Documents: 4, Bytes: 1 << 20, OldBytes: 1 << 20}}
+}
+
+// cleaning returns settings with which data files are looked at after each 4 writes, and cleaned for little.
+func cleaning() shelf.Settings {
+	return shelf.Settings{Keys: encryption.Plain{}, Limits: shelf.Limits{Documents: 4, Bytes: 1 << 20, OldBytes: 100}}
+}
+
+// maintain lets the shelf do its work, and returns the data files that were in use before and are not any more.
+func maintain(t testing.TB, s *shelf.Shelf) (gone []uint64) {
+	t.Helper()
+	before := s.Parts()
+	check(t, s.Maintain())
+	after := s.Parts()
+	for number := range before {
+		if _, isThere := after[number]; !isThere {
+			gone = append(gone, number)
+		}
+	}
+	slices.Sort(gone)
+	return gone
+}
+
+// expectParts expects that each hash belongs to exactly one data file, and that each file is in the list once.
+func expectParts(t testing.TB, list []journal.FileInfo) {
+	t.Helper()
+	sorted := slices.SortedFunc(slices.Values(list), func(one, other journal.FileInfo) int {
+		first, _ := one.Part.Range()
+		second, _ := other.Part.Range()
+		return cmp.Compare(first, second)
+	})
+	numbers, next, isAll := map[uint64]bool{}, uint64(0), false
+	for _, info := range sorted {
+		first, last := info.Part.Range()
+		if numbers[info.Number] || isAll || first != next {
+			t.Fatalf("the list has a file twice, or a part twice or not at all: %+v", list)
+		}
+		numbers[info.Number], next, isAll = true, last+1, last == 1<<64-1
+	}
+	if !isAll {
+		t.Fatalf("the list does not have all parts: %+v", list)
+	}
 }

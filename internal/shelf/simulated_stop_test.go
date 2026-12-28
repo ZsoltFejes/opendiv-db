@@ -20,17 +20,18 @@ type program struct {
 	history history
 	// isDamaged is true as soon as something was damaged. Documents can be unreadable from then on, but not wrong.
 	isDamaged bool
+	work      *replacements
 }
 
 func newProgram(seed uint64, limit int) (*program, error) {
-	p := &program{disk: simulated.New(rand.New(rand.NewPCG(seed, 4))), limit: limit}
+	p := &program{disk: simulated.New(rand.New(rand.NewPCG(seed, 4))), limit: limit, work: &replacements{}}
 	p.history.begin(map[string]string{})
 	return p, errors.Join(p.disk.CreateFolder("db"), p.disk.FlushFolder(""))
 }
 
 func (p *program) open() (*shelf.Shelf, error) {
 	p.disk.StopAfter(max(0, p.limit-p.disk.Operations()))
-	return shelf.Open(p.disk, folder, shelf.Settings{Keys: encryption.Plain{}})
+	return shelf.Open(p.disk, folder, shelf.Settings{Keys: encryption.Plain{}, Limits: shelf.Limits{Documents: 3, Bytes: 1 << 20, OldBytes: 60}})
 }
 
 func (p *program) write(s *shelf.Shelf, document int, data string) error {
@@ -57,7 +58,7 @@ func (p *program) write(s *shelf.Shelf, document int, data string) error {
 	return err
 }
 
-// run creates a collection, writes, closes it, is killed, and finds damage in a data file and in the journal.
+// run creates a collection, writes, splits and cleans files, closes it, is killed, and finds damage in a data file and in the journal.
 func (p *program) run() error {
 	s, err := p.open()
 	if err != nil {
@@ -77,6 +78,7 @@ func (p *program) run() error {
 		return func() error { return p.write(s, document, data) }
 	}
 	flush := func() error { return s.Flush() }
+	maintain := func() error { return p.work.maintain(s) }
 	reopen := func() (err error) {
 		p.disk.Restart()
 		s, err = p.open()
@@ -89,9 +91,10 @@ func (p *program) run() error {
 	return do(
 		write(0, "1"), flush, write(1, "2"), write(0, "3"),
 		func() error { return s.Close() }, reopen,
-		write(2, "4"), write(1, ""), flush, write(3, "5"),
+		write(2, "4"), write(1, ""), flush, write(3, "5"), maintain,
 		reopen,
-		write(4, "6"), write(0, "7"), flush, write(5, "8"),
+		write(4, "6"), write(0, "7"), flush, write(5, "8"), maintain, maintain,
+		write(0, "7.1"), write(0, "7.2"), write(0, "7.3"), write(0, "7.4"), maintain,
 		func() error { return p.damage(".data") },
 		func() error { _, err := readAll(s); return err },
 		write(6, "9"), write(4, ""), flush, write(2, "10"),
@@ -225,11 +228,12 @@ func TestStopAtEveryOperation(t *testing.T) {
 		for share := range shares {
 			t.Run(fmt.Sprintf("power failure %t, share %d", isPowerFailure, share), func(t *testing.T) {
 				t.Parallel()
-				stops := 0
+				stops, work := 0, &replacements{}
 				for limit, isComplete := share, false; !isComplete; limit += shares {
 					p, err := newProgram(uint64(limit), limit+2) // The first two operations prepare the disk.
 					check(t, err)
 					err = p.run()
+					work = p.work
 					if isComplete = err == nil; !isComplete && !errors.Is(err, simulated.ErrStopped) {
 						t.Fatalf("stopped at operation %d, the program ended with %v", limit, err)
 					}
@@ -250,7 +254,10 @@ func TestStopAtEveryOperation(t *testing.T) {
 						stops++
 					}
 				}
-				t.Logf("RESULT stops: %d", stops)
+				t.Logf("RESULT stops: %d; in the last program, %v", stops, work)
+				if work.splits.Load() == 0 || work.cleanings.Load() == 0 {
+					t.Error("no file was split, or none was cleaned")
+				}
 			})
 		}
 	}

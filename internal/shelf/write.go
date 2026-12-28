@@ -76,6 +76,7 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 			continue
 		}
 		written, number, err := s.changeIn(target, prepare)
+		hasWork := target.hasGrown(s.settings.Limits)
 		target.gate.Unlock()
 		if err != nil && !s.isCurrent(target) {
 			continue // The file was closed meanwhile.
@@ -88,6 +89,9 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 		}
 		if err != nil {
 			return record.Record{}, false, fmt.Errorf("changing document %s: %w", id, attempt.explain(s, target, id, err))
+		}
+		if hasWork {
+			s.announceWork()
 		}
 		return written, written.Kind != 0, nil
 	}
@@ -244,6 +248,20 @@ func (s *Shelf) waitFor(number uint64) error {
 		return s.failure
 	}
 	s.proven = target
+	return nil
+}
+
+// flushAll flushes the journal while nobody can write to it. It is called with flushing and writing held.
+func (s *Shelf) flushAll() error {
+	err := s.journal.Flush()
+	if err == nil {
+		err = s.checkFolder()
+	}
+	if err != nil {
+		s.fail(err)
+		return s.failure
+	}
+	s.proven, s.isFlushNeeded = s.next-1, false
 	return nil
 }
 

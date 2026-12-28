@@ -236,8 +236,9 @@ func (f *File) Discard() error {
 
 // Append writes and commits many records at once. After an error, the file can have some of them.
 func (f *File) Append(records ...record.Record) error {
+	var buffer []byte // It is large, and most files never need it again.
 	for len(records) > 0 {
-		encoded, position := f.buffer[:0], f.extent.Length
+		encoded, position := buffer[:0], f.extent.Length
 		var written []record.Stored
 		for len(records) > 0 && len(encoded) < bufferSize {
 			start := len(encoded)
@@ -250,7 +251,7 @@ func (f *File) Append(records ...record.Record) error {
 			written = append(written, record.Stored{Record: head, Position: position + int64(start), Length: int64(len(encoded) - start)})
 			records = records[1:]
 		}
-		f.keepBuffer(encoded)
+		buffer = encoded
 		if err := f.writeAt(encoded, position); err != nil {
 			return err
 		}
@@ -309,6 +310,20 @@ func (f *File) IsOpen() bool {
 func (f *File) Close() error {
 	f.handle.Lock()
 	defer f.handle.Unlock()
+	return f.close()
+}
+
+// TryClose does the same, unless somebody uses the file just now. It reports whether the file is closed.
+func (f *File) TryClose() (closed bool, err error) {
+	if !f.handle.TryLock() {
+		return false, nil
+	}
+	defer f.handle.Unlock()
+	return true, f.close()
+}
+
+// close is called with handle held.
+func (f *File) close() error {
 	f.closed = true
 	if f.file == nil {
 		return nil

@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
 
@@ -51,6 +52,23 @@ func (s *Shelf) DataFiles() []uint64 {
 	}
 	slices.Sort(numbers)
 	return numbers
+}
+
+// ReplacedFiles returns the numbers of the data files that others took the place of, and that are still needed because the journal has their
+// writes.
+func (s *Shelf) ReplacedFiles() []uint64 {
+	s.structure.Lock()
+	defer s.structure.Unlock()
+	return slices.Clone(s.replaced)
+}
+
+// Parts returns the part of each data file that is in use.
+func (s *Shelf) Parts() map[uint64]part.Part {
+	parts := map[uint64]part.Part{}
+	for _, one := range s.members.Load().sorted {
+		parts[one.file.Header().Number] = one.part
+	}
+	return parts
 }
 
 // DamagedFiles returns the numbers of the data files that others follow.

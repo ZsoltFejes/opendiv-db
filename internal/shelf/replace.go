@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
@@ -79,51 +80,98 @@ func (s *Shelf) removeFiles(name func(number uint64) string, numbers []uint64) e
 	return nil
 }
 
-// replace writes new data files that take the place of one. It is called with structure and the gate of the file held. After an error,
-// the file is still in use.
-func (s *Shelf) replace(old *member, wanted []successor) error {
+// replace writes new data files that take the place of one, and returns them. It is called with structure and the gate of the file held.
+// After an error, the file is still in use.
+func (s *Shelf) replace(old *member, wanted []successor) (created []*member, err error) {
+	// Others can have put another collection in the place of this one.
+	if err := s.checkFolder(); err != nil {
+		return nil, err
+	}
 	// If the new files are left over after a power failure, their writes must not look as if they had been lost.
 	if err := s.Flush(); err != nil {
-		return err
+		return nil, err
 	}
-	created := make([]*member, 0, len(wanted))
 	for _, one := range wanted {
 		added, err := s.createMember(one)
 		if err != nil {
-			return errors.Join(err, s.removeMembers(created))
+			return nil, errors.Join(err, s.removeMembers(created))
 		}
 		created = append(created, added)
 	}
 	// The journal must never name a file that can still get lost.
 	if err := s.flushFolder(); err != nil {
-		return errors.Join(err, s.removeMembers(created))
+		return nil, errors.Join(err, s.removeMembers(created))
 	}
-	number, isRemovable, err := s.logReplacement(old, created)
+	replaced := old.file.Header().Number
+	isRemovable, err := s.exchange(old, created)
 	if isRemovable {
-		return errors.Join(err, s.removeMembers(created))
-	}
-	if err == nil {
-		err = s.waitFor(number)
+		return nil, errors.Join(err, s.removeMembers(created))
 	}
 	if err != nil {
 		// The replacement can be on the drive, and then the next program needs the files.
-		return errors.Join(err, closeMembers(created))
+		return nil, errors.Join(err, closeMembers(created))
 	}
-	s.writing.Lock()
-	s.exchange(old, created)
-	s.writing.Unlock()
-	// Nothing depends on this file any more. The journal has what was not flushed.
-	_ = old.file.Close()
-	return nil
+	if !slices.Contains(created[0].damaged, replaced) {
+		s.replaced = append(s.replaced, replaced)
+	}
+	s.unused = append(s.unused, old.file)
+	s.closeUnused()
+	return created, nil
 }
 
-// logReplacement writes the replacement into the journal. If it returns an error and the journal is as before, the new files can be
-// removed.
-func (s *Shelf) logReplacement(old *member, created []*member) (number uint64, isRemovable bool, err error) {
+// closeUnused closes the replaced files that nobody reads any more. It waits for nobody, because reading can take as long as the reader
+// wants. It is called with structure held.
+func (s *Shelf) closeUnused() {
+	s.unused = slices.DeleteFunc(s.unused, func(file *datafile.File) bool {
+		closed, _ := file.TryClose() // Everything that is needed was flushed, so an error means nothing.
+		return closed
+	})
+}
+
+// sortOut finds out what the data files are for that are in the folder but not in use. The records of the journal say which of them were
+// replaced since it started, and nobody needs those that are left over.
+func sortOut(found []uint64, inUse []journal.FileInfo, records []record.Record) (replaced, leftover []uint64, err error) {
+	isNeeded, isReplaced := make(map[uint64]bool), make(map[uint64]bool)
+	for _, info := range inUse {
+		isNeeded[info.Number] = true
+		for _, number := range info.Damaged {
+			isNeeded[number] = true
+		}
+	}
+	for _, r := range records {
+		if r.Kind != record.Replaced {
+			continue
+		}
+		replacement, err := journal.ReplacementOf(r)
+		if err != nil {
+			return nil, nil, err
+		}
+		isReplaced[replacement.Old] = true
+	}
+	for _, number := range found {
+		switch {
+		case isNeeded[number]:
+		case isReplaced[number]:
+			replaced = append(replaced, number)
+		default:
+			leftover = append(leftover, number)
+		}
+	}
+	return replaced, leftover, nil
+}
+
+// exchange writes the replacement into the journal and lets the new files take the place of the old one. If it returns an error and the
+// journal is as before, the new files can be removed.
+//
+// Nobody writes until the replacement is on the drive. Only the journal has it, so if it got lost, a later write in another data file must
+// show that it was there.
+func (s *Shelf) exchange(old *member, created []*member) (isRemovable bool, err error) {
+	s.flushing.Lock()
+	defer s.flushing.Unlock()
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	if err := s.refusal(); err != nil {
-		return 0, true, err
+		return true, err
 	}
 	replacement := journal.Replacement{Old: old.file.Header().Number}
 	for _, one := range created {
@@ -131,8 +179,14 @@ func (s *Shelf) logReplacement(old *member, created []*member) (number uint64, i
 		one.last = s.next - 1
 		replacement.New = append(replacement.New, one.info())
 	}
-	err = s.log(journal.ReplacementRecord(s.next, replacement))
-	return s.next - 1, err != nil && s.failure == nil, err
+	if err := s.log(journal.ReplacementRecord(s.next, replacement)); err != nil {
+		return s.failure == nil, err
+	}
+	if err := s.flushAll(); err != nil {
+		return false, err
+	}
+	s.use(old, created)
+	return false, nil
 }
 
 func closeMembers(files []*member) error {
@@ -143,8 +197,8 @@ func closeMembers(files []*member) error {
 	return errors.Join(problems...)
 }
 
-// exchange lets other data files take the place of one. It is called with writing held.
-func (s *Shelf) exchange(old *member, successors []*member) {
+// use lets other data files take the place of one in memory. It is called with writing held.
+func (s *Shelf) use(old *member, successors []*member) {
 	files := make([]*member, 0, len(s.members.Load().sorted)+len(successors)-1)
 	for _, one := range s.members.Load().sorted {
 		if one != old {

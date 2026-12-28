@@ -26,6 +26,11 @@ type member struct {
 	// guarded by Shelf.writing.
 	flushed datafile.Extent
 	last    uint64
+
+	// lookedAt is how far the file went when Maintain looked at it last. isUnfinished is true if it could not do what was necessary
+	// then. Both are guarded by gate.
+	lookedAt     datafile.Extent
+	isUnfinished bool
 }
 
 func (m *member) info() journal.FileInfo {

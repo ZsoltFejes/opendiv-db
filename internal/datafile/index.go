@@ -84,12 +84,23 @@ func (f *File) Usage() (usage Usage, loaded bool) {
 	if f.index == nil {
 		return Usage{}, false
 	}
+	return f.usage(f.index), true
+}
+
+// Measure returns what the file has, and loads its index if necessary.
+func (f *File) Measure() (usage Usage, err error) {
+	err = f.withIndex(func(index *index) { usage = f.usage(index) })
+	return usage, err
+}
+
+// usage is called with content held.
+func (f *File) usage(index *index) Usage {
 	return Usage{
-		Documents:    f.index.documents,
-		CurrentBytes: f.index.currentBytes,
-		OldBytes:     f.extent.Length - record.HeaderSize - f.index.currentBytes,
-		Memory:       f.index.memory,
-	}, true
+		Documents:    index.documents,
+		CurrentBytes: index.currentBytes,
+		OldBytes:     f.extent.Length - record.HeaderSize - index.currentBytes,
+		Memory:       index.memory,
+	}
 }
 
 // Drop frees the memory of the index. It is loaded again when it is needed.
@@ -265,11 +276,18 @@ type namedEntry struct {
 // damaged document comes with record.ErrBodyDamaged and its ID. Each ends with the first error that visit returns. Writing goes on
 // meanwhile, so visit sees the documents as they were at the beginning.
 func (f *File) Each(visit func(stored record.Stored, err error) error) error {
+	return f.EachOf(func(string) bool { return true }, visit)
+}
+
+// EachOf does the same for the documents whose IDs are wanted.
+func (f *File) EachOf(isWanted func(id string) bool, visit func(stored record.Stored, err error) error) error {
 	var entries []namedEntry
 	if err := f.withIndex(func(index *index) {
 		entries = make([]namedEntry, 0, len(index.entries))
 		for id, entry := range maps.All(index.entries) {
-			entries = append(entries, namedEntry{entry, id})
+			if isWanted(id) {
+				entries = append(entries, namedEntry{entry, id})
+			}
 		}
 	}); err != nil {
 		return err

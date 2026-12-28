@@ -6,6 +6,9 @@ import (
 	"encoding/binary"
 )
 
+// MaxDepth is the depth of a part that has only one hash.
+const MaxDepth = 64
+
 // Hash returns the first 8 bytes of the SHA-256 hash of an ID as a number.
 func Hash(id string) uint64 {
 	hash := sha256.Sum256([]byte(id))
@@ -23,7 +26,7 @@ func (p Part) Covers(hash uint64) bool {
 	return hash>>(64-p.Depth) == p.Prefix
 }
 
-// Halves divides the part by the next bit. It must not be called for a depth of 64.
+// Halves divides the part by the next bit. It must not be called for MaxDepth.
 func (p Part) Halves() (first, second Part) {
 	return Part{Depth: p.Depth + 1, Prefix: p.Prefix * 2}, Part{Depth: p.Depth + 1, Prefix: p.Prefix*2 + 1}
 }

@@ -1,10 +1,13 @@
 package shelf_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
@@ -363,5 +367,496 @@ func TestRecoveryReadsOnlyTheEndOfDataFiles(t *testing.T) {
 	}
 	if got := contents(t, s); len(got) != 101 {
 		t.Errorf("the collection has %d documents, want 101", len(got))
+	}
+}
+
+// Only the journal has a replacement. If a later write into another data file could be confirmed without saying that the replacement was
+// on the drive, the journal could be cut before both, and nothing would show that they are missing.
+func TestLaterWritesKnowOfTheReplacement(t *testing.T) {
+	d, created := manyFiles(t, 1, func(uint64) []record.Record { return nil })
+	check(t, created.Close())
+	hook := &flushHook{Disk: d}
+	s := open(t, hook, plain())
+	check(t, s.Flush())
+	journalPath := files(t, d, ".journal")[0]
+	before := len(d.Content(journalPath))
+	id := idsIn(part.Part{Depth: 5, Prefix: 1}, 1)[0] // The first of the 32 files is replaced.
+	written := make(chan error, 1)
+	hook.before = func(path string) error {
+		if path != journalPath {
+			return nil
+		}
+		hook.before = nil
+		isDone := make(chan struct{})
+		go func() {
+			_, err := s.Write(id, []byte("confirmed"))
+			close(isDone)
+			written <- err
+		}()
+		select {
+		case <-isDone:
+		case <-time.After(50 * time.Millisecond): // time to do it wrong
+		}
+		return nil
+	}
+	check(t, s.Follow()())
+	check(t, <-written)
+	check(t, s.Flush())
+	d.Restart()
+	d.SetContent(journalPath, d.Content(journalPath)[:before])
+	s, err := shelf.Open(d, folder, plain())
+	if err != nil {
+		if !errors.Is(err, shelf.ErrUnavailable) {
+			t.Errorf("Open returned %v, want ErrUnavailable", err)
+		}
+		return
+	}
+	if got := state(t, s, id); got != "confirmed" {
+		t.Errorf("the confirmed document is %s", got)
+	}
+}
+
+// A program can end when it has started a new journal and not removed the old one yet. Recovery makes one of both, so it still needs a file
+// that was replaced during the old one.
+func TestReplacedFileStaysWithEarlierJournal(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, splitting())
+	want := map[string]string{}
+	for number := range 5 {
+		write(t, s, fmt.Sprint(number), "1")
+		want[fmt.Sprint(number)] = "1"
+	}
+	maintain(t, s)
+	check(t, s.Close())
+	earlier := files(t, d, ".journal")[0]
+	content := d.Content(earlier)
+	startJournal(t, d)
+	d.SetContent(earlier, content)
+	s = open(t, d, splitting())
+	expect(t, s, want)
+	left := files(t, d, "0000000001.data")
+	if len(s.Parts()) != 2 || !slices.Equal(s.ReplacedFiles(), []uint64{1}) || len(left) != 1 || len(files(t, d, ".damaged")) > 0 {
+		t.Errorf("the files %v are used, %v are kept, and there are %v", s.Parts(), s.ReplacedFiles(), files(t, d, ""))
+	}
+}
+
+// afterReplacements returns a killed collection whose first data file was split, and then one of the new files was cleaned. Most of its
+// writes are in no current data file, because newer ones or deletions followed them.
+func afterReplacements(t testing.TB, d *simulated.Disk) (s *shelf.Shelf, want map[string]string) {
+	t.Helper()
+	first, second := part.Part{}.Halves()
+	ids := append(idsIn(first, 3), idsIn(second, 3)...)
+	s = open(t, d, plain())
+	want = map[string]string{}
+	for _, id := range ids {
+		write(t, s, id, "1")
+		write(t, s, id, "2")
+		want[id] = "2"
+	}
+	check(t, s.Delete(ids[5]))
+	want[ids[5]] = "missing"
+	check(t, s.Close())
+	s = open(t, d, shelf.Settings{Keys: plain().Keys, Limits: shelf.Limits{Documents: 4, Bytes: 1 << 20, OldBytes: 100}})
+	if maintain(t, s); len(s.Parts()) != 2 {
+		t.Fatalf("there are the files %v, want 2", s.Parts())
+	}
+	for number := range 5 {
+		write(t, s, ids[1], fmt.Sprint("later ", number))
+	}
+	want[ids[1]] = "later 4"
+	check(t, s.Delete(ids[2]))
+	want[ids[2]] = "missing"
+	if gone := maintain(t, s); len(gone) != 1 || len(s.Parts()) != 2 {
+		t.Fatalf("the files %v were replaced, and there are %v, want one that was cleaned", gone, s.Parts())
+	}
+	write(t, s, ids[3], "last")
+	want[ids[3]] = "last"
+	check(t, s.Flush())
+	return s, want
+}
+
+// interruptedAfterReplacements interrupts recovery at each operation, once or twice in a row.
+func interruptedAfterReplacements(
+	t *testing.T, rounds int, isTwice bool, visit func(t *testing.T, d *simulated.Disk, s *shelf.Shelf, want map[string]string),
+) {
+	t.Parallel()
+	_, want := afterReplacements(t, newDisk(t))
+	interruptions(t, rounds, isTwice, func() *simulated.Disk {
+		d := newDisk(t)
+		afterReplacements(t, d)
+		d.Restart()
+		return d
+	}, func(t *testing.T, d *simulated.Disk, _ bool) { visit(t, d, open(t, d, plain()), want) })
+}
+
+// The list of an interrupted recovery has the new files already. If the replacement put them in again, their writes would be appended
+// twice.
+func TestReplacingTwiceChangesNothing(t *testing.T) {
+	interruptedAfterReplacements(t, 1, true, func(t *testing.T, d *simulated.Disk, s *shelf.Shelf, want map[string]string) {
+		expectStates(t, s, want)
+		if len(s.DataFiles()) != 2 || len(s.DamagedFiles()) > 0 {
+			t.Fatalf("the data files are %v, and %v are damaged", s.DataFiles(), s.DamagedFiles())
+		}
+		check(t, s.Close())
+		list, _ := lastList(t, d)
+		expectParts(t, list)
+	})
+}
+
+func TestInterruptedRecoveryKeepsReplacements(t *testing.T) {
+	interruptedAfterReplacements(t, 5, false, func(t *testing.T, d *simulated.Disk, s *shelf.Shelf, want map[string]string) {
+		expectStates(t, s, want)
+		if replaced := s.ReplacedFiles(); len(replaced) != 2 {
+			t.Fatalf("the replaced files are %v, want both that the journal needs", replaced)
+		}
+	})
+}
+
+// A split is interrupted, and the file that it should have replaced is gone. The new files can have what is missing.
+func TestLeftoversStayWhileSomethingIsDamaged(t *testing.T) {
+	leftovers := 0
+	for operation, isComplete := 0, false; !isComplete; operation++ {
+		for _, isDamaged := range []bool{false, true} {
+			d := newDisk(t)
+			s := open(t, d, splitting())
+			for number := range 5 {
+				write(t, s, fmt.Sprint(number), "1")
+			}
+			d.StopAfter(operation)
+			isComplete = s.Maintain() == nil
+			d.Restart()
+			isSplit := isComplete || len(s.Parts()) == 2
+			before := allFiles(t, d)
+			left := slices.DeleteFunc(files(t, d, ".data"), func(path string) bool { return path == folder+"/0000000001.data" })
+			if isDamaged {
+				d.SetContent(folder+"/0000000001.data", nil)
+			}
+			s = open(t, d, plain())
+			if isSplit || len(s.Parts()) == 2 {
+				continue
+			}
+			for _, path := range left {
+				leftovers++
+				if d.Content(path) != nil && !slices.Contains(s.DataFiles(), numberOf(t, path)) {
+					t.Fatalf("stopped at operation %d, %s is still there", operation, path)
+				}
+				if set := d.Content(path + ".damaged"); isDamaged && string(set) != before[path] || !isDamaged && set != nil {
+					t.Fatalf("stopped at operation %d with damage %t, %s was set aside with %d of %d bytes, want that only after damage",
+						operation, isDamaged, path, len(set), len(before[path]))
+				}
+			}
+		}
+	}
+	if leftovers == 0 {
+		t.Error("nothing was ever left over")
+	}
+}
+
+func numberOf(t testing.TB, path string) (number uint64) {
+	t.Helper()
+	_, err := fmt.Sscanf(path, folder+"/%d", &number)
+	check(t, err)
+	return number
+}
+
+// The journal has the only other copies of replaced versions and deletions, so the replaced files must stay as long as it is there. That
+// is also true after other programs used the collection.
+func TestDamagedJournalAfterSplit(t *testing.T) {
+	t.Parallel()
+	recovered := func(t *testing.T, d *simulated.Disk) { open(t, d, plain()); d.Restart() }
+	closed := func(t *testing.T, d *simulated.Disk) { check(t, open(t, d, plain()).Close()) }
+	for name, end := range map[string]func(t *testing.T, d *simulated.Disk, s *shelf.Shelf){
+		"killed":                    func(_ *testing.T, d *simulated.Disk, _ *shelf.Shelf) { d.Restart() },
+		"killed, recovered, closed": func(t *testing.T, d *simulated.Disk, _ *shelf.Shelf) { d.Restart(); recovered(t, d); closed(t, d) },
+		"closed":                    func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.Close()) },
+		"closed, used, killed": func(t *testing.T, d *simulated.Disk, s *shelf.Shelf) {
+			check(t, s.Close())
+			open(t, d, plain())
+			d.Restart()
+		},
+		"no power, recovered, killed": func(t *testing.T, d *simulated.Disk, _ *shelf.Shelf) { d.FailPower(); recovered(t, d) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			seeds := uint64(1)
+			if strings.HasPrefix(name, "no power") {
+				seeds = 2 // The journal is flushed, so only the ends of the data files differ.
+			}
+			for seed := range seeds {
+				d := diskOf(t, seed)
+				s, want := afterReplacements(t, d)
+				end(t, d, s)
+				path := files(t, d, ".journal")[0]
+				before := allFiles(t, d)
+				var previous journalSeen
+				opened := 0
+				for place := range len(before[path]) {
+					changed := []byte(before[path])
+					changed[place] ^= 1 << (place % 8)
+					seen := seeJournal(t, d, plain().Keys, path, string(changed))
+					if reflect.DeepEqual(seen, previous) {
+						continue // Open cannot tell it from the one before.
+					}
+					previous = seen
+					opened++
+					restoreFiles(t, d, before)
+					d.SetContent(path, changed)
+					for range 2 {
+						s, err := shelf.Open(d, folder, plain())
+						if err != nil {
+							t.Fatalf("seed %d: with byte %d of %d changed, Open returned %v", seed, place, len(changed), err)
+						}
+						expectStates(t, s, want)
+						if t.Failed() {
+							t.Fatalf("seed %d: with byte %d of %d changed", seed, place, len(changed))
+						}
+						d.Restart()
+					}
+				}
+				if opened < 20 {
+					t.Errorf("the collection was opened only for %d places", opened)
+				}
+			}
+		})
+	}
+}
+
+// damageBody changes a byte in the content of a document that is not encrypted.
+func damageBody(t testing.TB, d *simulated.Disk, path, data string) {
+	t.Helper()
+	content := d.Content(path)
+	place := bytes.LastIndex(content, []byte(data))
+	if place < 0 {
+		t.Fatalf("%s does not have %q", path, data)
+	}
+	content[place]++
+	d.SetContent(path, content)
+}
+
+// Whoever leaves out the unreadable document makes it look as if it had been deleted.
+func TestCleaningKeepsUnreadableDocuments(t *testing.T) {
+	for name, settings := range map[string]shelf.Settings{"cleaned": cleaning(), "split": splitting()} {
+		t.Run(name, func(t *testing.T) {
+			d := newDisk(t)
+			s := open(t, d, settings)
+			write(t, s, "apple", "some text")
+			want := map[string]string{"apple": "unreadable"}
+			for number := range 8 {
+				id := fmt.Sprint("pear ", number)
+				if name == "cleaned" {
+					id = "pear"
+				}
+				write(t, s, id, fmt.Sprint(number))
+				want[id] = fmt.Sprint(number)
+			}
+			damageBody(t, d, files(t, d, ".data")[0], "some text")
+			expectStates(t, s, want)
+			if gone := maintain(t, s); len(gone) != 1 {
+				t.Fatalf("the files %v were replaced, want one", gone)
+			}
+			expectStates(t, s, want)
+			d.Restart()
+			s = open(t, d, settings)
+			expectStates(t, s, want)
+			check(t, s.Close())
+			startJournal(t, d)
+			s = open(t, d, settings)
+			expectStates(t, s, want)
+			// The next replacement knows it only as unreadable.
+			for number := range 8 {
+				write(t, s, "pear", fmt.Sprint(number))
+			}
+			want["pear"] = "7"
+			if maintain(t, s); name == "cleaned" && len(s.ReplacedFiles()) != 1 {
+				t.Errorf("the files %v were replaced, want one", s.ReplacedFiles())
+			}
+			expectStates(t, s, want)
+			write(t, s, "apple", "again")
+			want["apple"] = "again"
+			expectStates(t, s, want)
+			check(t, s.Delete("apple"))
+			want["apple"] = "missing"
+			expectStates(t, s, want)
+		})
+	}
+}
+
+// The head of a record gets damaged after the index was read. Its number is not known then, but its ID is.
+func TestCleaningKeepsDocumentsWithDamagedHead(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, cleaning())
+	write(t, s, "apple", "1")
+	for number := range 8 {
+		write(t, s, "pear", fmt.Sprint(number))
+	}
+	damageRecord(t, d, files(t, d, ".data")[0], 0)
+	want := map[string]string{"apple": "unreadable", "pear": "7", "other": "missing"}
+	for range 2 {
+		if maintain(t, s); len(s.Parts()) != 1 || len(s.ReplacedFiles()) != 1 {
+			t.Fatalf("the files %v were replaced by %v", s.ReplacedFiles(), s.Parts())
+		}
+		expectStates(t, s, want)
+		d.Restart()
+		s = open(t, d, plain())
+	}
+}
+
+// The new file says that a document is unreadable, with the number of the original write, and the journal still has that write. Recovery
+// reads the new file as a whole if it does not know yet that the file is in use.
+func TestUnreadableRecordIsNoOtherWrite(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, cleaning())
+	write(t, s, "pear", "0")
+	write(t, s, "apple", "some text")
+	for number := range 8 {
+		write(t, s, "pear", fmt.Sprint(number))
+	}
+	damageBody(t, d, files(t, d, ".data")[0], "some text")
+	if gone := maintain(t, s); len(gone) != 1 {
+		t.Fatalf("the files %v were replaced, want one", gone)
+	}
+	write(t, s, "plum", "1")
+	d.Restart()
+	path := files(t, d, ".journal")[0]
+	before := allFiles(t, d)
+	for index := range countRecords(d, path) {
+		restoreFiles(t, d, before)
+		damageRecord(t, d, path, index)
+		s, err := shelf.Open(d, folder, plain())
+		const start = 2
+		if index == start+1 { // Now both copies of the write are damaged.
+			if !errors.Is(err, shelf.ErrUnavailable) {
+				t.Errorf("without any copy of a write, Open returned %v, want ErrUnavailable", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("with record %d damaged, Open returned %v", index, err)
+			continue
+		}
+		expectStates(t, s, map[string]string{"apple": "unreadable", "pear": "7", "plum": "1"})
+		d.Restart()
+	}
+}
+
+// A file that follows a damaged one is the only place that knows what was deleted since then.
+func TestCleaningKeepsDeletionsAfterDamage(t *testing.T) {
+	d := damaged(t)
+	s := open(t, d, cleaning())
+	check(t, s.Delete("old"))
+	for number := range 8 {
+		write(t, s, "new", fmt.Sprint(number))
+	}
+	want := map[string]string{"old": "missing", "older": "unreadable", "new": "7", "other": "unreadable"}
+	expectStates(t, s, want)
+	for range 2 {
+		if gone := maintain(t, s); len(gone) != 1 || len(s.Parts()) != 1 {
+			t.Fatalf("the files %v were replaced, and there are %v, want one that was cleaned", gone, s.Parts())
+		}
+		expectStates(t, s, want)
+		check(t, s.Close())
+		startJournal(t, d)
+		s = open(t, d, cleaning())
+		expectStates(t, s, want)
+		for number := range 8 {
+			write(t, s, "new", fmt.Sprint(number))
+		}
+	}
+}
+
+// maintained returns settings with which a shelf does its work after each write that makes some.
+func maintained(t *testing.T, s **shelf.Shelf) shelf.Settings {
+	settings := plain()
+	settings.NeedsWork = func() {
+		if err := (*s).Maintain(); err != nil {
+			t.Error(err)
+		}
+	}
+	return settings
+}
+
+// A few small documents that change often are not worth any work.
+func TestSmallFilesAreNotCleaned(t *testing.T) {
+	d := newDisk(t)
+	var s *shelf.Shelf
+	s = open(t, d, maintained(t, &s))
+	first := s.DataFiles()
+	for number := range 10_000 {
+		write(t, s, fmt.Sprint(number%5), strings.Repeat("x", 100))
+	}
+	if all := s.DataFiles(); !slices.Equal(all, first) || len(s.ReplacedFiles()) > 0 {
+		t.Errorf("the data files are %v, and %v were replaced, want no change", all, s.ReplacedFiles())
+	}
+	for number := range 60 {
+		write(t, s, fmt.Sprint(number%5), strings.Repeat("x", 100<<10))
+	}
+	if all := s.DataFiles(); len(all) != 1 || slices.Equal(all, first) {
+		t.Errorf("with more than 4 MB of old content, the data files are %v, want a new one", all)
+	}
+}
+
+func TestSingleLargeDocumentIsNotSplit(t *testing.T) {
+	d := newDisk(t)
+	var s *shelf.Shelf
+	s = open(t, d, maintained(t, &s))
+	first := s.DataFiles()
+	for number := range 2 {
+		write(t, s, "apple", strings.Repeat(fmt.Sprint(number), 5<<20))
+		if all := s.DataFiles(); !slices.Equal(all, first) {
+			t.Errorf("after write %d, the data files are %v, want %v", number, all, first)
+		}
+	}
+	write(t, s, "pear", "1")
+	write(t, s, "apple", strings.Repeat("2", 5<<20))
+	if len(s.Parts()) < 2 {
+		t.Error("with another document, the file was not split")
+	}
+	expect(t, s, map[string]string{"apple": strings.Repeat("2", 5<<20), "pear": "1"})
+}
+
+// A new file cannot be removed after a failure, and then the collection is closed. Closing leaves nothing to recover, so without a look
+// at the names, the file would stay for ever.
+func TestLeftoverOfClosedCollectionIsRemoved(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, splitting())
+	want := map[string]string{}
+	for number := range 5 {
+		write(t, s, fmt.Sprint(number), "1")
+		want[fmt.Sprint(number)] = "1"
+	}
+	check(t, s.Close())
+	createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "0", Body: []byte("1")})
+	s = open(t, d, plain())
+	expect(t, s, want)
+	if all := files(t, d, ".data"); !slices.Equal(all, []string{folder + "/0000000001.data"}) {
+		t.Errorf("there are the data files %v, want only the first one", all)
+	}
+}
+
+// The replaced file takes the place of what is missing in the journal, so it must be on the drive. If its flush fails, nobody knows what
+// is there, and a later one that succeeds would prove nothing.
+func TestFailedFlushOfReplacedFileRefusesChanges(t *testing.T) {
+	d := newDisk(t)
+	hook := &flushHook{Disk: d}
+	s := open(t, hook, splitting())
+	for number := range 5 {
+		write(t, s, fmt.Sprint(number), "1")
+	}
+	data := files(t, d, ".data")[0]
+	hook.before = func(path string) error {
+		if path == data {
+			return errTest
+		}
+		return nil
+	}
+	if err := s.Maintain(); !errors.Is(err, errTest) {
+		t.Errorf("Maintain returned %v, want the error of the drive", err)
+	}
+	hook.before = nil
+	if _, err := s.Write("1", []byte("2")); !errors.Is(err, shelf.ErrUnavailable) {
+		t.Errorf("Write returned %v, want ErrUnavailable", err)
+	}
+	if all := files(t, d, ".data"); len(all) != 1 {
+		t.Errorf("there are the files %v, want only the first one", all)
 	}
 }

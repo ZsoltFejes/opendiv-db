@@ -99,7 +99,8 @@ func (r *recovery) search(isWhole bool) (isStarted bool, err error) {
 }
 
 // readDataFiles reads data files behind the part that is known to be flushed, or as a whole. Those that are in no list are always read
-// as a whole, because they are removed later. It reports whether there was anything to read.
+// as a whole, because they can show that something is missing. A file that others took the place of is read only while it is in the list:
+// if a write from before that is missing, the state is an earlier one, which has the file. It reports whether there was anything to read.
 func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 	flushed := make(map[uint64]int64)
 	for _, info := range r.state.files {
@@ -110,16 +111,16 @@ func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 			continue
 		}
 		position, isListed := flushed[number]
-		if !isListed || isWhole {
-			position = record.HeaderSize
-		}
-		if from, isRead := r.readFrom[number]; isRead && from <= position {
+		if r.past.replaced[number] && !isListed {
 			continue
 		}
 		// Before a missing write, the journals have everything that the flushed part of the files has.
 		neededFrom := uint64(0)
-		if isWhole {
-			neededFrom = r.state.last + 1
+		if !isListed || isWhole {
+			position, neededFrom = record.HeaderSize, r.state.last+1
+		}
+		if from, isRead := r.readFrom[number]; isRead && from <= position {
+			continue
 		}
 		if err := r.readDataFile(number, position, neededFrom); err != nil {
 			return false, err
@@ -155,6 +156,11 @@ func (r *recovery) readDataFile(number uint64, position int64, neededFrom uint64
 		if !r.past.isPartOf(number) {
 			// It is not known which writes the file should have, but each of them was on the drive before the file was created.
 			r.past.flushed = max(r.past.flushed, one.Number)
+			continue
+		}
+		if one.Kind == record.Unreadable {
+			// It has the number of the write that it stands for, but not its content.
+			r.past.see(one)
 			continue
 		}
 		isKnown, err := r.past.knows(one)
@@ -329,7 +335,7 @@ func (r *recovery) completeFiles() error {
 			if err != nil {
 				return err
 			}
-			s.exchange(one, []*member{follower})
+			s.use(one, []*member{follower})
 			if err := one.file.Close(); err != nil {
 				return fmt.Errorf("closing damaged file: %w", err)
 			}
@@ -370,22 +376,23 @@ func (r *recovery) goOn() error {
 	return nil
 }
 
-// removeLeftovers removes the data files that are in no list. If anything can be missing, they get another name instead.
+// removeLeftovers removes the data files that nobody needs. If anything can be missing, they get another name instead.
 func (r *recovery) removeLeftovers() error {
 	s := r.shelf
-	needed := make(map[uint64]bool)
-	for _, one := range s.members.Load().sorted {
-		needed[one.file.Header().Number] = true
-		for _, number := range one.damaged {
-			needed[number] = true
-		}
+	replaced, leftover, err := sortOut(r.data, s.list(), r.past.between(r.state.start.First-1, r.state.last))
+	if err != nil {
+		return err
 	}
-	for _, number := range r.data {
-		if needed[number] {
-			continue
-		}
+	s.replaced = replaced
+	for _, number := range leftover {
 		_, isRead := r.readFrom[number]
-		if isRead && !r.unreadable[number] && !r.isDamaged {
+		size, err := r.sizeOf(datafile.Name(number))
+		if err != nil {
+			return err
+		}
+		// A file without a complete header has no records. A program that ends while it creates one leaves that.
+		isEmpty := size < record.HeaderSize
+		if (isEmpty || isRead && !r.unreadable[number]) && !r.isDamaged {
 			if err := s.removeFiles(datafile.Name, []uint64{number}); err != nil {
 				return err
 			}

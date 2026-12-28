@@ -1,0 +1,164 @@
+package shelf
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+)
+
+// copySize is about how much is copied to a new data file at once. A larger document is copied alone.
+const copySize = 1 << 20
+
+// Limits say when data files are split and cleaned. A value of 0 stands for the default.
+type Limits struct {
+	// Documents and Bytes are the most that a data file has before it is split. Old content does not count.
+	Documents int
+	Bytes     int64
+	// OldBytes is the least old content for which a data file is cleaned.
+	OldBytes int64
+}
+
+func (l Limits) orDefaults() Limits {
+	return Limits{
+		Documents: cmp.Or(l.Documents, 5000),
+		Bytes:     cmp.Or(l.Bytes, 4<<20),
+		OldBytes:  cmp.Or(l.OldBytes, 4<<20),
+	}
+}
+
+// hasGrown reports whether so much was added to the file since the last look that it can need work. It is called with the gate of the file
+// held, and is fast enough for each write, because it does not need the index.
+func (m *member) hasGrown(limits Limits) bool {
+	extent := m.file.Extent()
+	return extent.Records-m.lookedAt.Records > limits.Documents || extent.Length-m.lookedAt.Length > limits.Bytes
+}
+
+// divide returns the parts of the data files that must take the place of a file. There are none if it can stay.
+func (l Limits) divide(divided part.Part, usage datafile.Usage) []part.Part {
+	isLarge := usage.Documents > l.Documents || usage.CurrentBytes > l.Bytes
+	switch {
+	case isLarge && usage.Documents >= 2 && divided.Depth < part.MaxDepth:
+		first, second := divided.Halves()
+		return []part.Part{first, second}
+	case usage.OldBytes >= l.OldBytes && usage.OldBytes > usage.CurrentBytes:
+		return []part.Part{divided}
+	}
+	return nil
+}
+
+// Maintain does one round of work: it looks at the data files that grew, and splits or cleans those that need it. It goes on with the
+// other files after an error. Then it tries the same file again only when that grew once more, or when it is called for another reason. If
+// one round was not enough, it calls Settings.NeedsWork.
+func (s *Shelf) Maintain() error {
+	s.structure.Lock()
+	s.closeUnused()
+	s.structure.Unlock()
+	var problems []error
+	hasMore := false
+	_, refusal := s.lastWrite()
+	for _, one := range s.members.Load().sorted {
+		if refusal != nil {
+			break
+		}
+		isLarge, err := s.maintain(one)
+		if err != nil {
+			problems = append(problems, fmt.Errorf("maintaining data file %d: %w", one.file.Header().Number, err))
+			_, refusal = s.lastWrite()
+		}
+		hasMore = hasMore || isLarge
+	}
+	if len(problems) == 0 && refusal != nil {
+		return refusal
+	}
+	if hasMore {
+		s.announceWork()
+	}
+	return errors.Join(problems...)
+}
+
+// announceWork is called without any lock.
+func (s *Shelf) announceWork() {
+	if s.settings.NeedsWork != nil {
+		s.settings.NeedsWork()
+	}
+}
+
+// maintain splits or cleans one data file if that is necessary. It reports whether one of the new files needs work too.
+func (s *Shelf) maintain(one *member) (hasMore bool, err error) {
+	s.structure.Lock()
+	defer s.structure.Unlock()
+	one.gate.Lock()
+	defer one.gate.Unlock()
+	if !s.isCurrent(one) || !one.isUnfinished && !one.hasGrown(s.settings.Limits) {
+		return false, nil
+	}
+	one.lookedAt = one.file.Extent()
+	created, err := s.renew(one)
+	one.isUnfinished = err != nil
+	for _, added := range created {
+		hasMore = hasMore || added.hasGrown(s.settings.Limits)
+	}
+	return hasMore, err
+}
+
+// renew puts new data files in the place of one that is too large, has too much old content, or is damaged. It returns the new files. It is
+// called with structure and the gate of the file held.
+func (s *Shelf) renew(one *member) (created []*member, err error) {
+	usage, err := one.file.Measure()
+	if isFileDamage(err) {
+		return s.startFollower(one)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var wanted []successor
+	for _, half := range s.settings.Limits.divide(one.part, usage) {
+		wanted = append(wanted, successor{part: half, damaged: one.damaged, fill: copyOf(one.file, half)})
+	}
+	if len(wanted) == 0 {
+		return nil, nil
+	}
+	// From now on, the file is there for what the journal can lose, so all of it must be on the drive. After a failed flush, nobody knows
+	// that, and another one proves nothing.
+	if err := one.file.Flush(); err != nil {
+		s.writing.Lock()
+		defer s.writing.Unlock()
+		s.fail(err)
+		return nil, s.failure
+	}
+	return s.replace(one, wanted)
+}
+
+// copyOf returns a function that copies the last record of each document of a part to another file.
+func copyOf(source *datafile.File, wanted part.Part) func(target *datafile.File) error {
+	return func(target *datafile.File) error {
+		var waiting []record.Record
+		size := 0
+		isWanted := func(id string) bool { return wanted.Covers(part.Hash(id)) }
+		err := source.EachOf(isWanted, func(stored record.Stored, err error) error {
+			if errors.Is(err, record.ErrBodyDamaged) {
+				if stored.Kind == record.Document {
+					// Without this record, the document would look as if it had been deleted.
+					stored.Kind = record.Unreadable
+				}
+			} else if err != nil {
+				return err
+			}
+			waiting = append(waiting, stored.Record)
+			if size += len(stored.ID) + len(stored.Body); size < copySize {
+				return nil
+			}
+			err = target.Append(waiting...)
+			waiting, size = nil, 0
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		return target.Append(waiting...)
+	}
+}

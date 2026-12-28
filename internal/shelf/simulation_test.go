@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -194,12 +195,60 @@ type world struct {
 	writes int
 	// isAnnounced says that there was a notice for the last write.
 	isAnnounced bool
+	// hasWork says that the shelf asked for Maintain, and work counts what that did.
+	hasWork bool
+	work    *replacements
 }
 
-func newWorld(seed, kind uint64) (*world, error) {
-	w := &world{random: rand.New(rand.NewPCG(seed, kind))}
+// replacements counts the data files that took the place of others while programs ran.
+type replacements struct{ splits, cleanings, followers atomic.Uint64 }
+
+func (r *replacements) String() string {
+	return fmt.Sprintf("files were split %d times, cleaned %d times and followed %d times", r.splits.Load(), r.cleanings.Load(), r.followers.Load())
+}
+
+// expectSome fails the test if data files were not replaced often enough to find mistakes. On a busy computer, the simulation with many
+// writers has less than one split per round.
+func (r *replacements) expectSome(t *testing.T, rounds uint64) {
+	t.Helper()
+	if *onlySeed == 0 && (r.splits.Load() <= rounds/10 || r.cleanings.Load() <= rounds/10) {
+		t.Errorf("in %d rounds, %v", rounds, r)
+	}
+}
+
+// maintain lets the shelf do its work, and counts what that was.
+func (r *replacements) maintain(s *shelf.Shelf) error {
+	before := s.Parts()
+	err := s.Maintain()
+	after, damaged := s.Parts(), s.DamagedFiles()
+	for number, old := range before {
+		if _, isInUse := after[number]; isInUse {
+			continue
+		}
+		isSame := slices.Contains(slices.Collect(maps.Values(after)), old)
+		switch {
+		case slices.Contains(damaged, number):
+			r.followers.Add(1)
+		case isSame:
+			r.cleanings.Add(1)
+		default:
+			r.splits.Add(1)
+		}
+	}
+	return err
+}
+
+// allLimits let the few documents of the simulations fill many data files, or a few, or one.
+var allLimits = []shelf.Limits{
+	{Documents: 4, Bytes: 5000, OldBytes: 300}, {Documents: 4, Bytes: 5000, OldBytes: 300}, {Documents: 9, Bytes: 15_000, OldBytes: 100}, {},
+}
+
+func newWorld(seed, kind uint64, work *replacements) (*world, error) {
+	w := &world{random: rand.New(rand.NewPCG(seed, kind)), work: work}
 	w.disk = simulated.New(w.random)
 	w.settings.Changed = func(string) { w.isAnnounced = true }
+	w.settings.NeedsWork = func() { w.hasWork = true }
+	w.settings.Limits = allLimits[w.random.IntN(len(allLimits))]
 	w.settings.Keys = encryption.Plain{}
 	if w.random.IntN(2) == 0 {
 		keys, err := encryption.NewKeys("only for tests, 26 characters", fmt.Sprint(seed))
@@ -226,8 +275,8 @@ func (w *world) data() string {
 	return fmt.Sprint(w.writes, " ", strings.Repeat("x", size))
 }
 
-// work changes documents until enough was done or nothing can be changed any more. It returns only errors that must not happen.
-func (w *world) work(s *shelf.Shelf, changes int) error {
+// use changes documents until enough was done or nothing can be changed any more. It returns only errors that must not happen.
+func (w *world) use(s *shelf.Shelf, changes int) error {
 	for range changes {
 		if w.random.IntN(8) == 0 {
 			if err := s.Flush(); err != nil {
@@ -243,6 +292,17 @@ func (w *world) work(s *shelf.Shelf, changes int) error {
 		w.history.observe(s)
 		if err != nil || isStopped {
 			return err
+		}
+		if w.hasWork && w.random.IntN(2) == 0 || w.random.IntN(40) == 0 {
+			w.hasWork = false
+			err := w.work.maintain(s)
+			w.history.observe(s)
+			if errors.Is(err, shelf.ErrUnavailable) {
+				return w.checkEnd(s, err)
+			}
+			if err != nil && !isExpected(err) {
+				return fmt.Errorf("Maintain returned %w", err)
+			}
 		}
 		if w.random.IntN(8) == 0 {
 			if err := w.read(s); err != nil {
@@ -338,6 +398,7 @@ func (w *world) interrupt(isPowerFailure bool) {
 
 // crashes counts what happened in all rounds of a simulation.
 type crashes struct {
+	replacements
 	kills, powerFailures, interruptedOpens, fullDrives, closes atomic.Uint64
 	// unconfirmedLost counts writes that were not on the drive when the power failed, unfinished those that counted although the
 	// program was stopped before they returned. The others counted although they returned an error, because the flush after them
@@ -349,9 +410,9 @@ func (c *crashes) String() string {
 	return fmt.Sprintf("%d kills, %d power failures, %d interrupted opens on top, %d of them because of a full drive, %d times closed; "+
 		"unconfirmed writes were lost %d times, unfinished ones counted %d times; "+
 		"a write whose flush failed counted %d times; a failed write that could not be taken back counted %d times after a power "+
-		"failure and %d times without one",
+		"failure and %d times without one; %v",
 		c.kills.Load(), c.powerFailures.Load(), c.interruptedOpens.Load(), c.fullDrives.Load(), c.closes.Load(),
-		c.unconfirmedLost.Load(), c.unfinished.Load(), c.afterFailedFlush.Load(), c.failedAndPowerFailure.Load(), c.failedAndKill.Load())
+		c.unconfirmedLost.Load(), c.unfinished.Load(), c.afterFailedFlush.Load(), c.failedAndPowerFailure.Load(), c.failedAndKill.Load(), &c.replacements)
 }
 
 // open opens the collection. Before that works, it can be interrupted several times.
@@ -389,7 +450,7 @@ func TestCrashes(t *testing.T) {
 	t.Parallel()
 	var count crashes
 	rounds := simulate(t, func(seed uint64) error {
-		w, err := newWorld(seed, 1)
+		w, err := newWorld(seed, 1, &count.replacements)
 		if err != nil {
 			return err
 		}
@@ -410,7 +471,7 @@ func TestCrashes(t *testing.T) {
 			if w.random.IntN(6) == 0 {
 				w.limitSpace(w.random.IntN(50_000))
 			}
-			if err := w.work(s, w.random.IntN(150)); err != nil {
+			if err := w.use(s, w.random.IntN(150)); err != nil {
 				return err
 			}
 			if w.random.IntN(3) == 0 {
@@ -433,6 +494,7 @@ func TestCrashes(t *testing.T) {
 		return nil
 	})
 	t.Logf("RESULT crashes: %d rounds, %v", rounds, &count)
+	count.expectSome(t, rounds)
 }
 
 // add counts what a crash did to the last writes.
@@ -459,7 +521,7 @@ func (w *world) checkFiles(s *shelf.Shelf, damaged ...string) error {
 		return err
 	}
 	needed := map[string]bool{}
-	for _, number := range s.DataFiles() {
+	for _, number := range append(s.DataFiles(), s.ReplacedFiles()...) {
 		needed[datafile.Name(number)] = true
 	}
 	journals := 0

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -77,8 +78,9 @@ func (w *writers) fail(err error) {
 	}
 }
 
-// use lets all writers work until the program is stopped or each has written enough. One more flushes meanwhile.
-func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64) {
+// use lets all writers work until the program is stopped or each has written enough. One more flushes meanwhile, and one lets the shelf
+// split and clean its files.
+func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *replacements) {
 	var group sync.WaitGroup
 	for user := range writerCount {
 		group.Go(func() {
@@ -114,6 +116,17 @@ func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64) {
 			w.confirm(count)
 		}
 	})
+	group.Go(func() {
+		for range 40 {
+			if err := work.maintain(s); err != nil {
+				if !isExpected(err) {
+					w.fail(fmt.Errorf("Maintain returned %w", err))
+				}
+				return
+			}
+			runtime.Gosched()
+		}
+	})
 	group.Wait()
 }
 
@@ -143,7 +156,7 @@ func TestCrashesWithManyWriters(t *testing.T) {
 	t.Parallel()
 	var count crashes
 	rounds := simulate(t, func(seed uint64) error {
-		w, err := newWorld(seed, 3)
+		w, err := newWorld(seed, 3, &count.replacements)
 		if err != nil {
 			return err
 		}
@@ -151,6 +164,7 @@ func TestCrashesWithManyWriters(t *testing.T) {
 		var users *writers
 		w.settings.FlushWrites = true
 		w.settings.Changed = func(id string) { users.announce(id) }
+		w.settings.NeedsWork = nil
 		isPowerFailure := false
 		for phase := range 5 {
 			users = &writers{attempts: map[string]int{}}
@@ -159,7 +173,7 @@ func TestCrashesWithManyWriters(t *testing.T) {
 				return err
 			}
 			w.disk.StopAfter(w.random.IntN(500))
-			users.use(s, state, seed+uint64(phase))
+			users.use(s, state, seed+uint64(phase), w.work)
 			if users.problem != nil {
 				return users.problem
 			}
@@ -199,6 +213,7 @@ func TestCrashesWithManyWriters(t *testing.T) {
 		return nil
 	})
 	t.Logf("RESULT many writers: %d rounds, %v", rounds, &count)
+	count.expectSome(t, rounds)
 }
 
 func readCounters(s *shelf.Shelf) (map[string]int, error) {

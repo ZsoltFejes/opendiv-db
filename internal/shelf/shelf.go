@@ -46,10 +46,13 @@ type Settings struct {
 	Keys record.Keys
 	// FlushWrites makes every change wait until it is on the drive.
 	FlushWrites bool
+	Limits      Limits
 	// Changed is called after each change, in the order of the changes, and must not use the Shelf. It can be nil.
 	Changed func(id string)
 	// NeedsFlush is called for the first change since the last flush, and must not use the Shelf. It can be nil.
 	NeedsFlush func()
+	// NeedsWork is called when Maintain has something to do, while the caller holds no lock of the Shelf. It can be nil.
+	NeedsWork func()
 }
 
 // Shelf is an open collection. It is safe for concurrent use. It starts no goroutines.
@@ -85,13 +88,19 @@ type Shelf struct {
 	// failure is the reason why nothing can be changed any more, or nil.
 	failure error
 
-	// highest is the highest number that a file ever had. It is guarded by structure.
+	// highest is the highest number that a file ever had. It is guarded by structure, like everything below.
 	highest uint64
+	// replaced are the data files that others took the place of since the journal started. Apart from the journal, only they have the
+	// versions and deletions that were not copied, so they must stay as long as the journal.
+	replaced []uint64
+	// unused are those of them that somebody was still reading when they were replaced. They are closed later.
+	unused []*datafile.File
 }
 
 // Open opens the collection in a folder, and creates both if necessary. It returns ErrUnavailable together with the reason if that is
 // not possible.
 func Open(d disk.Disk, folder string, settings Settings) (*Shelf, error) {
+	settings.Limits = settings.Limits.orDefaults()
 	s := &Shelf{disk: d, folder: folder, settings: settings}
 	if err := s.open(); err != nil {
 		return nil, errors.Join(fmt.Errorf("%w: %w", ErrUnavailable, err), s.release())
@@ -122,7 +131,7 @@ func (s *Shelf) open() error {
 	if err != nil {
 		return err
 	}
-	if isOpen, err := s.openEnded(journals); err != nil || isOpen {
+	if isOpen, err := s.openEnded(found, journals); err != nil || isOpen {
 		return err
 	}
 	return s.recover(found, journals)
@@ -212,8 +221,8 @@ func (s *Shelf) readJournals(numbers []uint64) ([]journal.Content, error) {
 }
 
 // openEnded opens a collection that was closed. It changes nothing, and reads no data file. It reports false if the files are not as
-// Close left them.
-func (s *Shelf) openEnded(journals []journal.Content) (isOpen bool, err error) {
+// Close left them, or if there are others that nobody needs.
+func (s *Shelf) openEnded(found foundFiles, journals []journal.Content) (isOpen bool, err error) {
 	// Close writes a list, and then that everything was flushed.
 	if len(journals) != 1 || !journals[0].Closed {
 		return false, nil
@@ -224,6 +233,10 @@ func (s *Shelf) openEnded(journals []journal.Content) (isOpen bool, err error) {
 	}
 	files, err := journal.Files(records[len(records)-2])
 	if err != nil {
+		return false, err
+	}
+	replaced, leftover, err := sortOut(found.data, files, records)
+	if err != nil || len(leftover) > 0 {
 		return false, err
 	}
 	opened := make([]*member, 0, len(files))
@@ -242,7 +255,7 @@ func (s *Shelf) openEnded(journals []journal.Content) (isOpen bool, err error) {
 	}
 	s.members.Store(newMembers(opened))
 	s.next, s.isEnded = records[len(records)-1].Number, true
-	s.proven = s.next - 1
+	s.proven, s.replaced = s.next-1, replaced
 	return true, nil
 }
 
@@ -318,6 +331,9 @@ func (s *Shelf) release() error {
 		for _, one := range open.sorted {
 			problems = append(problems, one.file.Close())
 		}
+	}
+	for _, file := range s.unused {
+		problems = append(problems, file.Close())
 	}
 	if s.journal != nil {
 		problems = append(problems, s.journal.Close())

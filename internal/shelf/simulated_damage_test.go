@@ -18,8 +18,9 @@ import (
 
 // damages counts what happened in all rounds of TestDamage.
 type damages struct {
+	replacements
 	noEffect, partly, everything, unreadable, documents, powerFailures, silent atomic.Uint64
-	interruptedBefore, interruptedAfter, compared, returned, again             atomic.Uint64
+	interruptedBefore, interruptedAfter, compared, returned, again, failing    atomic.Uint64
 }
 
 // hit is what damaged one place on the drive.
@@ -41,7 +42,8 @@ func (h hit) bringBack(d *simulated.Disk) {
 	d.SetContent(h.path, h.before)
 }
 
-// anyFile returns a file of the collection with its content. The lock and a file that was just created are empty.
+// anyFile returns a file of the collection with its content. The lock and a file that was just created are empty. There are many data files,
+// so the journal gets half of the damage.
 func (w *world) anyFile() (path string, content []byte, err error) {
 	entries, err := w.disk.Entries(folder)
 	if err != nil {
@@ -52,6 +54,10 @@ func (w *world) anyFile() (path string, content []byte, err error) {
 		if path := folder + "/" + entry.Name; len(w.disk.Content(path)) > 0 {
 			paths = append(paths, path)
 		}
+	}
+	isOther := func(path string) bool { return !strings.HasSuffix(path, journal.Suffix) }
+	if journals := slices.DeleteFunc(slices.Clone(paths), isOther); len(journals) > 0 && w.random.IntN(2) == 0 {
+		paths = journals
 	}
 	path = paths[w.random.IntN(len(paths))]
 	return path, w.disk.Content(path), nil
@@ -163,11 +169,12 @@ func (w *world) damageSecond(dataFiles []uint64) (hit, error) {
 func (w *world) end(s *shelf.Shelf) (last ending, err error) {
 	switch w.random.IntN(3) {
 	case 0:
-		if err := s.Close(); err != nil {
+		if err := s.Close(); err == nil {
+			w.history.confirmed = w.history.done
+			last.isFlushed = true
+		} else if !isExpected(err) {
 			return ending{}, fmt.Errorf("Close returned %w", err)
 		}
-		w.history.confirmed = w.history.done
-		last.isFlushed = true
 	case 1:
 		last = ending{isPowerFailure: true, isFlushed: true}
 	}
@@ -214,14 +221,16 @@ func TestDamage(t *testing.T) {
 	t.Logf("RESULT damage: %d rounds, %d without effect, %d made %d of %d documents unreadable, %d stopped the collection; "+
 		"in %d rounds the power failed at the same time, and then a confirmed write was missing without an error %d times; "+
 		"recovery was interrupted before the damage in %d rounds and after it in %d, of which %d could be compared with one that was not; "+
-		"a file came back %d times, and there was a second damage %d times",
+		"a file came back %d times, and there was a second damage %d times; the drive failed or was full while a program used a "+
+		"damaged file %d times; %v",
 		rounds, count.noEffect.Load(), count.partly.Load(), count.unreadable.Load(), count.documents.Load(), count.everything.Load(),
 		count.powerFailures.Load(), count.silent.Load(), count.interruptedBefore.Load(), count.interruptedAfter.Load(), count.compared.Load(),
-		count.returned.Load(), count.again.Load())
+		count.returned.Load(), count.again.Load(), count.failing.Load(), &count.replacements)
+	count.expectSome(t, rounds)
 }
 
 func damageRound(seed uint64, count *damages) error {
-	w, err := newWorld(seed, 2)
+	w, err := newWorld(seed, 2, &count.replacements)
 	if err != nil {
 		return err
 	}
@@ -237,7 +246,18 @@ func damageRound(seed uint64, count *damages) error {
 		if damage, err = w.damage(); err != nil {
 			return err
 		}
-		if err := w.work(s, w.random.IntN(40)); err != nil {
+		switch w.random.IntN(6) {
+		case 0:
+			w.disk.SetFailures(0.05)
+			count.failing.Add(1)
+		case 1:
+			w.limitSpace(w.random.IntN(10_000))
+			count.failing.Add(1)
+		}
+		err := w.use(s, w.random.IntN(40))
+		w.disk.SetFailures(0)
+		w.disk.SetSpace(-1)
+		if err != nil {
 			return fmt.Errorf("%s in %s: %w", damage.what, damage.path, err)
 		}
 		if last, err = w.end(s); err != nil {
@@ -247,6 +267,8 @@ func damageRound(seed uint64, count *damages) error {
 	} else if damage, last, err = w.damageAfterEnd(s, count); err != nil {
 		return err
 	}
+	// Every write is in a data file too, also the ones that were replaced or deleted later.
+	damage.mustOpen = damage.isByte && damage.isInJournal() && !last.isPowerFailure
 	known, err := w.useDamaged(seed, count, damage, last)
 	if err == nil && known == nil && damage.before != nil {
 		damage.bringBack(w.disk)
@@ -276,7 +298,7 @@ func (w *world) damageAfterEnd(s *shelf.Shelf, count *damages) (damage hit, last
 	if w.random.IntN(2) == 0 {
 		// The damage hits an interrupted write.
 		w.disk.StopAfter(w.random.IntN(10))
-		if err := w.work(s, 10); err != nil {
+		if err := w.use(s, 10); err != nil {
 			return hit{}, ending{}, err
 		}
 		isPowerFailure := w.random.IntN(2) == 0
@@ -301,7 +323,7 @@ func (w *world) damageAfterEnd(s *shelf.Shelf, count *damages) (damage hit, last
 
 // damageAgain uses a collection that was damaged and recovered. Then the damaged file comes back, or something else is damaged, or both.
 func (w *world) damageAgain(seed uint64, count *damages, o *opened, first hit) error {
-	if err := w.work(o.shelf, w.random.IntN(20)); err != nil {
+	if err := w.use(o.shelf, w.random.IntN(20)); err != nil {
 		return fmt.Errorf("later: %w", err)
 	}
 	var needed []uint64
@@ -404,7 +426,7 @@ func (w *world) prepare() (*shelf.Shelf, error) {
 			}
 			return s, err
 		}
-		if err := w.work(s, 1+w.random.IntN(60)); err != nil {
+		if err := w.use(s, 1+w.random.IntN(60)); err != nil {
 			return nil, err
 		}
 		if w.random.IntN(2) == 0 {
@@ -467,7 +489,7 @@ func (w *world) goOn(o *opened, times int) error {
 		if w.random.IntN(3) == 0 {
 			w.disk.StopAfter(w.random.IntN(200))
 		}
-		if err := w.work(o.shelf, w.random.IntN(40)); err != nil {
+		if err := w.use(o.shelf, w.random.IntN(40)); err != nil {
 			return fmt.Errorf("later: %w", err)
 		}
 		w.history.observe(o.shelf)

@@ -262,12 +262,36 @@ func TestNeedsFlush(t *testing.T) {
 	}
 }
 
-// Several goroutines use a collection on the real disk, each its own documents and all a shared one.
+// Several goroutines use a collection on the real disk, each its own documents and all a shared one. Its files are split and cleaned
+// meanwhile.
 func TestManyUsers(t *testing.T) {
 	d, path := disk.System{}, t.TempDir()+"/Orders"
 	settings := flushing()
+	settings.Limits = shelf.Limits{Documents: 10, Bytes: 10_000, OldBytes: 500}
+	work := make(chan struct{}, 1)
+	settings.NeedsWork = func() {
+		select {
+		case work <- struct{}{}:
+		default:
+		}
+	}
 	s, err := shelf.Open(d, path, settings)
 	check(t, err)
+	var done replacements
+	stop, maintained := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(maintained)
+		for {
+			select {
+			case <-work:
+				if err := done.maintain(s); err != nil {
+					t.Error(err)
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
 	want, mutex := map[string]string{}, sync.Mutex{}
 	var group sync.WaitGroup
 	for user := range 8 {
@@ -306,6 +330,14 @@ func TestManyUsers(t *testing.T) {
 	}
 	group.Wait()
 	want["shared"] = "1"
+	close(stop)
+	<-maintained
+	for range 5 {
+		check(t, done.maintain(s)) // What was not done yet when the last user finished.
+	}
+	if done.splits.Load() < 3 || done.cleanings.Load() == 0 {
+		t.Errorf("%v, want both", &done)
+	}
 	if got := contents(t, s); !maps.Equal(got, want) {
 		t.Errorf("the collection has %v, want %v", got, want)
 	}

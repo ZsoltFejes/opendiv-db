@@ -60,10 +60,12 @@ func (s *Shelf) follow(damaged *member) error {
 	if !s.isCurrent(damaged) {
 		return nil // Somebody else found the damage first, or the collection was closed.
 	}
-	// Others can have put another collection in the place of this one.
-	if err := s.checkFolder(); err != nil {
-		return err
-	}
+	_, err := s.startFollower(damaged)
+	return err
+}
+
+// startFollower does the same with structure and the gate of the file held. It returns the new file.
+func (s *Shelf) startFollower(damaged *member) (created []*member, err error) {
 	last, size := s.committed()
 	// The journals are read only when the new file exists, because that is the first thing that a full drive refuses.
 	return s.replace(damaged, []successor{followerOf(damaged, func(file *datafile.File) error {

@@ -856,11 +856,6 @@ func (f countedFile) Close() error {
 // them that begins with write first.
 func manyFiles(t testing.TB, first uint64, records func(number uint64) []record.Record) (*simulated.Disk, *journal.Journal) {
 	t.Helper()
-	d := newDisk(t)
-	check(t, open(t, d, plain()).Close())
-	for _, old := range files(t, d, "") {
-		d.SetContent(old, nil)
-	}
 	parts := []part.Part{{}}
 	for range 5 {
 		var halves []part.Part
@@ -869,6 +864,17 @@ func manyFiles(t testing.TB, first uint64, records func(number uint64) []record.
 			halves = append(halves, first, second)
 		}
 		parts = halves
+	}
+	return filesOf(t, parts, first, records)
+}
+
+// filesOf does the same with one data file for each part.
+func filesOf(t testing.TB, parts []part.Part, first uint64, records func(number uint64) []record.Record) (*simulated.Disk, *journal.Journal) {
+	t.Helper()
+	d := newDisk(t)
+	check(t, open(t, d, plain()).Close())
+	for _, old := range files(t, d, "") {
+		d.SetContent(old, nil)
 	}
 	infos := make([]journal.FileInfo, 0, len(parts))
 	for index, one := range parts {
