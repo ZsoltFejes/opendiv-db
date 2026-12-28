@@ -16,7 +16,7 @@ Every change to this project follows the SOLID principles and the Go standards (
 
 ## What this is
 
-A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v3`, no `main`) that stores JSON documents on disk: a collection is a folder, a document is one file, optionally encrypted. The package `replication` keeps a live backup of a database in a second program. `README.md` describes the public API and its behaviour.
+A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v3`; the only `main` is the test program in `test/docker`) that stores JSON documents on disk: a collection is a folder, a document is one file, optionally encrypted. The package `replication` keeps a live backup of a database in a second program. `README.md` describes the public API and its behaviour.
 
 ## Commands
 
@@ -26,6 +26,7 @@ go test -race -run '^TestWhere$' .                              # single test
 go test -run '^$' -bench . -benchmem                            # all benchmarks
 go test -run '^$' -bench '^BenchmarkWriteSerial$/^encrypted$' -benchmem
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...           # known vulnerabilities
+go test -tags docker -count 1 -v ./test/docker                  # main copy and backup in containers, needs Docker, about 2 minutes
 go test ./replication -run TestRandomInterruptions -seeds 200   # more random interruptions of the backup
 ```
 

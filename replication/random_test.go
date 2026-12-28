@@ -47,6 +47,8 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 		both.backup.readTime = -1
 	}
 	stopServer, stopBackup := both.start(t)
+	// Opened before anything is damaged, because Open refuses a database in which it can read nothing.
+	otherProgram := openDatabase(t, opendivdb.Config{Path: both.mainFolder})
 	collections := []string{"Fruits", "Herbs", "Nuts"}
 	folderOf := func(collection string) string { return filepath.Join(both.mainFolder, collection) }
 	hidden := "" // the collection whose folder cannot be read at the moment
@@ -79,7 +81,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 			if collection != hidden && random.IntN(2) == 0 {
 				writeFile(t, both.mainFolder, collection, id, "damaged")
 			} else if collection != hidden {
-				write(t, openDatabase(t, opendivdb.Config{Path: both.mainFolder}), collection, id, "repaired")
+				write(t, otherProgram, collection, id, "repaired")
 			}
 		case action < 13:
 			writeFile(t, both.backupFolder, collection, id, "damaged in the backup")
