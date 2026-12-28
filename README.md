@@ -227,3 +227,6 @@ go test -run '^$' -bench . -benchmem ./...
     - Set or remove a field, for example `Name`
     - Add values to a list or remove them, for example in `Members`
     - Two programs that change the same document at the same time must not undo each other's change
+- Change the encryption of an existing database before it is opened
+    - Encrypt a database that is not encrypted
+    - Replace the encryption key by a new one
