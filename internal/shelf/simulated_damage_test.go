@@ -4,10 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
@@ -16,24 +19,50 @@ import (
 // damages counts what happened in all rounds of TestDamage.
 type damages struct {
 	noEffect, partly, everything, unreadable, documents, powerFailures, silent atomic.Uint64
-	interruptedBefore, interruptedAfter, compared                              atomic.Uint64
+	interruptedBefore, interruptedAfter, compared, returned, again             atomic.Uint64
 }
 
-// damage changes one place on the drive. It returns the path of the file and what it did.
-func (w *world) damage() (path, what string) {
+// hit is what damaged one place on the drive.
+type hit struct {
+	path, what string
+	// before is the content of a file that is missing or cannot be read. It can come back.
+	before []byte
+	// isByte says that only one byte was changed.
+	isByte bool
+	// mustOpen says that the collection must open, because the data files have everything.
+	mustOpen bool
+}
+
+func (h hit) isInJournal() bool { return strings.HasSuffix(h.path, journal.Suffix) }
+
+// bringBack makes the file readable again, as it was.
+func (h hit) bringBack(d *simulated.Disk) {
+	d.FailReads(h.path, 0, 0)
+	d.SetContent(h.path, h.before)
+}
+
+// anyFile returns a file of the collection with its content. The lock and a file that was just created are empty.
+func (w *world) anyFile() (path string, content []byte, err error) {
 	entries, err := w.disk.Entries(folder)
 	if err != nil {
-		return "", err.Error()
+		return "", nil, err
 	}
 	var paths []string
 	for _, entry := range entries {
-		// The lock and a file that was just created are empty.
 		if path := folder + "/" + entry.Name; len(w.disk.Content(path)) > 0 {
 			paths = append(paths, path)
 		}
 	}
 	path = paths[w.random.IntN(len(paths))]
-	content := w.disk.Content(path)
+	return path, w.disk.Content(path), nil
+}
+
+// damage changes one place on the drive.
+func (w *world) damage() (hit, error) {
+	path, content, err := w.anyFile()
+	if err != nil {
+		return hit{}, err
+	}
 	const sector = 4096
 	place := w.random.IntN(len(content))
 	first := place / sector * sector
@@ -41,28 +70,93 @@ func (w *world) damage() (path, what string) {
 	switch w.random.IntN(6) {
 	case 0:
 		w.disk.SetContent(path, nil)
-		return path, "missing file"
+		return hit{path: path, what: "missing file", before: content}, nil
 	case 1:
 		w.disk.SetContent(path, content[:place])
-		return path, fmt.Sprintf("cut at %d of %d", place, len(content))
+		return hit{path: path, what: fmt.Sprintf("cut at %d of %d", place, len(content))}, nil
 	case 2:
 		clear(content[first:last])
 		w.disk.SetContent(path, content)
-		return path, fmt.Sprintf("zeros from %d of %d", first, len(content))
+		return hit{path: path, what: fmt.Sprintf("zeros from %d of %d", first, len(content))}, nil
 	case 3:
 		for index := range content[first:last] {
 			content[first+index] = 0xAA
 		}
 		w.disk.SetContent(path, content)
-		return path, fmt.Sprintf("garbage from %d of %d", first, len(content))
+		return hit{path: path, what: fmt.Sprintf("garbage from %d of %d", first, len(content))}, nil
 	case 4:
 		w.disk.FailReads(path, int64(first), int64(first+sector))
-		return path, fmt.Sprintf("bad sector at %d of %d", first, len(content))
+		return hit{path: path, what: fmt.Sprintf("bad sector at %d of %d", first, len(content)), before: content}, nil
 	default:
 		content[place] ^= 1 << w.random.IntN(8)
 		w.disk.SetContent(path, content)
-		return path, fmt.Sprintf("changed byte %d of %d", place, len(content))
+		return hit{path: path, what: fmt.Sprintf("changed byte %d of %d", place, len(content)), isByte: true}, nil
 	}
+}
+
+// cutBehindRecord cuts a file where a record ends. What is left looks as if nothing was missing.
+func (w *world) cutBehindRecord() (hit, error) {
+	path, content, err := w.anyFile()
+	if err != nil {
+		return hit{}, err
+	}
+	ends := recordEnds(content)
+	if len(ends) == 0 {
+		return w.damage()
+	}
+	end := ends[w.random.IntN(len(ends))]
+	w.disk.SetContent(path, content[:end])
+	return hit{path: path, what: fmt.Sprintf("cut behind a record at %d of %d", end, len(content))}, nil
+}
+
+// hasEverything reports whether these data files have the last version of every document.
+func (w *world) hasEverything(numbers []uint64) (bool, error) {
+	last := map[string]record.Record{}
+	for _, number := range numbers {
+		header, err := datafile.ReadHeader(w.disk, folder, number, w.settings.Keys)
+		if errors.Is(err, record.ErrDamaged) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		file, err := datafile.Open(w.disk, folder, header, datafile.Extent{}, false, w.settings.Keys)
+		if err != nil {
+			return false, err
+		}
+		records, _, err := file.Search(record.HeaderSize)
+		if err := errors.Join(err, file.Close()); err != nil {
+			return false, err
+		}
+		for _, one := range records {
+			if one.Number >= last[one.ID].Number {
+				last[one.ID] = one
+			}
+		}
+	}
+	documents := found{documents: map[string]string{}}
+	for id, one := range last {
+		if one.Kind == record.Document {
+			documents.documents[id] = string(one.Body)
+		}
+	}
+	return documents.compare(w.history.states[w.history.done]) == nil, nil
+}
+
+// damageSecond damages something in a collection that uses these data files. If only one byte of a journal is wrong and the data files
+// have everything, the collection must open. That is true even if the first damage took the other copy of the same write, because a list
+// was written since then, and nothing before it is needed.
+func (w *world) damageSecond(dataFiles []uint64) (hit, error) {
+	hasEverything, err := w.hasEverything(dataFiles)
+	if err != nil {
+		return hit{}, err
+	}
+	if w.random.IntN(2) == 0 {
+		return w.cutBehindRecord()
+	}
+	second, err := w.damage()
+	second.mustOpen = second.isByte && second.isInJournal() && hasEverything
+	return second, err
 }
 
 // end ends the program in one of three ways.
@@ -111,16 +205,19 @@ func (w *world) interruptOpen() (isPowerFailure bool, err error) {
 	return isPowerFailure, nil
 }
 
-// One place on the drive is damaged once. Nothing may be wrong without an error, also not later, when the program goes on.
+// Places on the drive are damaged once or twice, and a missing or unreadable file can come back. Nothing may be wrong without an error,
+// also not later, when the program goes on.
 func TestDamage(t *testing.T) {
 	t.Parallel()
 	var count damages
 	rounds := simulate(t, func(seed uint64) error { return damageRound(seed, &count) })
 	t.Logf("RESULT damage: %d rounds, %d without effect, %d made %d of %d documents unreadable, %d stopped the collection; "+
 		"in %d rounds the power failed at the same time, and then a confirmed write was missing without an error %d times; "+
-		"recovery was interrupted before the damage in %d rounds and after it in %d, of which %d could be compared with one that was not",
+		"recovery was interrupted before the damage in %d rounds and after it in %d, of which %d could be compared with one that was not; "+
+		"a file came back %d times, and there was a second damage %d times",
 		rounds, count.noEffect.Load(), count.partly.Load(), count.unreadable.Load(), count.documents.Load(), count.everything.Load(),
-		count.powerFailures.Load(), count.silent.Load(), count.interruptedBefore.Load(), count.interruptedAfter.Load(), count.compared.Load())
+		count.powerFailures.Load(), count.silent.Load(), count.interruptedBefore.Load(), count.interruptedAfter.Load(), count.compared.Load(),
+		count.returned.Load(), count.again.Load())
 }
 
 func damageRound(seed uint64, count *damages) error {
@@ -133,50 +230,124 @@ func damageRound(seed uint64, count *damages) error {
 	if err != nil {
 		return err
 	}
-	var path, what string
+	var damage hit
 	var last ending
 	if w.random.IntN(3) == 0 {
 		// The program goes on and may notice nothing.
-		path, what = w.damage()
-		if err := w.work(s, w.random.IntN(40)); err != nil {
-			return fmt.Errorf("%s in %s: %w", what, path, err)
-		}
-		if last, err = w.end(s); err != nil {
-			return fmt.Errorf("%s in %s: %w", what, path, err)
-		}
-	} else {
-		if w.random.IntN(2) == 0 {
-			// The damage hits an interrupted write.
-			w.disk.StopAfter(w.random.IntN(10))
-			if err := w.work(s, 10); err != nil {
-				return err
-			}
-			isPowerFailure := w.random.IntN(2) == 0
-			last = ending{isPowerFailure: isPowerFailure, isFlushed: isPowerFailure}
-			w.history.observe(s)
-			w.interrupt(isPowerFailure)
-		} else if last, err = w.end(s); err != nil {
+		if damage, err = w.damage(); err != nil {
 			return err
 		}
-		if w.random.IntN(3) == 0 {
-			// The damage hits an interrupted recovery.
-			isPowerFailure, err := w.interruptOpen()
-			if err != nil {
-				return err
-			}
-			last = ending{isPowerFailure: last.isPowerFailure || isPowerFailure && !last.isFlushed, isFlushed: isPowerFailure}
-			count.interruptedBefore.Add(1)
+		if err := w.work(s, w.random.IntN(40)); err != nil {
+			return fmt.Errorf("%s in %s: %w", damage.what, damage.path, err)
 		}
-		path, what = w.damage()
+		if last, err = w.end(s); err != nil {
+			return fmt.Errorf("%s in %s: %w", damage.what, damage.path, err)
+		}
+		damage.before = nil // The program can have changed the file meanwhile.
+	} else if damage, last, err = w.damageAfterEnd(s, count); err != nil {
+		return err
 	}
-	if err := w.useDamaged(seed, count, path, last); err != nil {
-		return fmt.Errorf("%s in %s, %+v: %w", what, path, last, err)
+	known, err := w.useDamaged(seed, count, damage, last)
+	if err == nil && known == nil && damage.before != nil {
+		damage.bringBack(w.disk)
+		count.returned.Add(1)
+		// Nothing is damaged any more.
+		known, err = w.openDamaged(count, hit{}, last.isPowerFailure)
+		if err == nil && known.known.isDamaged {
+			err = errors.New("the file is back, and documents are unreadable")
+		}
+	}
+	if err == nil && known != nil {
+		// Drives replace a bad sector when it is written.
+		w.disk.FailReads(damage.path, 0, 0)
+		known.damaged = []string{damage.path}
+		if err = w.goOn(known, 1+w.random.IntN(3)); err == nil {
+			err = w.damageAgain(seed, count, known, damage)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%s in %s, %+v: %w", damage.what, damage.path, last, err)
 	}
 	return nil
 }
 
-// useDamaged opens the collection after the damage and goes on. Several programs before that can end while they do the same.
-func (w *world) useDamaged(seed uint64, count *damages, path string, last ending) error {
+// damageAfterEnd ends the program, and then something is damaged.
+func (w *world) damageAfterEnd(s *shelf.Shelf, count *damages) (damage hit, last ending, err error) {
+	if w.random.IntN(2) == 0 {
+		// The damage hits an interrupted write.
+		w.disk.StopAfter(w.random.IntN(10))
+		if err := w.work(s, 10); err != nil {
+			return hit{}, ending{}, err
+		}
+		isPowerFailure := w.random.IntN(2) == 0
+		last = ending{isPowerFailure: isPowerFailure, isFlushed: isPowerFailure}
+		w.history.observe(s)
+		w.interrupt(isPowerFailure)
+	} else if last, err = w.end(s); err != nil {
+		return hit{}, ending{}, err
+	}
+	if w.random.IntN(3) == 0 {
+		// The damage hits an interrupted recovery.
+		isPowerFailure, err := w.interruptOpen()
+		if err != nil {
+			return hit{}, ending{}, err
+		}
+		last = ending{isPowerFailure: last.isPowerFailure || isPowerFailure && !last.isFlushed, isFlushed: isPowerFailure}
+		count.interruptedBefore.Add(1)
+	}
+	damage, err = w.damage()
+	return damage, last, err
+}
+
+// damageAgain uses a collection that was damaged and recovered. Then the damaged file comes back, or something else is damaged, or both.
+func (w *world) damageAgain(seed uint64, count *damages, o *opened, first hit) error {
+	if err := w.work(o.shelf, w.random.IntN(20)); err != nil {
+		return fmt.Errorf("later: %w", err)
+	}
+	var needed []uint64
+	isFollowed := false
+	for _, number := range o.shelf.DataFiles() {
+		if !slices.Contains(o.shelf.DamagedFiles(), number) {
+			needed = append(needed, number)
+		} else if first.path == folder+"/"+datafile.Name(number) {
+			isFollowed = true
+		}
+	}
+	last, err := w.end(o.shelf)
+	if err != nil {
+		return err
+	}
+	var second hit
+	// Only a file that another one follows can come back as it was. The collection does without a journal whose writes it has in another
+	// one, and it goes on writing to a data file if nothing that it needs is damaged.
+	isBack := first.before != nil && isFollowed && w.random.IntN(3) > 0
+	if isBack {
+		first.bringBack(w.disk)
+		count.returned.Add(1)
+	}
+	if w.random.IntN(3) > 0 {
+		if second, err = w.damageSecond(needed); err != nil {
+			return err
+		}
+		// What was not confirmed can be gone.
+		second.mustOpen = second.mustOpen && w.history.confirmed == w.history.done
+		count.again.Add(1)
+	}
+	known, err := w.useDamaged(seed, count, second, last)
+	if err == nil && known != nil {
+		w.disk.FailReads(second.path, 0, 0)
+		known.damaged = append(slices.Clone(o.damaged), second.path)
+		err = w.goOn(known, 1)
+	}
+	if err != nil {
+		return fmt.Errorf("the file is back: %t, and then %s in %s, %+v: %w", isBack, second.what, second.path, last, err)
+	}
+	return nil
+}
+
+// useDamaged opens the collection after the damage. Several programs before that can end while they do the same. It returns nil if the
+// collection cannot be used any more.
+func (w *world) useDamaged(seed uint64, count *damages, damage hit, last ending) (*opened, error) {
 	var err error
 	var reference *opened
 	isInterrupted := w.random.IntN(2) == 0
@@ -185,44 +356,39 @@ func (w *world) useDamaged(seed uint64, count *damages, path string, last ending
 		count.interruptedAfter.Add(1)
 		other := *w
 		other.disk = w.disk.Clone(rand.New(rand.NewPCG(seed, 5)))
-		if reference, err = other.openDamaged(&damages{}, path, last.isPowerFailure); err != nil {
-			return err
+		if reference, err = other.openDamaged(&damages{}, damage, last.isPowerFailure); err != nil {
+			return nil, err
 		}
 		for range 1 + w.random.IntN(3) {
 			isPowerFailure, err := w.interruptOpen()
 			if err != nil {
-				return err
+				return nil, err
 			}
 			// If everything was on the drive with the damage, a power failure takes away only what these programs did.
 			if isPowerFailure && !last.isFlushed {
-				last.isPowerFailure, isComparable = true, false
+				last.isPowerFailure, isComparable, damage.mustOpen = true, false, false
 			}
 		}
 	}
 	if last.isPowerFailure {
 		count.powerFailures.Add(1)
 	}
-	known, err := w.openDamaged(count, path, last.isPowerFailure)
+	known, err := w.openDamaged(count, damage, last.isPowerFailure)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if isComparable {
 		count.compared.Add(1)
 		if (known == nil) != (reference == nil) {
-			return fmt.Errorf("recovery was interrupted, and the collection opens: %t. It should be %t", known != nil, reference != nil)
+			return nil, fmt.Errorf("recovery was interrupted, and the collection opens: %t. It should be %t", known != nil, reference != nil)
 		}
 		if known != nil {
 			if err := known.known.expectSame(reference.known); err != nil {
-				return fmt.Errorf("recovery was interrupted: %w", err)
+				return nil, fmt.Errorf("recovery was interrupted: %w", err)
 			}
 		}
 	}
-	if known == nil {
-		return nil
-	}
-	// Drives replace a bad sector when it is written.
-	w.disk.FailReads(path, 0, 0)
-	return w.goOn(known)
+	return known, nil
 }
 
 // prepare fills a collection. Only sometimes, its data file is read before the damage.
@@ -255,15 +421,14 @@ func (w *world) prepare() (*shelf.Shelf, error) {
 type opened struct {
 	shelf *shelf.Shelf
 	known found
-	// damaged is the path of the damaged file.
-	damaged string
+	// damaged are the paths of the damaged files.
+	damaged []string
 }
 
 // openDamaged opens the collection after the damage. It returns nil if the collection cannot be used any more.
-func (w *world) openDamaged(count *damages, path string, isPowerFailure bool) (*opened, error) {
-	isInJournal := strings.HasSuffix(path, journal.Suffix)
+func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*opened, error) {
 	s, err := shelf.Open(w.disk, folder, w.settings)
-	if errors.Is(err, shelf.ErrUnavailable) && errors.Is(err, record.ErrDamaged) && isInJournal {
+	if errors.Is(err, shelf.ErrUnavailable) && errors.Is(err, record.ErrDamaged) && damage.isInJournal() && !damage.mustOpen {
 		count.everything.Add(1)
 		return nil, nil
 	}
@@ -286,19 +451,19 @@ func (w *world) openDamaged(count *damages, path string, isPowerFailure bool) (*
 		return nil, err
 	}
 	if earliest := w.history.earliest(isPowerFailure); index < earliest {
-		if !isPowerFailure || !isInJournal {
+		if !isPowerFailure || !damage.isInJournal() {
 			return nil, fmt.Errorf("write %d is the last one, and write %d must be there", index, earliest)
 		}
 		// Only the journal had the last confirmed writes. This is the case that no design with one flush can notice.
 		count.silent.Add(1)
 	}
 	w.history.begin(w.history.states[index])
-	return &opened{s, known, path}, nil
+	return &opened{shelf: s, known: known}, nil
 }
 
 // goOn uses the collection with new journals and crashes. What was known must stay known.
-func (w *world) goOn(o *opened) error {
-	for range 3 {
+func (w *world) goOn(o *opened, times int) error {
+	for range times {
 		if w.random.IntN(3) == 0 {
 			w.disk.StopAfter(w.random.IntN(200))
 		}
@@ -331,7 +496,7 @@ func (w *world) goOn(o *opened) error {
 		if earliest := w.history.earliest(isPowerFailure); index < earliest {
 			return fmt.Errorf("later, write %d is the last one, and write %d must be there", index, earliest)
 		}
-		if err := w.checkFiles(o.shelf, o.damaged); err != nil {
+		if err := w.checkFiles(o.shelf, o.damaged...); err != nil {
 			return fmt.Errorf("later: %w", err)
 		}
 		// Everything that was written since then is known too.

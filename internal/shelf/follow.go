@@ -64,25 +64,22 @@ func (s *Shelf) follow(damaged *member) error {
 	if err := s.checkFolder(); err != nil {
 		return err
 	}
-	last, size, err := s.committed()
-	if err != nil {
-		return err
-	}
+	last, size := s.committed()
 	// The journals are read only when the new file exists, because that is the first thing that a full drive refuses.
 	return s.replace(damaged, []successor{followerOf(damaged, func(file *datafile.File) error {
 		known, err := s.readPast(size)
 		if err != nil {
 			return err
 		}
-		return file.Append(known.lastOfEach(damaged.part, last)...)
+		return file.Append(known.writesOf(damaged.part, last)...)
 	})})
 }
 
-// committed returns the number of the last write and the size of the journal with it, or an error if nothing can be changed.
-func (s *Shelf) committed() (last uint64, size int64, err error) {
+// committed returns the number of the last write and the size of the journal with it.
+func (s *Shelf) committed() (last uint64, size int64) {
 	s.writing.Lock()
 	defer s.writing.Unlock()
-	return s.next - 1, s.journal.Size(), s.refusal()
+	return s.next - 1, s.journal.Size()
 }
 
 // readPast reads all journals, but only the first bytes of the current one. Others go on writing behind them, and can take back what

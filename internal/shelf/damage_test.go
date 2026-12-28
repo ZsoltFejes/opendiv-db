@@ -30,26 +30,47 @@ type sample struct {
 	want map[string]string
 }
 
-// newSample has old documents that are only in the data file, and later writes that are in the journal too.
-func newSample(t *testing.T, settings shelf.Settings, isClosed bool) *sample {
+// sampleKinds are the ways in which newSample leaves a collection, with those that are tested with encryption too.
+var sampleKinds = map[string]bool{"killed": true, "closed": true, "recovered": false, "followed": false}
+
+// newSample has old documents that are only in the data file, and later writes that are in the journal too. A recovered one was closed
+// before, and then the journal was damaged. The data file of a followed one was missing for a while.
+func newSample(t *testing.T, settings shelf.Settings, kind string) *sample {
 	t.Helper()
 	d := newDisk(t)
 	s := open(t, d, settings)
 	write(t, s, "old", "1")
 	write(t, s, "changed", "1")
 	write(t, s, "deleted", "1")
-	d.Restart()
+	want := map[string]string{"old": "1", "changed": "2", "deleted": "missing", "new": "2", "other": "missing"}
+	switch kind {
+	case "recovered":
+		check(t, s.Close())
+		path := files(t, d, ".journal")[0]
+		content := d.Content(path)
+		content[4096+20] ^= 1 // in the second header, so that all records are still there
+		d.SetContent(path, content)
+	case "followed":
+		check(t, s.Close())
+		path := files(t, d, ".data")[0]
+		content := d.Content(path)
+		d.SetContent(path, nil)
+		check(t, open(t, d, settings).Close())
+		d.SetContent(path, content)
+		want["other"] = "unreadable" // The missing file could have had more documents.
+	default:
+		d.Restart()
+	}
 	s = open(t, d, settings)
 	write(t, s, "changed", "2")
 	check(t, s.Delete("deleted"))
 	check(t, s.Flush())
 	write(t, s, "new", "1")
 	write(t, s, "new", "2")
-	if isClosed {
+	if kind != "killed" {
 		check(t, s.Close())
 	}
 	d.Restart()
-	want := map[string]string{"old": "1", "changed": "2", "deleted": "missing", "new": "2", "other": "missing"}
 	return &sample{settings, d, allFiles(t, d), want}
 }
 
@@ -141,11 +162,14 @@ func seeJournal(t *testing.T, d *simulated.Disk, keys record.Keys, path, content
 func damageEverywhere(t *testing.T, damage func(content string, place int) string, isAlwaysOpen bool) {
 	const shares = 4 // They run side by side, each with its own disk.
 	for name, settings := range map[string]shelf.Settings{"plain": plain(), "encrypted": {Keys: countingKeys{}}} {
-		for _, isClosed := range []bool{false, true} {
+		for kind, isEncryptedToo := range sampleKinds {
+			if name == "encrypted" && !isEncryptedToo {
+				continue
+			}
 			for share := range shares {
-				t.Run(fmt.Sprintf("%s, closed %t, share %d", name, isClosed, share), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s, %s, share %d", name, kind, share), func(t *testing.T) {
 					t.Parallel()
-					s := newSample(t, settings, isClosed)
+					s := newSample(t, settings, kind)
 					opened, places := 0, 0
 					for _, path := range slices.Sorted(maps.Keys(s.files)) {
 						var previous journalSeen

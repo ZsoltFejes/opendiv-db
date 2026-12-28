@@ -95,11 +95,8 @@ func (s *Shelf) openMember(info journal.FileInfo) (*member, error) {
 // can have open.
 func (m *member) size() (int64, error) {
 	size, err := m.file.Size()
-	if err != nil {
-		return 0, err
-	}
-	_, err = m.file.CloseHandle()
-	return size, err
+	_, closeErr := m.file.CloseHandle()
+	return size, errors.Join(err, closeErr)
 }
 
 // isComplete reports whether the file is as long as the journal says.

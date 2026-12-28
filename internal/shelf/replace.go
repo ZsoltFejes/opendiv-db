@@ -82,6 +82,10 @@ func (s *Shelf) removeFiles(name func(number uint64) string, numbers []uint64) e
 // replace writes new data files that take the place of one. It is called with structure and the gate of the file held. After an error,
 // the file is still in use.
 func (s *Shelf) replace(old *member, wanted []successor) error {
+	// If the new files are left over after a power failure, their writes must not look as if they had been lost.
+	if err := s.Flush(); err != nil {
+		return err
+	}
 	created := make([]*member, 0, len(wanted))
 	for _, one := range wanted {
 		added, err := s.createMember(one)

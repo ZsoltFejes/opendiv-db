@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -228,6 +229,34 @@ func interruptCreation(t *testing.T, interrupt func(d *simulated.Disk)) {
 			write(t, s, "apple", "1")
 			d.FailPower()
 			expect(t, open(t, d, plain()), map[string]string{"apple": "1"})
+		}
+	}
+}
+
+// The drive is too full to create a collection, and the power fails during the next attempt. The collection never had a document, so
+// nothing can be damaged.
+func TestSecondCreationAfterPowerFailure(t *testing.T) {
+	t.Parallel()
+	for space, isEnough := 0, false; !isEnough; space += 512 {
+		first := newDisk(t)
+		first.SetSpace(int64(space))
+		_, err := shelf.Open(first, folder, plain())
+		first.SetSpace(-1)
+		first.Restart()
+		isEnough = err == nil
+		for operation, isComplete := 0, false; !isComplete; operation++ {
+			for seed := range uint64(10) {
+				d := first.Clone(rand.New(rand.NewPCG(seed, uint64(operation))))
+				d.StopAfter(operation)
+				_, err := shelf.Open(d, folder, plain())
+				isComplete = err == nil
+				d.FailPower()
+				s := open(t, d, plain())
+				if known, err := readAll(s); err != nil || known.isDamaged || len(known.documents) > 0 {
+					t.Fatalf("with space for %d bytes at first, and stopped at operation %d with seed %d: damaged %t, documents %v, %v",
+						space, operation, seed, known.isDamaged, known.documents, err)
+				}
+			}
 		}
 	}
 }

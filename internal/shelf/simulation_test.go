@@ -452,8 +452,8 @@ func (c *crashes) add(h *history, index int, isPowerFailure bool) {
 	}
 }
 
-// checkFiles returns an error if there is any file that the collection does not need, or if one is missing except for the damaged one.
-func (w *world) checkFiles(s *shelf.Shelf, damaged string) error {
+// checkFiles returns an error if there is any file that the collection does not need, or if one is missing except for the damaged ones.
+func (w *world) checkFiles(s *shelf.Shelf, damaged ...string) error {
 	entries, err := w.disk.Entries(folder)
 	if err != nil {
 		return err
@@ -474,7 +474,9 @@ func (w *world) checkFiles(s *shelf.Shelf, damaged string) error {
 			delete(needed, entry.Name)
 		}
 	}
-	delete(needed, strings.TrimPrefix(damaged, folder+"/"))
+	for _, path := range damaged {
+		delete(needed, strings.TrimPrefix(path, folder+"/"))
+	}
 	if journals != 1 || len(needed) > 0 {
 		return fmt.Errorf("there are %d journals, and these data files are missing: %v", journals, needed)
 	}
@@ -498,7 +500,7 @@ func (w *world) checkAfterCrash(count *crashes, s *shelf.Shelf, isPowerFailure b
 		return fmt.Errorf("write %d is the last one, and write %d must be there", index, earliest)
 	}
 	count.add(&w.history, index, isPowerFailure)
-	if err := w.checkFiles(s, ""); err != nil {
+	if err := w.checkFiles(s); err != nil {
 		return err
 	}
 	if s.LastFlushed() != s.LastWrite() {

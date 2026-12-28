@@ -153,7 +153,8 @@ func (r *recovery) readDataFile(number uint64, position int64, neededFrom uint64
 	for _, one := range records {
 		r.hasRecords = true
 		if !r.past.isPartOf(number) {
-			r.past.see(one)
+			// It is not known which writes the file should have, but each of them was on the drive before the file was created.
+			r.past.flushed = max(r.past.flushed, one.Number)
 			continue
 		}
 		isKnown, err := r.past.knows(one)
@@ -227,6 +228,11 @@ func (r *recovery) startAgain() error {
 	if err := r.shelf.removeFiles(journal.Name, r.journals); err != nil {
 		return err
 	}
+	// After a power failure, a removed journal can be back, also one that the last program removed. The files that it names must be there
+	// then, because it would look as if they had been lost.
+	if err := r.shelf.flushFolder(); err != nil {
+		return err
+	}
 	if err := r.shelf.removeFiles(datafile.Name, r.data); err != nil {
 		return err
 	}
@@ -251,7 +257,12 @@ func (r *recovery) openMembers() error {
 		if err != nil && !errors.Is(err, record.ErrDamaged) {
 			return err
 		}
-		r.damaged[one] = err != nil || size < one.flushed.Length || !r.past.reaches(one.last, r.state)
+		number := one.file.Header().Number
+		r.damaged[one] = err != nil || size < one.flushed.Length || !r.past.reaches(one.last, r.state) || r.past.damaged[number]
+		if r.damaged[one] && !slices.Contains(r.state.start.Damaged, number) {
+			// Until another file follows it, only the start of the new journal says so, even if the file can be read again.
+			r.state.start.Damaged = append(slices.Clone(r.state.start.Damaged), number)
+		}
 		// A recovery that was interrupted can have found the damage first.
 		r.isDamaged = r.isDamaged || r.damaged[one] || len(one.damaged) > 0
 	}
@@ -262,6 +273,7 @@ func (r *recovery) openMembers() error {
 // because they can have records with numbers that are used again.
 func (r *recovery) keepWrites() error {
 	s := r.shelf
+	r.state.start.Copied = r.state.last
 	created, err := s.createJournal(r.state.start, r.past.between(r.state.start.First-1, r.state.last))
 	if err != nil {
 		return err
@@ -306,7 +318,7 @@ func (r *recovery) completeFiles() error {
 	for _, one := range s.members.Load().sorted {
 		if r.damaged[one] {
 			follower, err := s.createMember(followerOf(one, func(file *datafile.File) error {
-				return file.Append(r.past.lastOfEach(one.part, r.state.last)...)
+				return file.Append(r.past.writesOf(one.part, r.state.last)...)
 			}))
 			if err != nil {
 				return err

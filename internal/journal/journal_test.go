@@ -351,6 +351,10 @@ func TestRepeatedStartSaysWhatIsFlushed(t *testing.T) {
 	}
 	expectOpenRefused(content)
 	whole := d.Content(path)
+	d.SetContent(path, whole[:before])
+	if content := read(t, d, encryption.Plain{}); !content.Closed || content.Proven != 0 {
+		t.Error("cut exactly behind record.Closed, the journal must look closed. This is why nobody may copy that record")
+	}
 	for length := before + 1; length < len(whole); length++ {
 		d.SetContent(path, whole[:length])
 		expectOpenRefused(read(t, d, encryption.Plain{}))

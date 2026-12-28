@@ -3,6 +3,7 @@ package shelf
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
@@ -21,8 +22,8 @@ type past struct {
 	files map[uint64][]byte
 	// replaced are the data files that others took the place of. They have copies of what the journals have.
 	replaced map[uint64]bool
-	// damaged are the data files that others follow. Such a file can have writes that got lost in a power failure before their
-	// numbers were used again, because nobody cuts it back.
+	// damaged are the data files that others follow, or that a recovery found damaged before it was interrupted. Such a file can have
+	// writes that got lost in a power failure before their numbers were used again, because nobody cuts it back.
 	damaged map[uint64]bool
 	// flushed is the last write that was known to be on the drive when any of the records was written.
 	flushed uint64
@@ -35,13 +36,25 @@ func newPast(journals []journal.Content) (*past, error) {
 		replacements: make(map[uint64]journal.Replacement), files: make(map[uint64][]byte),
 		replaced: make(map[uint64]bool), damaged: make(map[uint64]bool),
 	}
+	if len(journals) == 1 && journals[0].Start != nil {
+		// While an older journal is there, the copies in the next one can be incomplete because recovery was interrupted.
+		p.flushed = journals[0].Start.Copied
+	}
 	for _, content := range journals {
 		if content.Start != nil {
 			p.starts = append(p.starts, *content.Start)
 			p.flushed = max(p.flushed, content.Proven)
 			p.describe(content.Start.Files)
+			for _, number := range content.Start.Damaged {
+				p.damaged[number] = true
+			}
 		}
 		for _, r := range content.Records {
+			if r.Kind == record.Closed {
+				// It is no write. The next one takes its place and its number.
+				p.see(r)
+				continue
+			}
 			if err := p.add(r); err != nil {
 				return nil, err
 			}
@@ -150,7 +163,44 @@ func (p *past) latest() (latest state, found bool) {
 			latest, found = reached, true
 		}
 	}
+	for _, start := range p.listStarts() {
+		if reached := p.walk(start); !found || reached.last > latest.last {
+			latest, found = reached, true
+		}
+	}
 	return latest, found
+}
+
+// listStarts returns starts from lists that need no write before them. When such a list was written, its files had everything on the
+// drive. The starts have the writes directly before the lists too, because a damaged file can need them. Lists with no missing write
+// between them lead to the same state, so there is only one start for all of them.
+func (p *past) listStarts() []journal.Start {
+	var starts []journal.Start
+	var last uint64 // is the last write that can be reached from the starts.
+	for _, number := range slices.Sorted(maps.Keys(p.lists)) {
+		files := p.lists[number]
+		needsMore := func(info journal.FileInfo) bool { return info.Last != number-1 }
+		if number <= last || slices.ContainsFunc(files, needsMore) {
+			continue
+		}
+		starts = append(starts, journal.Start{First: p.firstBefore(number), Files: files})
+		for last = number; p.hasWrite(last + 1); last++ {
+		}
+	}
+	return starts
+}
+
+// firstBefore returns the first write from which none is missing up to a number.
+func (p *past) firstBefore(number uint64) uint64 {
+	for p.hasWrite(number - 1) {
+		number--
+	}
+	return number
+}
+
+func (p *past) hasWrite(number uint64) bool {
+	_, isKnown := p.writes[number]
+	return isKnown
 }
 
 // walk goes from write to write until one is missing.
@@ -185,7 +235,7 @@ func (p *past) between(before, last uint64) []record.Record {
 // reaches reports whether all writes behind a number are known up to the state.
 func (p *past) reaches(before uint64, reached state) bool {
 	for number := before + 1; number < reached.start.First; number++ {
-		if _, isKnown := p.writes[number]; !isKnown {
+		if !p.hasWrite(number) {
 			return false
 		}
 	}
@@ -202,22 +252,11 @@ func replaceFiles(files []journal.FileInfo, replacement journal.Replacement) []j
 	return append(slices.DeleteFunc(slices.Clone(files), isGone), replacement.New...)
 }
 
-// lastOfEach returns the last write of each document of a part, up to a number and in the order of the numbers. It ends at the first
-// write that is missing, because that can be a newer version of any older one.
-func (p *past) lastOfEach(wanted part.Part, last uint64) []record.Record {
-	var found []record.Record
-	seen := make(map[string]bool)
-	for number := last; ; number-- {
-		r, isKnown := p.writes[number]
-		if !isKnown {
-			slices.Reverse(found)
-			return found
-		}
-		if isIn(wanted, r) && !seen[r.ID] {
-			seen[r.ID] = true
-			found = append(found, r)
-		}
-	}
+// writesOf returns the writes to the documents of a part up to a number. It begins behind the last write that is missing, because that
+// can be a newer version of any older one. It has versions that were replaced later too, so that the journals are not the only place
+// that has them. One changed byte there would look as if anything could be missing.
+func (p *past) writesOf(wanted part.Part, last uint64) []record.Record {
+	return slices.DeleteFunc(p.between(p.firstBefore(last+1)-1, last), func(found record.Record) bool { return !isIn(wanted, found) })
 }
 
 // isIn reports whether a record is a write to a document of the part.

@@ -32,6 +32,12 @@ type Start struct {
 	First uint64
 	// Files are all data files when the journal started. It is nil if the previous journal is still needed to know them.
 	Files []FileInfo `json:",omitempty"`
+	// Damaged are the data files that recovery found damaged before it wrote the journal. They can have writes that got lost and whose
+	// numbers were used again.
+	Damaged []uint64 `json:",omitempty"`
+	// Copied is the last write that recovery took from older journals, or 0. They are removed only when all of these writes are on the
+	// drive in this journal.
+	Copied uint64 `json:",omitempty"`
 }
 
 // Replacement says that the files New have the documents of the file Old from now on.

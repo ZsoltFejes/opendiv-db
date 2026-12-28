@@ -15,8 +15,7 @@ import (
 // The tests in this file interrupt recovery at each of its operations, once or twice in a row, by kills and by power failures.
 
 // interruptions calls visit for each way to interrupt the first opening of the collection that prepare returns, and also the next one
-// if isTwice is true. It does everything with a power failure several times,
-// because each one takes something else.
+// if isTwice is true. It does everything with a power failure several times, because each one takes something else.
 func interruptions(t *testing.T, rounds int, isTwice bool, prepare func() *simulated.Disk, visit func(t *testing.T, d *simulated.Disk, isPowerFailure bool)) {
 	t.Helper()
 	interrupt := func(d *simulated.Disk, isPowerFailure bool) {
@@ -118,12 +117,7 @@ func TestDamageAfterInterruptedRecovery(t *testing.T) {
 				return // Open cannot tell it from the one before.
 			}
 			previous = seen
-			for _, path := range files(t, d, "") {
-				d.SetContent(path, nil)
-			}
-			for path, right := range before {
-				d.SetContent(path, []byte(right))
-			}
+			restoreFiles(t, d, before)
 			d.SetContent(journals[0], []byte(damaged))
 			s, err := shelf.Open(d, folder, plain())
 			if err != nil {
@@ -145,6 +139,9 @@ func TestDamageAfterInterruptedRecovery(t *testing.T) {
 		if !isPowerFailure { // Otherwise, the end of the data file can be lost too, so nothing says what a cut journal had.
 			for place := 0; place < len(content); place += 13 {
 				expectNotOld(fmt.Sprintf("cut at %d of %d", place, len(content)), content[:place])
+			}
+			for _, place := range recordEnds([]byte(content)) {
+				expectNotOld(fmt.Sprintf("cut behind a record at %d of %d", place, len(content)), content[:place])
 			}
 		}
 		changed := []byte(content)

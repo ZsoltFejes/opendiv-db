@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -225,13 +227,15 @@ func TestCutJournalIsNoticed(t *testing.T) {
 		d.Restart()
 		path := files(t, d, ".journal")[0]
 		before := allFiles(t, d)
+		var previous journalSeen
 		for length := range len(before[path]) {
-			for _, other := range files(t, d, "") {
-				d.SetContent(other, nil)
+			// Open cannot tell the journal from the one before if both read the same.
+			seen := seeJournal(t, d, plain().Keys, path, before[path][:length])
+			if length != empty && reflect.DeepEqual(seen, previous) {
+				continue
 			}
-			for other, content := range before {
-				d.SetContent(other, []byte(content))
-			}
+			previous = seen
+			restoreFiles(t, d, before)
 			d.SetContent(path, []byte(before[path][:length]))
 			s, err := shelf.Open(d, folder, plain())
 			switch {
@@ -699,7 +703,7 @@ func TestLeftoverFileShowsMissingWrites(t *testing.T) {
 	expectRefused(t, d, plain(), record.ErrDamaged)
 }
 
-// A journal that ends with record.Closed is complete only if no other one goes on after it.
+// A journal that ends with record.Closed is complete only if no other one goes on after it. The next write has the number of this record.
 func TestJournalAfterClosedOneCounts(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
@@ -709,15 +713,52 @@ func TestJournalAfterClosedOneCounts(t *testing.T) {
 	closed := records[len(records)-1]
 	list, err := journal.Files(records[len(records)-2])
 	check(t, err)
-	created, err := journal.Create(d, folder, 9, encryption.Plain{}, journal.Start{First: closed.Number + 1, Files: list})
+	created, err := journal.Create(d, folder, 9, encryption.Plain{}, journal.Start{First: closed.Number, Files: list})
 	check(t, err)
-	check(t, created.Write(record.Record{Kind: record.Document, Number: closed.Number + 1, ID: "pear", Body: []byte("1")}))
+	check(t, created.Write(record.Record{Kind: record.Document, Number: closed.Number, ID: "pear", Body: []byte("1")}))
 	created.Commit()
 	check(t, created.Close())
 	expect(t, open(t, d, plain()), map[string]string{"apple": "1", "pear": "1"})
 }
 
-// Somebody put back an old copy of the journal, which says that the collection was closed. The data file knows better.
+// The closing record is gone from the drive before anything else is written, so a power failure cannot bring it back.
+func TestFirstWriteRemovesClosingRecord(t *testing.T) {
+	for seed := range uint64(20) {
+		d := newDisk(t)
+		s := open(t, d, plain())
+		write(t, s, "apple", "1")
+		check(t, s.Close())
+		if !onlyJournal(t, d).Closed {
+			t.Fatal("after Close, the journal does not say that the collection was closed")
+		}
+		write(t, open(t, d, plain()), "apple", "2")
+		clone := d.Clone(rand.New(rand.NewPCG(seed, 1)))
+		clone.FailPower()
+		if onlyJournal(t, clone).Closed {
+			t.Fatalf("seed %d: after a write and a power failure, the journal says that the collection was closed", seed)
+		}
+	}
+}
+
+// onlyJournal reads the only journal, which can have a torn end.
+func onlyJournal(t *testing.T, d *simulated.Disk) journal.Content {
+	t.Helper()
+	return journalOf(t, d, files(t, d, ".journal")[0])
+}
+
+func journalOf(t *testing.T, d *simulated.Disk, path string) journal.Content {
+	t.Helper()
+	var number uint64
+	_, err := fmt.Sscanf(path, folder+"/%d", &number)
+	check(t, err)
+	content, err := journal.Read(d, folder, number, plain().Keys)
+	if err != nil && !errors.Is(err, record.ErrDamaged) {
+		t.Fatal(err)
+	}
+	return content
+}
+
+// Somebody put back an old copy of the journal, which says that the collection was closed. The data file has the write that came next.
 func TestOldJournalOfClosedCollection(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
@@ -728,7 +769,7 @@ func TestOldJournalOfClosedCollection(t *testing.T) {
 	write(t, open(t, d, plain()), "apple", "2")
 	d.Restart()
 	d.SetContent(path, old)
-	expectRefused(t, d, plain(), record.ErrDamaged)
+	expect(t, open(t, d, plain()), map[string]string{"apple": "2"})
 }
 
 // A file that is shorter than it was on the drive is damaged. It stays as it is, although nothing in it is wrong.

@@ -52,3 +52,12 @@ func (s *Shelf) DataFiles() []uint64 {
 	slices.Sort(numbers)
 	return numbers
 }
+
+// DamagedFiles returns the numbers of the data files that others follow.
+func (s *Shelf) DamagedFiles() []uint64 {
+	var numbers []uint64
+	for _, one := range s.members.Load().sorted {
+		numbers = append(numbers, one.damaged...)
+	}
+	return numbers
+}

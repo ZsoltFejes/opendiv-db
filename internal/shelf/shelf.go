@@ -286,6 +286,7 @@ func (s *Shelf) writeEnd() error {
 	if err := s.journal.Flush(); err != nil {
 		return err
 	}
+	s.proven = s.next - 1 // The next records say so, in case that everything before them gets damaged.
 	for _, one := range s.members.Load().sorted {
 		if err := one.file.Flush(); err != nil {
 			return err

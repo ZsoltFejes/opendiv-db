@@ -226,6 +226,30 @@ func countRecords(d *simulated.Disk, path string) int {
 	return bytes.Count(d.Content(path), []byte("\xffODR"))
 }
 
+// recordEnds returns places in a file where a record ends or its copy begins. A file that is cut there looks as if nothing was missing.
+func recordEnds(content []byte) (ends []int) {
+	for position := range content {
+		if bytes.HasPrefix(content[position:], []byte("\xffODR")) {
+			// There can be zeros between two copies of a record.
+			ends = append(ends, len(bytes.TrimRight(content[:position], "\x00")), position)
+		}
+	}
+	return ends
+}
+
+// restoreFiles brings back all files of the collection as they were.
+func restoreFiles(t testing.TB, d *simulated.Disk, before map[string]string) {
+	t.Helper()
+	for _, path := range files(t, d, "") {
+		if _, existed := before[path]; !existed {
+			d.SetContent(path, nil)
+		}
+	}
+	for path, content := range before {
+		d.SetContent(path, []byte(content))
+	}
+}
+
 // damageRecord changes a byte in the head of a record. The records of a file are counted from 0, and copies count too.
 func damageRecord(t testing.TB, d *simulated.Disk, path string, index int) {
 	t.Helper()

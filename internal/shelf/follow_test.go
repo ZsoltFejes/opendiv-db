@@ -251,6 +251,7 @@ func TestReplacementThatCannotBeTakenBackKeepsItsFile(t *testing.T) {
 	hook := &flushHook{Disk: d}
 	s := open(t, hook, plain())
 	write(t, s, "apple", "1")
+	check(t, s.Flush())
 	fail := func(path string) error {
 		if path == files(t, d, ".journal")[0] {
 			return errTest
