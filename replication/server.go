@@ -108,9 +108,9 @@ var errNotServing = errors.New("the server does not run")
 // all changes, because only then nothing from before is missing. It counts until its connection is closed. If the network is
 // cut without a sign, the server closes it only after up to two minutes.
 //
-// One backup that has everything is enough, and WaitForBackup does not say which one it is. If there are several, check in
-// Status of the one that takes over that it is up to date. Status also reports documents that cannot be copied. They do not
-// keep WaitForBackup from returning nil, and changes that another program made are not noticed.
+// One backup that has everything is enough, and WaitForBackup does not say which one it is. If there are several, stop all
+// except the one that takes over before. Its Status reports documents that cannot be copied. They do not keep WaitForBackup
+// from returning nil, and changes that another program made are not noticed.
 //
 // It returns an error at once if the server does not run, as soon as the server ends, and at the latest when ctx ends. An error
 // means that nobody confirmed the changes, and says why. The backup can have them nevertheless.

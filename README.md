@@ -193,7 +193,7 @@ if err := server.WaitForBackup(ctx); err != nil {
 }
 ```
 
-It returns nil when a connected backup has stored every change made so far, and an error at the latest when `ctx` ends. Only a backup that has compared all documents since the server was started counts, so check first that `UpToDate` in its `Status` is recent and that `NotCopiedCount` is 0, because documents that could not be copied do not keep `WaitForBackup` from returning nil. If several backups are connected, one that has everything is enough, and `WaitForBackup` does not say which one. Then also check `Status` of the backup that you promote afterwards: `UpToDate` must be later than the last change.
+It returns nil when a connected backup has stored every change made so far, and an error at the latest when `ctx` ends. Only a backup that has compared all documents since the server was started counts, so check first that `UpToDate` in its `Status` is recent and that `NotCopiedCount` is 0, because documents that could not be copied do not keep `WaitForBackup` from returning nil. If there are several backups, stop all except the one that takes over before you call `WaitForBackup`. One that has everything is enough, and `WaitForBackup` does not say which one it is. `UpToDate` does not show it either, because it can be later than a change that the backup does not have yet. If a backup did not end by itself but its network was cut, wait two minutes until the server has noticed that.
 
 ### Containers and Kubernetes
 
