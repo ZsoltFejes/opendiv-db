@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"testing"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
@@ -302,21 +301,28 @@ func TestPromoteForgetsTheOldMainCopy(t *testing.T) {
 
 func TestPositionBelongsToItsSource(t *testing.T) {
 	replica := openReplica(t, opendivdb.Config{})
-	var follower sync.WaitGroup
-	follower.Go(func() {
+	followed := make(chan struct{})
+	go func() {
+		defer close(followed)
 		for round := range 40 {
 			name := strconv.Itoa(round % 2)
 			if err := replica.Follow(name, opendivdb.Position{Run: name, Count: uint64(round + 1)}); err != nil {
 				t.Errorf("Follow: %v", err)
 			}
 		}
-	})
-	for range 2000 {
+	}()
+	for running := true; running; {
+		select {
+		case <-followed:
+			running = false
+		default:
+		}
 		if source, position := replica.Position(); source != position.Run {
-			t.Fatalf("Position returned %q with %v", source, position)
+			t.Errorf("Position returned %q with %v", source, position)
+			running = false
 		}
 	}
-	follower.Wait()
+	<-followed
 }
 
 func TestDatabaseKeepsItsFolder(t *testing.T) {
