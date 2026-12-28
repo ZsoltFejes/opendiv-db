@@ -2,6 +2,7 @@ package shelf_test
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
@@ -140,5 +142,197 @@ func TestRemovedFolderConfirmsNothing(t *testing.T) {
 				t.Errorf("Write returned %v, want ErrUnavailable", err)
 			}
 		})
+	}
+}
+
+// expect compares all documents.
+func expect(t testing.TB, s *shelf.Shelf, want map[string]string) {
+	t.Helper()
+	if got := contents(t, s); !maps.Equal(got, want) {
+		t.Fatalf("the collection has %v, want %v", got, want)
+	}
+}
+
+// If the failed write had used up its number, the next one would have a gap before it, and recovery would end there.
+func TestFailedWriteUsesNoNumber(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "before", "1")
+	d.SetSpace(0)
+	if _, err := s.Write("failed", []byte("1")); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("Write returned %v, want ENOSPC", err)
+	}
+	d.SetSpace(-1)
+	write(t, s, "after", "1")
+	d.Restart()
+	expect(t, open(t, d, plain()), map[string]string{"before": "1", "after": "1"})
+}
+
+// The files are cut back after a failed write. If only the cut got lost, the failed write would be there again.
+func TestFailedWriteDoesNotReturnAfterPowerFailure(t *testing.T) {
+	for seed := range uint64(1000) {
+		d := diskOf(t, seed)
+		hook := &flushHook{Disk: d}
+		s := open(t, hook, plain())
+		write(t, s, "before", "1")
+		check(t, s.Flush())
+		// Everything is written, but the drive reports an error.
+		failing := []string{".data", ".journal"}[seed%2]
+		hook.after = func(path string) error {
+			if strings.HasSuffix(path, failing) {
+				return errTest
+			}
+			return nil
+		}
+		if _, err := s.Write("failed", []byte("1")); !errors.Is(err, errTest) || errors.Is(err, shelf.ErrUnavailable) {
+			t.Fatalf("Write returned %v, want only the error of the drive", err)
+		}
+		hook.after = nil
+		write(t, s, "later", "1")
+		write(t, s, "last", "1")
+		d.FailPower()
+		got := contents(t, open(t, d, plain()))
+		if got["before"] != "1" || got["failed"] != "" || got["last"] != "" && got["later"] == "" {
+			t.Fatalf("seed %d: the collection has %v", seed, got)
+		}
+	}
+}
+
+// A power failure at any time while a collection is created must not leave a journal without the data file that it names.
+func TestJournalNeverNamesUnflushedFile(t *testing.T) {
+	interruptCreation(t, func(d *simulated.Disk) { d.FailPower() })
+}
+
+// Files of an interrupted creation look like a collection that lost something.
+func TestInterruptedCreationIsNoDamage(t *testing.T) {
+	interruptCreation(t, func(d *simulated.Disk) { d.Restart() })
+}
+
+// interruptCreation stops the program at each operation that creates a collection. The next one must be able to use it.
+func interruptCreation(t *testing.T, interrupt func(d *simulated.Disk)) {
+	for seed := range uint64(20) {
+		for operation, isComplete := 0, false; !isComplete; operation++ {
+			d := diskOf(t, seed)
+			d.StopAfter(operation)
+			_, err := shelf.Open(d, folder, plain())
+			isComplete = err == nil
+			interrupt(d)
+			s, err := shelf.Open(d, folder, flushing())
+			if err != nil {
+				t.Fatalf("seed %d: interrupted at operation %d, the collection does not open: %v", seed, operation, err)
+			}
+			expect(t, s, map[string]string{})
+			if damaged := files(t, d, ".damaged"); len(damaged) > 0 {
+				t.Fatalf("seed %d: interrupted at operation %d, there are damaged files: %v", seed, operation, damaged)
+			}
+			write(t, s, "apple", "1")
+			d.FailPower()
+			expect(t, open(t, d, plain()), map[string]string{"apple": "1"})
+		}
+	}
+}
+
+// The files, their names, the folder of the collection and its name must all be on the drive.
+func TestFirstWriteSurvivesWithItsFolders(t *testing.T) {
+	for seed := range uint64(100) {
+		d := diskOf(t, seed)
+		write(t, open(t, d, flushing()), "apple", "1")
+		d.FailPower()
+		if _, err := d.Entries(folder); err != nil {
+			t.Fatalf("seed %d: the folder of the collection: %v", seed, err)
+		}
+		expect(t, open(t, d, plain()), map[string]string{"apple": "1"})
+	}
+}
+
+// failFlush makes a flush of the journal fail.
+func failFlush(t *testing.T, d *simulated.Disk, s *shelf.Shelf) {
+	t.Helper()
+	d.SetFailures(1)
+	defer d.SetFailures(0)
+	if err := s.Flush(); !errors.Is(err, simulated.ErrFailed) || !errors.Is(err, shelf.ErrUnavailable) {
+		t.Fatalf("Flush returned %v, want the error of the drive and ErrUnavailable", err)
+	}
+}
+
+func TestFailedFlushStopsChanges(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "confirmed", "1")
+	check(t, s.Flush())
+	write(t, s, "apple", "1")
+	failFlush(t, d, s)
+	// The drive works again, but another flush would not write what the failed one forgot.
+	if _, err := s.Write("pear", []byte("1")); !errors.Is(err, shelf.ErrUnavailable) {
+		t.Errorf("Write returned %v, want ErrUnavailable", err)
+	}
+	expect(t, s, map[string]string{"confirmed": "1", "apple": "1"})
+	d.Restart()
+	expect(t, open(t, d, plain()), map[string]string{"confirmed": "1", "apple": "1"})
+}
+
+// The next program can read what the failed flush did not write, so it looks as if it was on the drive.
+func TestKilledProgramIsRecovered(t *testing.T) {
+	for seed := range uint64(200) {
+		d := diskOf(t, seed)
+		s := open(t, d, plain())
+		write(t, s, "first", "1")
+		check(t, s.Flush())
+		write(t, s, "second", "1")
+		failFlush(t, d, s)
+		d.Restart()
+		s = open(t, d, flushing())
+		write(t, s, "third", "1")
+		d.FailPower()
+		expect(t, open(t, d, plain()), map[string]string{"first": "1", "second": "1", "third": "1"})
+	}
+}
+
+// The same with the flushes of Close, after which the journal can look complete.
+func TestKilledWhileClosingIsRecovered(t *testing.T) {
+	for seed := range uint64(50) {
+		for failing, isClosed := 0, false; !isClosed; failing++ {
+			d := diskOf(t, seed)
+			hook := &flushHook{Disk: d}
+			s := open(t, hook, plain())
+			write(t, s, "first", "1")
+			flushes := 0
+			hook.before = func(string) error {
+				if flushes++; flushes == failing+1 {
+					d.SetFailures(1)
+				}
+				return nil
+			}
+			isClosed = s.Close() == nil
+			d.SetFailures(0)
+			d.Restart()
+			s = open(t, d, flushing())
+			write(t, s, "second", "1")
+			d.FailPower()
+			expect(t, open(t, d, plain()), map[string]string{"first": "1", "second": "1"})
+		}
+	}
+}
+
+func TestRecoveryReadsOnlyTheEndOfDataFiles(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	for number := range 100 {
+		write(t, s, fmt.Sprint(number), strings.Repeat("1", 1000))
+	}
+	check(t, s.Close())
+	path := files(t, d, ".data")[0]
+	flushed := len(d.Content(path))
+	s = open(t, d, plain())
+	write(t, s, "last", "1")
+	d.Restart()
+	written := len(d.Content(path)) - flushed
+	before := d.BytesRead(path)
+	s = open(t, d, plain())
+	if read := d.BytesRead(path) - before; read > int64(written+record.HeaderSize) {
+		t.Errorf("recovery read %d bytes of a data file of which %d were not flushed", read, written)
+	}
+	if got := contents(t, s); len(got) != 101 {
+		t.Errorf("the collection has %d documents, want 101", len(got))
 	}
 }

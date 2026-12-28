@@ -1,6 +1,7 @@
 package shelf_test
 
 import (
+	"bytes"
 	"errors"
 	"math/rand/v2"
 	"strings"
@@ -23,9 +24,12 @@ func check(t testing.TB, err error) {
 	}
 }
 
-func newDisk(t testing.TB) *simulated.Disk {
+func newDisk(t testing.TB) *simulated.Disk { return diskOf(t, 1) }
+
+// diskOf returns a disk that does the same each time for the same seed.
+func diskOf(t testing.TB, seed uint64) *simulated.Disk {
 	t.Helper()
-	d := simulated.New(rand.New(rand.NewPCG(1, 1)))
+	d := simulated.New(rand.New(rand.NewPCG(seed, 1)))
 	check(t, d.CreateFolder("db"))
 	check(t, d.FlushFolder(""))
 	return d
@@ -87,10 +91,11 @@ func journalRecords(t testing.TB, d disk.Disk) []record.Record {
 	return nil
 }
 
-// flushHook calls a function before each flush of a file.
+// flushHook calls functions before each flush and after each write of a file, whose errors take the place of that of the drive.
 type flushHook struct {
 	disk.Disk
 	before func(path string) error
+	after  func(path string) error
 }
 
 type hookedFile struct {
@@ -125,4 +130,50 @@ func (f hookedFile) Flush() error {
 	return f.File.Flush()
 }
 
+func (f hookedFile) WriteAt(data []byte, offset int64) (int, error) {
+	count, err := f.File.WriteAt(data, offset)
+	if err == nil && f.hook.after != nil {
+		err = f.hook.after(f.path)
+	}
+	return count, err
+}
+
 var errTest = errors.New("only for this test")
+
+// state returns what a user learns about a document: its data, "missing" or "unreadable".
+func state(t testing.TB, s *shelf.Shelf, id string) string {
+	t.Helper()
+	document, err := s.Read(id)
+	switch {
+	case errors.Is(err, shelf.ErrNotFound):
+		return "missing"
+	case errors.Is(err, shelf.ErrUnreadable):
+		return "unreadable"
+	}
+	check(t, err)
+	return string(document.Data)
+}
+
+func expectStates(t testing.TB, s *shelf.Shelf, want map[string]string) {
+	t.Helper()
+	for id, wanted := range want {
+		if got := state(t, s, id); got != wanted {
+			t.Errorf("document %s is %s, want %s", id, got, wanted)
+		}
+	}
+}
+
+// damageRecord changes a byte in the head of a record. The records of a file are counted from 0, and copies count too.
+func damageRecord(t testing.TB, d *simulated.Disk, path string, index int) {
+	t.Helper()
+	content, place := d.Content(path), 0
+	for range index + 1 {
+		next := bytes.Index(content[place:], []byte("\xffODR"))
+		if next < 0 {
+			t.Fatalf("%s has no record %d", path, index)
+		}
+		place += next + 1
+	}
+	content[place+record.FrameSize] ^= 1
+	d.SetContent(path, content)
+}

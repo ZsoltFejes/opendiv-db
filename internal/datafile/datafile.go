@@ -58,14 +58,15 @@ type File struct {
 	written, flushed atomic.Uint64
 }
 
-// Create creates a data file without documents. Nothing of it is flushed.
-func Create(d disk.Disk, folder string, number uint64, keys record.Keys) (*File, error) {
+// Create creates a data file without documents. Nothing of it is flushed. If the file follows a damaged one, it is not known what
+// the documents are that it does not have.
+func Create(d disk.Disk, folder string, number uint64, follows bool, keys record.Keys) (*File, error) {
 	header := record.NewHeader(record.DataFile, number)
 	encoded, err := header.Encode(keys)
 	if err != nil {
 		return nil, err
 	}
-	created, err := Open(d, folder, header, Extent{Length: record.HeaderSize}, false, keys)
+	created, err := Open(d, folder, header, Extent{Length: record.HeaderSize}, follows, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -80,14 +81,36 @@ func Create(d disk.Disk, folder string, number uint64, keys record.Keys) (*File,
 	return created, nil
 }
 
-// Open returns the data file with this header, of which extent is used. It does not look at the file. If the file follows a
-// damaged one, it is not known what the documents are that it does not have.
+// Open returns the data file with this header, of which extent is used. It does not look at the file. Follows is the same as for
+// Create.
 func Open(d disk.Disk, folder string, header record.Header, extent Extent, follows bool, keys record.Keys) (*File, error) {
 	codec, err := record.NewCodec(header, keys)
 	if err != nil {
 		return nil, err
 	}
 	return &File{disk: d, path: filepath.Join(folder, Name(header.Number)), header: header, codec: codec, extent: extent, follows: follows}, nil
+}
+
+// ReadHeader reads the header of a data file that is in no list. It returns record.ErrDamaged if there is none, and
+// record.ErrWrongKey or record.ErrNewerVersion if this program must not use the file.
+func ReadHeader(d disk.Disk, folder string, number uint64, keys record.Keys) (record.Header, error) {
+	path := filepath.Join(folder, Name(number))
+	file, err := d.Open(path)
+	if err != nil {
+		return record.Header{}, describe(path, err)
+	}
+	content, _, err := disk.ReadAround(file, 0, record.HeaderSize)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return record.Header{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	header, err := record.DecodeHeader(content, keys)
+	if err == nil && (header.Kind != record.DataFile || header.Number != number) {
+		err = fmt.Errorf("%w: it is another file", record.ErrDamaged)
+	}
+	if err != nil {
+		return record.Header{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return header, nil
 }
 
 // Header returns the header of the file.
@@ -316,26 +339,32 @@ func (f *File) Cut() error {
 }
 
 // Search returns all records that can be found in a file from position on, also behind its extent and after damage. Those whose
-// content is damaged are left out. It returns record.ErrNewerVersion if a newer version of the library wrote one of them.
-func (f *File) Search(position int64) (records []record.Record, err error) {
+// content is damaged are left out. Complete says that there is nothing else in this part of the file. Search returns
+// record.ErrNewerVersion if a newer version of the library wrote one of the records.
+func (f *File) Search(position int64) (records []record.Record, complete bool, err error) {
 	err = f.use(func(file disk.File) error {
 		size, err := file.Size()
 		if err != nil {
 			return err
 		}
-		content, _, err := disk.ReadAround(file, position, size-position)
+		content, isReadable, err := disk.ReadAround(file, position, size-position)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", f.path, err)
 		}
+		end := position // of the records that follow each other from position on
 		for stored, err := range f.codec.Search(content, position) {
 			switch {
 			case err == nil:
 				records = append(records, stored.Record)
+				if stored.Position == end {
+					end += stored.Length
+				}
 			case !errors.Is(err, record.ErrBodyDamaged):
 				return fmt.Errorf("reading %s: %w", f.path, err)
 			}
 		}
+		complete = isReadable && end == size
 		return nil
 	})
-	return records, err
+	return records, complete, err
 }

@@ -36,7 +36,8 @@ type Journal struct {
 	end    int64
 	// pending is the size of what was written since the last Commit.
 	pending int64
-	// isUnsettled says that something can be behind the end, because a write was neither committed nor discarded.
+	// isUnsettled says that something can be behind the end, because a write was neither committed nor discarded, or because the
+	// journal was closed.
 	isUnsettled bool
 	buffer      []byte
 }
@@ -70,6 +71,16 @@ func Create(d disk.Disk, folder string, number uint64, keys record.Keys, start S
 	return created, nil
 }
 
+// EmptySize returns the size of a journal that has no records yet.
+func EmptySize(start Start, keys record.Keys) (int64, error) {
+	empty, err := newJournal("", record.NewHeader(record.Journal, 0), keys)
+	if err != nil {
+		return 0, err
+	}
+	encoded, err := empty.encode(startRecord(start), recordsStart)
+	return recordsStart + int64(len(encoded)), err
+}
+
 func newJournal(folder string, header record.Header, keys record.Keys) (*Journal, error) {
 	codec, err := record.NewCodec(header, keys)
 	if err != nil {
@@ -78,8 +89,12 @@ func newJournal(folder string, header record.Header, keys record.Keys) (*Journal
 	return &Journal{path: filepath.Join(folder, Name(header.Number)), number: header.Number, codec: codec}, nil
 }
 
-// Open opens a journal for writing behind the content that Read found.
+// Open opens a journal that is closed, for writing in the place of record.Closed. The flush of this record can have failed, which
+// nobody can find out any more, so Discard must remove it before the first Write.
 func Open(d disk.Disk, folder string, content Content, keys record.Keys) (*Journal, error) {
+	if !content.Closed {
+		return nil, fmt.Errorf("opening journal %d: it is not closed", content.header.Number)
+	}
 	opened, err := newJournal(folder, content.header, keys)
 	if err != nil {
 		return nil, err
@@ -87,7 +102,7 @@ func Open(d disk.Disk, folder string, content Content, keys record.Keys) (*Journ
 	if opened.file, err = d.Open(opened.path); err != nil {
 		return nil, fmt.Errorf("opening journal: %w", err)
 	}
-	opened.end = content.end
+	opened.end, opened.isUnsettled = content.last, true
 	return opened, nil
 }
 
@@ -100,15 +115,9 @@ func (j *Journal) Size() int64 { return j.end }
 // Write writes a record behind the end, or twice if everything depends on it. It counts only after Commit, and Discard takes it
 // back, which is also necessary after an error.
 func (j *Journal) Write(r record.Record) error {
-	encoded, err := j.codec.Append(j.buffer[:0], j.end, r)
+	encoded, err := j.encode(r, j.end)
 	if err != nil {
 		return err
-	}
-	if isTwice(r.Kind) {
-		encoded = append(encoded, make([]byte, copyDistance)...)
-		if encoded, err = j.codec.Append(encoded, j.end+int64(len(encoded)), r); err != nil {
-			return err
-		}
 	}
 	if cap(encoded) <= largestBuffer {
 		j.buffer = encoded
@@ -121,13 +130,23 @@ func (j *Journal) Write(r record.Record) error {
 	return nil
 }
 
+// encode returns a record for this place, with its copy if it has one. The result is only valid until the next call.
+func (j *Journal) encode(r record.Record, position int64) ([]byte, error) {
+	encoded, err := j.codec.Append(j.buffer[:0], position, r)
+	if err != nil || !isTwice(r.Kind) {
+		return encoded, err
+	}
+	encoded = append(encoded, make([]byte, copyDistance)...)
+	return j.codec.Append(encoded, position+int64(len(encoded)), r)
+}
+
 // Commit makes the written record a part of the journal.
 func (j *Journal) Commit() {
 	j.end += j.pending
 	j.pending, j.isUnsettled = 0, false
 }
 
-// Discard removes what was written since the last Commit, and waits until that is on the drive.
+// Discard removes what is behind the last committed record, and waits until that is on the drive.
 func (j *Journal) Discard() error {
 	if !j.isUnsettled {
 		return nil

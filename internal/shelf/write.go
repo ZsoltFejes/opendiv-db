@@ -63,7 +63,7 @@ const (
 // change writes the record that prepare returns. Nobody else changes the file in between.
 func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Record, action, error)) (written record.Record, changed bool, err error) {
 	hash := part.Hash(id)
-	for {
+	for isFollowed := false; ; {
 		target, err := s.members.Load().find(hash)
 		if err != nil {
 			return record.Record{}, false, err
@@ -77,6 +77,14 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 		target.gate.Unlock()
 		if err != nil && !s.isCurrent(target) {
 			continue // The file was closed meanwhile.
+		}
+		if isFileDamage(err) && !isFollowed {
+			isFollowed = true
+			followErr := s.follow(target)
+			if followErr == nil {
+				continue
+			}
+			err = errors.Join(err, followErr)
 		}
 		if err == nil && s.settings.FlushWrites {
 			err = s.waitFor(number)
@@ -129,6 +137,9 @@ func (s *Shelf) append(target *datafile.File, added record.Record, isStamped boo
 	if isStamped {
 		added.Time = s.now()
 	}
+	if err := s.goOn(); err != nil {
+		return record.Record{}, err
+	}
 	added.Number, added.Proven = s.next, s.proven
 	stored, err := target.Write(added)
 	if err == nil {
@@ -150,11 +161,23 @@ func (s *Shelf) append(target *datafile.File, added record.Record, isStamped boo
 	return added, nil
 }
 
+// goOn makes a journal that says that everything was flushed usable for the next record. It is called with writing held.
+func (s *Shelf) goOn() error {
+	if !s.isEnded {
+		return nil
+	}
+	if err := s.journal.Discard(); err != nil {
+		s.fail(err)
+		return s.failure
+	}
+	s.isEnded = false
+	return nil
+}
+
 // commit makes the last record of the journal count. It is called with writing held.
 func (s *Shelf) commit() {
 	s.journal.Commit()
 	s.next++
-	s.isEnded = false
 	if !s.isFlushNeeded {
 		s.isFlushNeeded = true
 		if s.settings.NeedsFlush != nil {
@@ -165,9 +188,16 @@ func (s *Shelf) commit() {
 
 // log writes a record that is only in the journal. It is called with writing held.
 func (s *Shelf) log(added record.Record) error {
+	if err := s.goOn(); err != nil {
+		return err
+	}
 	added.Number, added.Proven = s.next, s.proven
 	if err := s.journal.Write(added); err != nil {
-		return errors.Join(err, s.journal.Discard())
+		if discardErr := s.journal.Discard(); discardErr != nil {
+			s.fail(discardErr)
+			err = errors.Join(err, s.failure)
+		}
+		return err
 	}
 	s.commit()
 	return nil

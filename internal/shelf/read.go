@@ -49,13 +49,18 @@ func (m *member) rangeDamage(reason error) *DamageError {
 
 // explain turns an error of a data file into one of this package.
 func (s *Shelf) explain(from *member, id string, err error) error {
+	var damage *DamageError
 	switch {
+	case errors.As(err, &damage) || errors.Is(err, ErrUnavailable):
+		return err // It is explained already.
 	case errors.Is(err, record.ErrNewerVersion):
 		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	case errors.Is(err, record.ErrBodyDamaged):
 		return &DamageError{ID: id, Reason: err}
 	case errors.Is(err, record.ErrDamaged):
-		return from.rangeDamage(err)
+		damage = from.rangeDamage(err)
+		damage.Files = append(slices.Clone(damage.Files), from.file.Header().Number)
+		return damage
 	}
 	return err
 }
@@ -63,7 +68,7 @@ func (s *Shelf) explain(from *member, id string, err error) error {
 // Read returns a document, ErrNotFound if there is none, or a DamageError.
 func (s *Shelf) Read(id string) (Document, error) {
 	hash := part.Hash(id)
-	for {
+	for isFollowed := false; ; {
 		source, err := s.members.Load().find(hash)
 		if err != nil {
 			return Document{}, err
@@ -71,6 +76,12 @@ func (s *Shelf) Read(id string) (Document, error) {
 		stored, state, err := source.file.Read(id)
 		if err != nil && !s.isCurrent(source) {
 			continue // Other files have its documents now, or the collection was closed.
+		}
+		if isFileDamage(err) && !isFollowed {
+			isFollowed = true
+			if s.follow(source) == nil {
+				continue
+			}
 		}
 		if err != nil {
 			return Document{}, s.explain(source, id, err)
@@ -95,7 +106,7 @@ func (m *member) result(id string, stored record.Stored, state datafile.State) (
 // state. It calls ended before each document, ends with the first error of either function, and with a DamageError if anything is
 // unreadable. Visit must not use the Shelf.
 func (s *Shelf) Scan(ended func() error, visit func(document Document) error) error {
-	for first := uint64(0); ; {
+	for first, isFollowed := uint64(0), false; ; {
 		source, err := s.members.Load().find(first)
 		if err != nil {
 			return err
@@ -123,6 +134,12 @@ func (s *Shelf) Scan(ended func() error, visit func(document Document) error) er
 		if err != nil && !isStarted && !s.isCurrent(source) {
 			continue
 		}
+		if isFileDamage(err) && !isStarted && !isFollowed {
+			isFollowed = true
+			if s.follow(source) == nil {
+				continue
+			}
+		}
 		if err != nil {
 			return s.explain(source, "", err)
 		}
@@ -130,7 +147,7 @@ func (s *Shelf) Scan(ended func() error, visit func(document Document) error) er
 		if last == math.MaxUint64 {
 			return nil
 		}
-		first = last + 1
+		first, isFollowed = last+1, false
 	}
 }
 
@@ -150,7 +167,7 @@ func comparePlaces(one, other place) int {
 func (s *Shelf) After(hash uint64, id string) iter.Seq2[Document, error] {
 	return func(yield func(Document, error) bool) {
 		after := place{hash, id}
-		for first := hash; ; {
+		for first, isFollowed := hash, false; ; {
 			source, err := s.members.Load().find(first)
 			if err != nil {
 				yield(Document{}, err)
@@ -159,6 +176,12 @@ func (s *Shelf) After(hash uint64, id string) iter.Seq2[Document, error] {
 			ids, err := source.file.IDs()
 			if err != nil && !s.isCurrent(source) {
 				continue
+			}
+			if isFileDamage(err) && !isFollowed {
+				isFollowed = true
+				if s.follow(source) == nil {
+					continue
+				}
 			}
 			var damage *DamageError
 			if err != nil {
@@ -179,7 +202,7 @@ func (s *Shelf) After(hash uint64, id string) iter.Seq2[Document, error] {
 			if last == math.MaxUint64 {
 				return
 			}
-			first = last + 1
+			first, isFollowed = last+1, false
 		}
 	}
 }

@@ -24,7 +24,8 @@ type Content struct {
 	Closed bool
 
 	header record.Header
-	end    int64
+	// last is where the last record begins if nothing is wrong.
+	last int64
 }
 
 // Read reads a journal as far as possible. It returns record.ErrDamaged if there is no usable header, and record.ErrWrongKey or
@@ -109,7 +110,6 @@ type reader struct {
 
 func (r *reader) readAll() error {
 	position := min(int64(recordsStart), int64(len(r.stored)))
-	r.found.end = position
 	for position < int64(len(r.stored)) {
 		size, err := r.readNext(position)
 		if err != nil {
@@ -118,8 +118,8 @@ func (r *reader) readAll() error {
 		if size == 0 {
 			return r.search(position)
 		}
+		r.found.last = position
 		position += size
-		r.found.end = position
 	}
 	last := len(r.found.Records) - 1
 	r.found.Closed = !r.found.Damaged && r.found.Start != nil && last >= 0 && r.found.Records[last].Kind == record.Closed

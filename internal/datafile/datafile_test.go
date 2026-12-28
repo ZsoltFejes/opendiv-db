@@ -38,7 +38,7 @@ func newDisk(t testing.TB) *simulated.Disk {
 
 func create(t testing.TB, d disk.Disk, folder string) *datafile.File {
 	t.Helper()
-	file, err := datafile.Create(d, folder, 7, encryption.Plain{})
+	file, err := datafile.Create(d, folder, 7, false, encryption.Plain{})
 	check(t, err)
 	return file
 }
@@ -125,6 +125,13 @@ func TestFollowingFileKnowsItsLimits(t *testing.T) {
 		if _, got, err := following.Read(id); err != nil || got != state {
 			t.Errorf("%s is %v, %v, want %v", id, got, err, state)
 		}
+	}
+	created, err := datafile.Create(d, "db", 8, true, encryption.Plain{})
+	check(t, err)
+	check(t, created.Append(deletion(2, "pear")))
+	expect(t, created, map[string]string{"pear": "deleted"})
+	if state, err := created.State("other"); err != nil || state != datafile.Unknown {
+		t.Errorf("in a new file, another document is %v, %v, want Unknown", state, err)
 	}
 	following.StopFollowing()
 	expect(t, following, map[string]string{"apple": "1", "plum": "unreadable"})
@@ -319,7 +326,7 @@ func TestLargeAndSmallDocuments(t *testing.T) {
 func TestCreateKeepsExistingFile(t *testing.T) {
 	d := newDisk(t)
 	create(t, d, "db")
-	if _, err := datafile.Create(d, "db", 7, encryption.Plain{}); !errors.Is(err, fs.ErrExist) {
+	if _, err := datafile.Create(d, "db", 7, false, encryption.Plain{}); !errors.Is(err, fs.ErrExist) {
 		t.Errorf("Create returned %v, want ErrExist", err)
 	}
 }
@@ -372,4 +379,61 @@ func BenchmarkDataFile(b *testing.B) {
 			file.Commit(written)
 		}
 	})
+}
+
+// Nothing may be deleted that was not read, so it must be known whether something could not be read.
+func TestSearchKnowsWhetherItFoundEverything(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	first, second := document(1, "apple", "1"), document(2, "pear", "2")
+	check(t, file.Append(first))
+	middle := file.Extent().Length
+	check(t, file.Append(second))
+	path := "db/" + datafile.Name(7)
+	good := d.Content(path)
+	search := func(position int64, wantComplete bool, want ...record.Record) {
+		t.Helper()
+		records, complete, err := file.Search(position)
+		if err != nil || complete != wantComplete || !slices.EqualFunc(records, want, func(one, other record.Record) bool {
+			return one.Number == other.Number && one.ID == other.ID && bytes.Equal(one.Body, other.Body)
+		}) {
+			t.Errorf("from %d, Search returned %v, %t, %v, want %v, %t", position, records, complete, err, want, wantComplete)
+		}
+	}
+	search(record.HeaderSize, true, first, second)
+	search(middle, true, second)
+	search(int64(len(good)), true)
+	for place, found := range map[int64][]record.Record{middle - 1: {second}, middle: {first}, int64(len(good)) - 1: {first}} {
+		changed := bytes.Clone(good)
+		changed[place] ^= 1
+		d.SetContent(path, changed)
+		search(record.HeaderSize, false, found...)
+	}
+	d.SetContent(path, append(bytes.Clone(good), 0))
+	search(record.HeaderSize, false, first, second)
+	d.SetContent(path, good)
+	d.FailReads(path, middle, middle+1)
+	search(middle, false)
+}
+
+func TestReadHeader(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	path := "db/" + datafile.Name(7)
+	if header, err := datafile.ReadHeader(d, "db", 7, encryption.Plain{}); err != nil || header != file.Header() {
+		t.Errorf("ReadHeader returned %v, %v, want %v", header, err, file.Header())
+	}
+	keys, err := encryption.NewKeys("only for tests, 26 characters", "")
+	check(t, err)
+	if _, err := datafile.ReadHeader(d, "db", 7, keys); !errors.Is(err, record.ErrWrongKey) {
+		t.Errorf("with another key, ReadHeader returned %v, want ErrWrongKey", err)
+	}
+	good := d.Content(path)
+	d.SetContent("db/"+datafile.Name(8), good)
+	d.SetContent(path, good[:record.HeaderSize-1])
+	for number, reason := range map[uint64]string{7: "a cut header", 8: "the header of another file", 9: "no file"} {
+		if _, err := datafile.ReadHeader(d, "db", number, encryption.Plain{}); !errors.Is(err, record.ErrDamaged) {
+			t.Errorf("with %s, ReadHeader returned %v, want ErrDamaged", reason, err)
+		}
+	}
 }

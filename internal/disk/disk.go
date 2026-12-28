@@ -49,6 +49,8 @@ type Disk interface {
 	CreateFolder(path string) error
 	// Entries returns the content of a folder in the order of the names.
 	Entries(path string) ([]Entry, error)
+	// FlushFolder waits until the names in a folder are on the drive. Unlike with files, a call that succeeds after a failed one
+	// covers everything, because a file system that cannot write its own journal accepts no more changes.
 	FlushFolder(path string) error
 	// Lock locks a file and creates it if necessary. It returns ErrInUse if somebody holds the lock. The file stays when the
 	// lock is closed, because removing it could take it away from the next one.

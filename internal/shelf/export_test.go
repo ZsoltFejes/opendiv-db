@@ -1,0 +1,33 @@
+package shelf
+
+import "slices"
+
+// LastWrite returns the number of the last write that counts.
+func (s *Shelf) LastWrite() uint64 {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	return s.next - 1
+}
+
+// LastFlushed returns the number of the last write that is known to be on the drive.
+func (s *Shelf) LastFlushed() uint64 {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	return s.proven
+}
+
+// Follow returns a function that starts a file that follows the first data file of now. It can be called again.
+func (s *Shelf) Follow() func() error {
+	first := s.members.Load().sorted[0]
+	return func() error { return s.follow(first) }
+}
+
+// DataFiles returns the numbers of all data files that the collection needs, with the damaged ones that others follow.
+func (s *Shelf) DataFiles() []uint64 {
+	var numbers []uint64
+	for _, one := range s.members.Load().sorted {
+		numbers = append(append(numbers, one.file.Header().Number), one.damaged...)
+	}
+	slices.Sort(numbers)
+	return numbers
+}

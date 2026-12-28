@@ -145,6 +145,40 @@ func TestFailedFlushForgets(t *testing.T) {
 	}
 }
 
+// File systems write names through a journal of their own. If that fails, they refuse everything else, so a later flush that succeeds
+// covers all names.
+func TestFailedFolderFlushIsMadeUpFor(t *testing.T) {
+	lost := 0
+	for seed := range uint64(runs) {
+		for _, isRepeated := range []bool{false, true} {
+			d := newDisk(t, seed)
+			check(t, create(t, d, "db/removed", "removed").Flush())
+			check(t, d.FlushFolder("db"))
+			check(t, create(t, d, "db/new", "new").Flush())
+			check(t, d.Remove("db/removed"))
+			d.SetFailures(1)
+			if err := d.FlushFolder("db"); err == nil {
+				t.Fatal("the flush did not fail")
+			}
+			d.SetFailures(0)
+			if isRepeated {
+				check(t, d.FlushFolder("db"))
+			}
+			d.FailPower()
+			isLost := d.Content("db/new") == nil || d.Content("db/removed") != nil
+			if isLost && isRepeated {
+				t.Fatalf("seed %d: a change was lost after a flush that succeeded", seed)
+			}
+			if isLost {
+				lost++
+			}
+		}
+	}
+	if lost == 0 || lost == runs {
+		t.Errorf("after a failed flush, a change was lost %d times in %d runs", lost, runs)
+	}
+}
+
 func TestFailedWriteLeavesAPart(t *testing.T) {
 	d := newDisk(t, 1)
 	file := create(t, d, "db/file", "")

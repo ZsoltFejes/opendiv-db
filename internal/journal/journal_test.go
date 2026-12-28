@@ -251,15 +251,25 @@ func TestDiscardedWriteStaysAwayAfterPowerFailure(t *testing.T) {
 	}
 }
 
-func TestGoingOnAfterClosing(t *testing.T) {
+// The flush of the last record can have failed. A power failure would then leave a hole in front of everything that is behind it.
+func TestGoingOnAfterClosingReplacesTheLastRecord(t *testing.T) {
 	d := newDisk(t)
 	records := sample(t, d, encryption.Plain{})
+	size := len(d.Content(path))
 	opened, err := journal.Open(d, "db", read(t, d, encryption.Plain{}), encryption.Plain{})
 	check(t, err)
-	write(t, opened, document(17, "17"))
+	if after := len(d.Content(path)); after != size {
+		t.Errorf("Open changed the size from %d to %d", size, after)
+	}
+	check(t, opened.Discard())
+	write(t, opened, document(16, "16"))
 	content := read(t, d, encryption.Plain{})
-	if len(content.Records) != len(records)+1 || content.Records[len(records)].Number != 17 || content.Closed || content.Damaged {
-		t.Errorf("the journal has %v, closed %t, damaged %t", content.Records, content.Closed, content.Damaged)
+	want := append(records[:len(records)-1], document(16, "16"))
+	if !reflect.DeepEqual(content.Records, want) || content.Closed || content.Damaged || content.Unfinished {
+		t.Errorf("the journal has %v, closed %t, damaged %t, unfinished %t, want %v", content.Records, content.Closed, content.Damaged, content.Unfinished, want)
+	}
+	if _, err := journal.Open(d, "db", content, encryption.Plain{}); err == nil {
+		t.Error("Open accepted a journal that is not closed")
 	}
 }
 
@@ -299,4 +309,18 @@ func BenchmarkJournal(b *testing.B) {
 			check(b, err)
 		}
 	})
+}
+
+func TestEmptySize(t *testing.T) {
+	for name, keys := range map[string]record.Keys{"plain": encryption.Plain{}, "encrypted": newKeys(t)} {
+		t.Run(name, func(t *testing.T) {
+			d := newDisk(t)
+			start := journal.Start{First: 1, Files: []journal.FileInfo{{Number: 1, Salt: make([]byte, 32), Length: 64}}}
+			created, err := journal.Create(d, "db", 1, keys, start)
+			check(t, err)
+			if size, err := journal.EmptySize(start, keys); err != nil || size != created.Size() {
+				t.Errorf("EmptySize returned %d, %v, want %d", size, err, created.Size())
+			}
+		})
+	}
 }

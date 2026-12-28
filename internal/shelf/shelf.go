@@ -77,7 +77,7 @@ type Shelf struct {
 	proven uint64
 	// isFlushNeeded is true if NeedsFlush was called since the last flush began.
 	isFlushNeeded bool
-	// isEnded is true if the last record of the journal says that everything was flushed.
+	// isEnded is true if the last record of the journal says that everything was flushed. The next change takes its place.
 	isEnded bool
 	// isClosing is true as soon as Close was called.
 	isClosing bool
@@ -118,7 +118,14 @@ func (s *Shelf) open() error {
 	if len(found.journals) == 0 && len(found.data) == 0 {
 		return s.create()
 	}
-	return s.openEnded(found)
+	journals, err := s.readJournals(found.journals)
+	if err != nil {
+		return err
+	}
+	if isOpen, err := s.openEnded(journals); err != nil || isOpen {
+		return err
+	}
+	return s.recover(found, journals)
 }
 
 func (s *Shelf) lockPath() string { return filepath.Join(s.folder, LockName) }
@@ -157,35 +164,33 @@ func (s *Shelf) newNumber() uint64 {
 
 // create makes the files of a new collection. Nothing can be confirmed before all of them and their names are on the drive.
 func (s *Shelf) create() error {
-	file, err := datafile.Create(s.disk, s.folder, s.newNumber(), s.settings.Keys)
+	first, err := s.createMember(successor{part: part.Part{}, fill: func(*datafile.File) error { return nil }})
 	if err != nil {
 		return err
 	}
-	first := &member{part: part.Part{}, file: file}
 	s.members.Store(newMembers([]*member{first}))
-	first.flushed = file.Extent()
-	if err := file.Flush(); err != nil {
-		return err
-	}
 	// The journal must never name a file that can still get lost.
-	if err := s.disk.FlushFolder(s.folder); err != nil {
-		return fmt.Errorf("flushing folder: %w", err)
+	if err := s.flushFolder(); err != nil {
+		return err
 	}
 	s.next = 1
-	start := journal.Start{First: s.next, Files: s.list()}
-	if s.journal, err = journal.Create(s.disk, s.folder, s.newNumber(), s.settings.Keys, start); err != nil {
-		return err
-	}
-	if err := s.journal.Flush(); err != nil {
+	if s.journal, err = s.createJournal(journal.Start{First: s.next, Files: s.list()}, nil); err != nil {
 		return err
 	}
 	return s.flushFolders()
 }
 
-// flushFolders makes sure that the names of all files are on the drive, and that of the folder too.
-func (s *Shelf) flushFolders() error {
+func (s *Shelf) flushFolder() error {
 	if err := s.disk.FlushFolder(s.folder); err != nil {
 		return fmt.Errorf("flushing folder: %w", err)
+	}
+	return nil
+}
+
+// flushFolders makes sure that the names of all files are on the drive, and that of the folder too.
+func (s *Shelf) flushFolders() error {
+	if err := s.flushFolder(); err != nil {
+		return err
 	}
 	if err := s.disk.FlushFolder(filepath.Dir(s.folder)); err != nil {
 		return fmt.Errorf("flushing the folder above: %w", err)
@@ -193,49 +198,52 @@ func (s *Shelf) flushFolders() error {
 	return nil
 }
 
-// errNotEnded reports that the files are not as Close left them.
-var errNotEnded = errors.New("it was not closed")
+// readJournals returns the content of the journals. Those that cannot be read have none.
+func (s *Shelf) readJournals(numbers []uint64) ([]journal.Content, error) {
+	contents := make([]journal.Content, 0, len(numbers))
+	for _, number := range numbers {
+		content, err := journal.Read(s.disk, s.folder, number, s.settings.Keys)
+		if err != nil && !errors.Is(err, record.ErrDamaged) {
+			return nil, err
+		}
+		contents = append(contents, content)
+	}
+	return contents, nil
+}
 
-// openEnded opens a collection that was closed. It changes nothing, and reads only the journal.
-func (s *Shelf) openEnded(found foundFiles) error {
-	if len(found.journals) != 1 {
-		return errNotEnded
-	}
-	content, err := journal.Read(s.disk, s.folder, found.journals[0], s.settings.Keys)
-	if err != nil {
-		return err
-	}
+// openEnded opens a collection that was closed. It changes nothing, and reads no data file. It reports false if the files are not as
+// Close left them.
+func (s *Shelf) openEnded(journals []journal.Content) (isOpen bool, err error) {
 	// Close writes a list, and then that everything was flushed.
-	if len(content.Records) < 2 || !content.Closed || content.Records[len(content.Records)-2].Kind != record.List {
-		return errNotEnded
+	if len(journals) != 1 || !journals[0].Closed {
+		return false, nil
 	}
-	files, err := journal.Files(content.Records[len(content.Records)-2])
+	records := journals[0].Records
+	if len(records) < 2 || records[len(records)-2].Kind != record.List {
+		return false, nil
+	}
+	files, err := journal.Files(records[len(records)-2])
 	if err != nil {
-		return err
+		return false, err
 	}
 	opened := make([]*member, 0, len(files))
 	for _, info := range files {
 		one, err := s.openMember(info)
 		if err != nil {
-			return err
+			return false, err
+		}
+		if isComplete, err := one.isComplete(); err != nil || !isComplete {
+			return false, err
 		}
 		opened = append(opened, one)
-		if size, err := one.file.Size(); err != nil {
-			return err
-		} else if size != info.Length {
-			return errNotEnded
-		}
-		if _, err := one.file.CloseHandle(); err != nil {
-			return err
-		}
 	}
-	if s.journal, err = journal.Open(s.disk, s.folder, content, s.settings.Keys); err != nil {
-		return err
+	if s.journal, err = journal.Open(s.disk, s.folder, journals[0], s.settings.Keys); err != nil {
+		return false, err
 	}
 	s.members.Store(newMembers(opened))
-	s.proven = content.Records[len(content.Records)-1].Number
-	s.next, s.isEnded = s.proven+1, true
-	return nil
+	s.next, s.isEnded = records[len(records)-1].Number, true
+	s.proven = s.next - 1
+	return true, nil
 }
 
 // Close flushes everything, so that opening the collection again needs no recovery, and ends its use. It waits for calls that are
@@ -284,10 +292,14 @@ func (s *Shelf) writeEnd() error {
 		}
 		one.flushed, one.last = one.file.Extent(), s.next-1
 	}
-	if err := s.disk.FlushFolder(s.folder); err != nil {
-		return fmt.Errorf("flushing folder: %w", err)
+	if err := s.flushFolder(); err != nil {
+		return err
 	}
 	if err := s.log(journal.ListRecord(s.next, s.list())); err != nil {
+		return err
+	}
+	// The next program removes record.Closed before it writes, but it needs the list.
+	if err := s.journal.Flush(); err != nil {
 		return err
 	}
 	if err := s.log(record.Record{Kind: record.Closed}); err != nil {

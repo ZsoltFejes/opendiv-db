@@ -112,8 +112,8 @@ func (d *Disk) Operations() int {
 	return d.operations
 }
 
-// SetFailures sets the share of operations that fail. A failed write leaves a part, and a failed flush forgets what it did not
-// write.
+// SetFailures sets the share of operations that fail. A failed write leaves a part, and a failed flush of a file forgets what it did
+// not write. That of a folder does not.
 func (d *Disk) SetFailures(share float64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -413,7 +413,9 @@ func (d *Disk) FlushFolder(folderPath string) error {
 			change.apply(folder.flushedNames)
 		}
 	}
-	folder.pendingNames = nil
+	if failed == nil {
+		folder.pendingNames = nil
+	}
 	return failed
 }
 

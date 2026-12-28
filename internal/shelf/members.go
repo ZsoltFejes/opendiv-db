@@ -2,6 +2,7 @@ package shelf
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"sort"
 	"sync"
@@ -88,4 +89,17 @@ func (s *Shelf) openMember(info journal.FileInfo) (*member, error) {
 		return nil, err
 	}
 	return &member{part: info.Part, file: file, damaged: info.Damaged, flushed: extent, last: info.Last}, nil
+}
+
+// isComplete reports whether the file is as long as the journal says. The file is closed again until it is needed.
+func (m *member) isComplete() (bool, error) {
+	size, err := m.file.Size()
+	if errors.Is(err, record.ErrDamaged) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = m.file.CloseHandle()
+	return size == m.flushed.Length, err
 }
