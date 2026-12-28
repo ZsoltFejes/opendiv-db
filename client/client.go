@@ -3,8 +3,8 @@
 // time.
 //
 // An error of the server is the same as in the package, so that errors.Is finds for example opendivdb.ErrNotFound. If the
-// connection breaks, the methods return an error and do not try again. A change can have been saved then or not. To repeat
-// adding safely, choose the ID yourself and use Write.
+// connection breaks or does not come in time, the methods return an error and do not try again. A change can have been saved
+// then or not. To repeat adding safely, choose the ID yourself and use Write.
 //
 // Without a deadline in the context, a request takes as long as the server needs. It gives up after a minute without a
 // connection, and when the server has not reacted for 45 seconds.
