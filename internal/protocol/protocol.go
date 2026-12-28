@@ -26,6 +26,13 @@ const (
 	SubscribePath   = "/v1/subscribe"
 )
 
+// The parameters in the URL of a request, which say what it is about. PingPath and CollectionsPath have none, DocumentPath has
+// both, and the others only the collection.
+const (
+	CollectionParameter = "collection"
+	IDParameter         = "id"
+)
+
 // Query says which documents of a collection are wanted. The zero value means all of them.
 type Query struct {
 	Where   *Filter `json:"where,omitempty"`
@@ -89,4 +96,9 @@ func VersionOf(document opendivdb.Document) string {
 	content = append(content, document.Data...)
 	hash := sha256.Sum256(content)
 	return hex.EncodeToString(hash[:])
+}
+
+// TagOf returns the version of a document in the form that the HTTP headers ETag and If-Match need.
+func TagOf(document opendivdb.Document) string {
+	return `"` + VersionOf(document) + `"`
 }

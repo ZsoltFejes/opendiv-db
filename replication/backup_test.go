@@ -18,6 +18,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
 )
 
 func (n *network) backup(t testing.TB, config opendivdb.Config, key string) *Backup {
@@ -29,7 +30,7 @@ func (n *network) backup(t testing.TB, config opendivdb.Config, key string) *Bac
 	if err != nil {
 		t.Fatal(err)
 	}
-	backup.dial = n.dial
+	backup.dial = n.Dial
 	return backup
 }
 
@@ -184,7 +185,7 @@ func TestRetryPauses(t *testing.T) {
 			mutex.Lock()
 			defer mutex.Unlock()
 			attempts = append(attempts, time.Now())
-			return connection.dial(ctx, network, address)
+			return connection.Dial(ctx, network, address)
 		}
 		expectAttempts := func(started time.Time, want ...int) {
 			t.Helper()
@@ -217,7 +218,7 @@ func TestRetryPauses(t *testing.T) {
 		if err := stop(); err != nil {
 			t.Fatal(err)
 		}
-		connection.listen().Close()
+		connection.Listen().Close()
 		started = time.Now()
 		time.Sleep(5 * time.Second)
 		synctest.Wait()
@@ -244,9 +245,7 @@ func TestPausesGrowWhileStoringFails(t *testing.T) {
 		write(t, database, "Fruits", "apple", 1)
 		time.Sleep(3 * time.Minute)
 		synctest.Wait()
-		connection.mutex.Lock()
-		dialed := connection.dialed
-		connection.mutex.Unlock()
+		dialed := connection.Dialed()
 		if dialed > 10 {
 			t.Errorf("the backup connected %d times in 3 minutes", dialed)
 		}
@@ -270,10 +269,10 @@ func TestInterruptedChanges(t *testing.T) {
 			database, connection := openDatabase(t, opendivdb.Config{}), &network{}
 			connection.start(t, newServer(t, database))
 			backup := connection.backup(t, opendivdb.Config{}, testKey)
-			var first *cutConnection
-			connection.changeConnections(func(ordinary net.Conn) net.Conn {
+			var first *testnetwork.CutConnection
+			connection.ChangeConnections(func(ordinary net.Conn) net.Conn {
 				if first == nil {
-					first = &cutConnection{Conn: ordinary, left: bytes}
+					first = testnetwork.Cut(ordinary, bytes)
 					return first
 				}
 				return ordinary
@@ -293,9 +292,7 @@ func TestInterruptedChanges(t *testing.T) {
 			synctest.Wait()
 			expectEqualCopies(t, database, backup)
 			expectNoProblem(t, backup)
-			first.mutex.Lock()
-			defer first.mutex.Unlock()
-			moved = bytes - first.left
+			moved = first.Moved()
 		})
 		return moved
 	}
@@ -323,7 +320,7 @@ func TestStatusOfUnreadableDocuments(t *testing.T) {
 		synctest.Wait()
 
 		// The documents are damaged while the backup cannot ask for them.
-		connection.interrupt()
+		connection.Interrupt()
 		write(t, database, "Fruits", "good", 1)
 		for number := range 150 {
 			id := fmt.Sprintf("%03d", number)
@@ -484,7 +481,7 @@ func TestSoonWellAgain(t *testing.T) {
 		both := newPair(t)
 		write(t, both.database, "Fruits", "apple", 1)
 		both.start(t)
-		both.connection.interrupt()
+		both.connection.Interrupt()
 		synctest.Wait()
 		if status := both.backup.Status(); status.Connected || status.Problem == nil {
 			t.Errorf("after an interruption, the status is %+v", status)

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
 )
 
 var (
@@ -87,8 +88,8 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 			writeFile(t, both.backupFolder, collection, id, "damaged in the backup")
 		case action < 15:
 			bytes := 1 + random.IntN(20_000)
-			both.connection.changeConnections(func(ordinary net.Conn) net.Conn { return &cutConnection{Conn: ordinary, left: bytes} })
-			both.connection.interrupt()
+			both.connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return testnetwork.Cut(ordinary, bytes) })
+			both.connection.Interrupt()
 		case action < 16:
 			if err := stopServer(); err != nil {
 				t.Fatal(err)
@@ -130,8 +131,8 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	}
 
 	show()
-	both.connection.changeConnections(nil)
-	both.connection.interrupt()
+	both.connection.ChangeConnections(nil)
+	both.connection.Interrupt()
 	// Nothing on the main copy stays damaged, because the backup could not have that.
 	for name, content := range contentsOf(t, both.database) {
 		if content == "unreadable" {

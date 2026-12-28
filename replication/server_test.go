@@ -22,6 +22,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
 )
 
 func write(t testing.TB, database *opendivdb.Database, collection, id string, value any) opendivdb.Document {
@@ -541,7 +542,7 @@ func TestSlowConnection(t *testing.T) {
 		write(t, database, "Fruits", "apple", strings.Repeat("x", 60_000))
 		synctest.Wait()
 		client.http.CloseIdleConnections()
-		connection.changeConnections(func(fast net.Conn) net.Conn { return slow(fast, 100) })
+		connection.ChangeConnections(func(fast net.Conn) net.Conn { return testnetwork.Slow(fast, 100) })
 		started := time.Now()
 		answer, err := client.changes(t.Context(), 0, false)
 		if err != nil || len(answer.Items) != 1 {
@@ -586,7 +587,7 @@ func TestSilentConnectionIsGivenUp(t *testing.T) {
 		connection, client := connected(t, newServer(t, database))
 		client.http.CloseIdleConnections()
 		left := 20_000
-		connection.changeConnections(func(ordinary net.Conn) net.Conn {
+		connection.ChangeConnections(func(ordinary net.Conn) net.Conn {
 			return silentConnection{Conn: ordinary, left: &left, closed: make(chan struct{})}
 		})
 		started := time.Now()
@@ -608,7 +609,7 @@ func TestBackupThatDoesNotListen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plain, err := connection.dial(t.Context(), "", "")
+		plain, err := connection.Dial(t.Context(), "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -632,7 +633,7 @@ func TestServeEndsAlthoughNobodyListens(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plain, err := connection.dial(t.Context(), "", "")
+		plain, err := connection.Dial(t.Context(), "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -674,13 +675,13 @@ func TestAnswerWithoutItsEnd(t *testing.T) {
 		write(t, database, "Fruits", "apple", 1)
 		connection, client := connected(t, newServer(t, database))
 		var moved atomic.Int64
-		connection.changeConnections(func(ordinary net.Conn) net.Conn { return countingConnection{Conn: ordinary, moved: &moved} })
+		connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return countingConnection{Conn: ordinary, moved: &moved} })
 		client.http.CloseIdleConnections()
 		if _, err := client.list(t.Context(), "Fruits", ""); err != nil {
 			t.Fatal(err)
 		}
 		all := int(moved.Load())
-		connection.changeConnections(func(ordinary net.Conn) net.Conn { return &cutConnection{Conn: ordinary, left: all - 1} })
+		connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return testnetwork.Cut(ordinary, all-1) })
 		client.http.CloseIdleConnections()
 		if answer, err := client.list(t.Context(), "Fruits", ""); err == nil {
 			t.Errorf("without the last byte, list returned %+v and no error", answer)
@@ -743,7 +744,7 @@ func TestSilentStrangers(t *testing.T) {
 		}
 		var strangers []net.Conn
 		for range 5 {
-			stranger, err := connection.dial(t.Context(), "", "")
+			stranger, err := connection.Dial(t.Context(), "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -772,8 +773,8 @@ func TestSilentStrangers(t *testing.T) {
 		if _, err := client.collections(t.Context()); err != nil {
 			t.Errorf("the backup lost its connection: %v", err)
 		}
-		if connection.dialed != 6 {
-			t.Errorf("there were %d connections, want 6", connection.dialed)
+		if connection.Dialed() != 6 {
+			t.Errorf("there were %d connections, want 6", connection.Dialed())
 		}
 		if _, err := connection.client(t, testKey).connect(t.Context(), opendivdb.Position{}); err != nil {
 			t.Errorf("another backup cannot connect: %v", err)

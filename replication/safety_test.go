@@ -503,7 +503,7 @@ func testFilesLostAfterChanges(t *testing.T, folderToo bool) {
 		}
 		both.start(t)
 		both.expectEqual(t)
-		both.connection.interrupt()
+		both.connection.Interrupt()
 		for number := range count {
 			write(t, both.database, "Fruits", fmt.Sprintf("%03d", number), "changed")
 		}
