@@ -123,7 +123,7 @@ func serverGoroutines() string {
 	stacks = stacks[:runtime.Stack(stacks, true)]
 	var running []string
 	for _, stack := range strings.Split(string(stacks), "\n\n") {
-		for _, name := range []string{"/server/session.go:", "/server/connection.go:", "/server/summary.go:", "/server/exchange.go:", "http.(*conn)", "http.(*Server)", "http2.(*serverConn)"} {
+		for _, name := range []string{"/server/session.go:", "/server/connection.go:", "/server/summary.go:", "/server/exchange.go:", "http.(*conn)", "http.(*Server)", "http2.(*serverConn)", "http.(*http2serverConn)"} {
 			if strings.Contains(stack, name) {
 				running = append(running, stack)
 				break

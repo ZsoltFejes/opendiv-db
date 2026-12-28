@@ -3,6 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -51,6 +54,35 @@ func TestNewRefuses(t *testing.T) {
 		}
 		if err != nil && config.Password != "" && strings.Contains(err.Error(), config.Password) {
 			t.Errorf("%s: the password is in the error %q", name, err)
+		}
+	}
+}
+
+func TestSecretsAreNotPrinted(t *testing.T) {
+	certificate, _ := testnetwork.Certificate(t, "db.example")
+	_, key, err := ed25519.GenerateKey(rand.Reader) // Its bytes are printed, unlike those of the other kinds of keys.
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate.PrivateKey = key
+	config := Config{Password: testPassword, Certificate: certificate, MaxConnections: 77}
+	server, err := New(nil, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte(testPassword))
+	for name, value := range map[string]any{"config": config, "pointer to config": &config, "server": server} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			text := fmt.Sprintf(verb, value)
+			for secretName, secret := range map[string][]byte{"password": []byte(testPassword), "key": key, "hash of the password": hash[:]} {
+				list := strings.Trim(fmt.Sprint(secret), "[]")
+				if strings.Contains(text, string(secret)) || strings.Contains(text, list) || strings.Contains(text, strings.Trim(fmt.Sprintf("%#v", secret), "[]byte{}")) {
+					t.Errorf("%s with %s has the %s", name, verb, secretName)
+				}
+			}
+			if !strings.Contains(text, "77") {
+				t.Errorf("%s with %s is only %s", name, verb, text)
+			}
 		}
 	}
 }

@@ -561,7 +561,7 @@ func TestMemoryOfStrangers(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				running := started(t, nil)
-				before := memoryInUse()
+				before, goroutines := memoryInUse(), runtime.NumGoroutine()
 				const more = 5
 				for range strangersAtOnce + more {
 					plain, err := running.Dial(t.Context(), "", "")
@@ -578,10 +578,12 @@ func TestMemoryOfStrangers(t *testing.T) {
 					}()
 				}
 				synctest.Wait()
-				used, requests := memoryInUse()-before, runningHandlers()
-				t.Logf("%d requests use %d MB", requests, used>>20)
-				if requests < strangersAtOnce*requestsPerConnection/2 || requests > strangersAtOnce*requestsPerConnection {
-					t.Errorf("the server has %d requests at the same time", requests)
+				used, busy := memoryInUse()-before, runtime.NumGoroutine()-goroutines
+				t.Logf("%d goroutines use %d MB", busy, used>>20)
+				// Each request that is not answered yet has a goroutine, and each connection up to 4 more on both sides.
+				const most = strangersAtOnce*requestsPerConnection + 4*(strangersAtOnce+more)
+				if busy < strangersAtOnce*requestsPerConnection/2 || busy > most {
+					t.Errorf("there are %d goroutines, want at most %d", busy, most)
 				}
 				if used > 200<<20 {
 					t.Errorf("strangers use %d MB", used>>20)
@@ -594,12 +596,6 @@ func TestMemoryOfStrangers(t *testing.T) {
 			})
 		})
 	}
-}
-
-// runningHandlers returns how many requests of HTTP/2 are not answered yet.
-func runningHandlers() int {
-	stacks := make([]byte, 64<<20)
-	return strings.Count(string(stacks[:runtime.Stack(stacks, true)]), "http2.(*serverConn).runHandler(")
 }
 
 func memoryInUse() int64 {

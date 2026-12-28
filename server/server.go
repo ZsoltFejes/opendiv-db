@@ -49,7 +49,8 @@ const (
 	stoppingTime = 5 * time.Second
 	// largestHeader has room for the longest names that any disk accepts, also if each of their bytes is escaped.
 	largestHeader = 8 << 10
-	// requestsPerConnection is for HTTP/2. A client that has more at the same time opens another connection.
+	// requestsPerConnection is for HTTP/2. A client that has more at the same time opens another connection. It must not be less
+	// than 100, because Go's client sends that many before it knows the limit, and some of the requests above it would fail.
 	requestsPerConnection = 100
 	// largestFrame is the smallest limit that HTTP/2 allows. The server reserves this much memory when a frame begins.
 	largestFrame = 16 << 10
@@ -70,6 +71,18 @@ type Config struct {
 	// Log gets the few things that whoever runs the server needs to know. It never gets a password or the content of a
 	// document. Nil means no log.
 	Log *slog.Logger
+}
+
+// String returns the limits, but neither the password nor the certificate with its key, for all verbs of fmt together with
+// GoString. Two ways to print a Config still show them: converting it to JSON, and printing a struct that has it in an
+// unexported field.
+func (c Config) String() string {
+	return fmt.Sprintf("{MaxDocumentSize:%d MaxConnections:%d MaxSubscriptions:%d}", c.MaxDocumentSize, c.MaxConnections, c.MaxSubscriptions)
+}
+
+// GoString returns the same as String, together with the type.
+func (c Config) GoString() string {
+	return "server.Config" + c.String()
 }
 
 func (c Config) validate() error {
@@ -112,6 +125,16 @@ type Server struct {
 	// routes has the requests that the server answers, by path and method.
 	routes  map[string]map[string]route
 	running atomic.Bool
+}
+
+// String returns the limits of the server and nothing secret.
+func (s *Server) String() string {
+	return "server.Server" + s.config.String()
+}
+
+// GoString returns the same as String.
+func (s *Server) GoString() string {
+	return s.String()
 }
 
 // New returns a Server for the database.
