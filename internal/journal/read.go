@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"math"
 	"path/filepath"
+	"syscall"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
@@ -70,7 +71,8 @@ func read(d disk.Disk, path string, number uint64, size int64, keys record.Keys)
 
 func readFile(d disk.Disk, path string, size int64) (stored []byte, complete bool, err error) {
 	file, err := d.Open(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	// Other errors, for example because the program has too many open files, say nothing about the content.
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EIO) {
 		return nil, false, fmt.Errorf("%w: %w", record.ErrDamaged, err)
 	}
 	if err != nil {

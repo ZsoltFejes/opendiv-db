@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"reflect"
 	"strings"
@@ -212,6 +213,26 @@ func TestUnusableHeader(t *testing.T) {
 	d.SetContent(path, content)
 	if _, err := journal.Read(d, "db", 3, newKeys(t)); !errors.Is(err, record.ErrDamaged) {
 		t.Errorf("without both headers, Read returned %v, want ErrDamaged", err)
+	}
+}
+
+// failingDisk is a drive that opens no file.
+type failingDisk struct {
+	disk.Disk
+	reason error
+}
+
+func (f failingDisk) Open(path string) (disk.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: path, Err: f.reason}
+}
+
+// Only some reasons for not opening a journal say that its content is gone.
+func TestJournalThatCannotBeOpened(t *testing.T) {
+	for reason, isDamage := range map[error]bool{fs.ErrNotExist: true, syscall.EIO: true, syscall.EMFILE: false, fs.ErrPermission: false} {
+		_, err := journal.Read(failingDisk{reason: reason}, "db", 3, newKeys(t))
+		if !errors.Is(err, reason) || errors.Is(err, record.ErrDamaged) != isDamage {
+			t.Errorf("after %v, Read returned %v, want that it is damage: %t", reason, err, isDamage)
+		}
 	}
 }
 

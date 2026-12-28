@@ -101,9 +101,9 @@ func (r *recovery) search(isWhole bool) (isStarted bool, err error) {
 }
 
 // readDataFiles reads data files behind the part that is known to be flushed, or as a whole. Those that are in no list are always read
-// as a whole, because they can show that something is missing. A file that others took the place of is only read as a whole. All of its
-// writes were on the drive in the journal too, so if one is missing there, it was damaged, and then only this file can still have it. It
-// reports whether there was anything to read.
+// as a whole, because they can show that something is missing. A file that others took the place of is only read as a whole. The
+// writes that it got since the first journal began were on the drive in a journal too, so if one is missing there, it was damaged, and then
+// only this file can still have it. It reports whether there was anything to read.
 func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 	flushed := make(map[uint64]int64)
 	for _, info := range r.state.files {

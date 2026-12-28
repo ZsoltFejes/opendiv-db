@@ -17,6 +17,7 @@ import (
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
@@ -792,28 +793,53 @@ func TestReplacedFollowerHasSecondCopies(t *testing.T) {
 // badFile is a drive that cannot open one file.
 type badFile struct {
 	disk.Disk
-	path string
+	path   string
+	reason error
 }
 
 func (b badFile) Open(path string) (disk.File, error) {
 	if path == b.path {
-		return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.EIO}
+		return nil, &fs.PathError{Op: "open", Path: path, Err: b.reason}
 	}
 	return b.Disk.Open(path)
 }
 
 // Nobody needs a file that an interrupted split left over, so it must not stop the collection. What is in it is not known.
 func TestLeftoverThatCannotBeOpenedIsSetAside(t *testing.T) {
+	for _, reason := range []error{syscall.EIO, fs.ErrNotExist} { // A link that leads to nothing has a name but no file.
+		d := newDisk(t)
+		s := open(t, d, plain())
+		write(t, s, "apple", "1")
+		d.Restart()
+		path := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "apple", Body: []byte("1")})
+		before := d.Content(path)
+		expectStates(t, open(t, badFile{d, path, reason}, plain()), map[string]string{"apple": "1"})
+		if after := d.Content(path + ".damaged"); !bytes.Equal(after, before) || d.Content(path) != nil {
+			t.Errorf("%v: %d of %d bytes were set aside, and the file still has %d", reason, len(after), len(before), len(d.Content(path)))
+		}
+	}
+}
+
+// One of two journals cannot be opened. If the other one has everything, the collection can be used. A journal that is the only one must
+// stay, because the next attempt to open it can succeed.
+func TestJournalThatCannotBeOpenedIsDamaged(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
 	d.Restart()
-	path := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "apple", Body: []byte("1")})
-	before := d.Content(path)
-	expectStates(t, open(t, badFile{d, path}, plain()), map[string]string{"apple": "1"})
-	if after := d.Content(path + ".damaged"); !bytes.Equal(after, before) || d.Content(path) != nil {
-		t.Errorf("%d of %d bytes were set aside, and the file still has %d", len(after), len(before), len(d.Content(path)))
+	leftover := folder + "/" + journal.Name(9)
+	d.SetContent(leftover, []byte("x"))
+	expectStates(t, open(t, badFile{d, leftover, syscall.EIO}, plain()), map[string]string{"apple": "1"})
+	d.Restart()
+	only := files(t, d, ".journal")
+	if len(only) != 1 || only[0] == leftover {
+		t.Fatalf("there are the journals %v, want one without the leftover", only)
 	}
+	if _, err := shelf.Open(badFile{d, only[0], syscall.EIO}, folder, plain()); !errors.Is(err, shelf.ErrUnavailable) {
+		t.Errorf("without a journal, Open returned %v, want ErrUnavailable", err)
+	}
+	d.Restart()
+	expectStates(t, open(t, d, plain()), map[string]string{"apple": "1"})
 }
 
 // maintained returns settings with which a shelf does its work after each write that makes some.
