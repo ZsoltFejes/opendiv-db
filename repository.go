@@ -126,7 +126,7 @@ func (r *repository) write(collection, id string, data json.RawMessage) (Documen
 	if err != nil {
 		return Document{}, err
 	}
-	r.changes.announce(collection)
+	r.changes.announce(collection, id)
 	return document, nil
 }
 
@@ -155,7 +155,7 @@ func (r *repository) delete(collection, id string) error {
 	if err := r.remove(collection, id); err != nil {
 		return err
 	}
-	r.changes.announce(collection)
+	r.changes.announce(collection, id)
 	return nil
 }
 
@@ -176,7 +176,7 @@ func (r *repository) remove(collection, id string) error {
 func (r *repository) storeCopy(document Document) error {
 	changed, err := r.replaceByCopy(document)
 	if changed {
-		r.changes.announce(document.Collection)
+		r.changes.announce(document.Collection, document.ID)
 	}
 	return err
 }
@@ -217,7 +217,7 @@ func (r *repository) replaceByCopy(document Document) (changed bool, err error) 
 func (r *repository) removeCopy(collection, id string) error {
 	changed, err := r.removeExactly(collection, id)
 	if changed {
-		r.changes.announce(collection)
+		r.changes.announce(collection, id)
 	}
 	return err
 }

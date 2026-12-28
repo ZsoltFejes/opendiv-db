@@ -7,10 +7,12 @@ type changeNotices struct {
 	mutex sync.Mutex
 	// listeners are grouped by collection key, so that a write only looks at the listeners of its own collection.
 	listeners map[string]map[chan struct{}]struct{}
+	// watchers get the name of every changed document.
+	watchers map[*Changes]struct{}
 }
 
 func newChangeNotices() *changeNotices {
-	return &changeNotices{listeners: make(map[string]map[chan struct{}]struct{})}
+	return &changeNotices{listeners: make(map[string]map[chan struct{}]struct{}), watchers: make(map[*Changes]struct{})}
 }
 
 // listen returns a channel that holds a value if the collection changed since the last receive, and a function that ends
@@ -36,13 +38,34 @@ func (c *changeNotices) remove(key string, changed chan struct{}) {
 	}
 }
 
-func (c *changeNotices) announce(collection string) {
+func (c *changeNotices) watch(watcher *Changes) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.watchers[watcher] = struct{}{}
+}
+
+func (c *changeNotices) unwatch(watcher *Changes) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	delete(c.watchers, watcher)
+}
+
+func (c *changeNotices) announce(collection, id string) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	for changed := range c.listeners[nameKey(collection)] {
-		select {
-		case changed <- struct{}{}:
-		default: // The listener has not looked at an earlier change yet and will see this one with it.
-		}
+		setFlag(changed)
+	}
+	for watcher := range c.watchers {
+		watcher.add(DocumentName{Collection: collection, ID: id})
+	}
+}
+
+// setFlag never waits. If the flag is already set, its reader has not looked at an earlier change yet and will see this one
+// with it.
+func setFlag(changed chan struct{}) {
+	select {
+	case changed <- struct{}{}:
+	default:
 	}
 }

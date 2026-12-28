@@ -13,13 +13,6 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
 )
 
-// Position is a point in the history of a main copy. A run is a time during which the main copy was open, and Count rises
-// each time it tells a backup about its documents.
-type Position struct {
-	Run   string
-	Count uint64
-}
-
 // Replica is a database that only follows another one. Its documents change through its own methods and in no other way. It
 // is safe for concurrent use.
 type Replica struct {
@@ -105,23 +98,13 @@ func (r *Replica) Database() *Database {
 
 // Position returns the ID of the main copy and the position that were last given to Follow. They are empty for a new replica.
 func (r *Replica) Position() (source string, position Position) {
-	state := r.identity.State()
-	return state.Source, lastPosition(state)
-}
-
-func lastPosition(state identity.State) Position {
-	if len(state.Runs) == 0 {
-		return Position{}
-	}
-	last := state.Runs[len(state.Runs)-1]
-	return Position{Run: last.ID, Count: last.Count}
+	return r.identity.State().Source, lastPosition(r.identity)
 }
 
 // Follow records that the replica is about to get documents that the main copy source sent at position. The record is on the
 // drive when Follow returns. So the replica never has a document from a later position than the recorded one.
 func (r *Replica) Follow(source string, position Position) error {
-	state := r.identity.State()
-	if state.Source == source && lastPosition(state).Run == position.Run {
+	if current, last := r.Position(); current == source && last.Run == position.Run {
 		return identityError(r.identity.SetCount(position.Count))
 	}
 	return identityError(r.identity.Change(func(state *identity.State) {

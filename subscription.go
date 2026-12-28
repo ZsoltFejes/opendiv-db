@@ -96,10 +96,7 @@ func (s *Subscription) waitForChange(ctx context.Context) error {
 
 // runAgain makes the next call of Next run the query without waiting for a change.
 func (s *Subscription) runAgain() {
-	select {
-	case s.changed <- struct{}{}:
-	default:
-	}
+	setFlag(s.changed)
 }
 
 // Unsubscribe ends the subscription and every waiting call of Next. It can be called more than once.

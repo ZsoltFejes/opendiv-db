@@ -138,6 +138,16 @@ func (f *File) State() State {
 	return f.state.clone()
 }
 
+// LastRun returns the last run without copying the others. It is empty if there is none.
+func (f *File) LastRun() Run {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	if len(f.state.Runs) == 0 {
+		return Run{}
+	}
+	return f.state.Runs[len(f.state.Runs)-1]
+}
+
 // Check returns ErrMissing or ErrReplaced if the file is not the one that was loaded, for example because the volume with
 // the folder was disconnected.
 func (f *File) Check() error {

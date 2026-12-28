@@ -9,7 +9,7 @@ func TestStoppedListenerGetsNoNotice(t *testing.T) {
 	changes := newChangeNotices()
 	changed, stop := changes.listen("Fruits")
 	stop()
-	changes.announce("Fruits")
+	changes.announce("Fruits", "apple")
 	if len(changed) != 0 {
 		t.Error("a stopped listener got a notice")
 	}
