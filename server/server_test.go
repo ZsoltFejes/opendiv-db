@@ -71,17 +71,25 @@ func TestSecretsAreNotPrinted(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256([]byte(testPassword))
-	for name, value := range map[string]any{"config": config, "pointer to config": &config, "server": server} {
-		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
-			text := fmt.Sprintf(verb, value)
-			for secretName, secret := range map[string][]byte{"password": []byte(testPassword), "key": key, "hash of the password": hash[:]} {
-				list := strings.Trim(fmt.Sprint(secret), "[]")
-				if strings.Contains(text, string(secret)) || strings.Contains(text, list) || strings.Contains(text, strings.Trim(fmt.Sprintf("%#v", secret), "[]byte{}")) {
-					t.Errorf("%s with %s has the %s", name, verb, secretName)
+	secrets := map[string][]byte{"password": []byte(testPassword), "key": key, "hash of the password": hash[:]}
+	for name, value := range map[string]any{
+		"config": config, "pointer to config": &config, "server": server,
+		"config in a struct": struct{ Config Config }{config},
+	} {
+		for _, flags := range []string{"", "+", "#", " ", "0", "-300"} {
+			for _, verb := range "vtbcoOdqxXUeEfFgGs" { // The comment of Config names the two others.
+				format := "%" + flags + string(verb)
+				text := strings.ToLower(fmt.Sprintf(format, value))
+				for secretName, secret := range secrets {
+					for _, written := range []string{string(secret), fmt.Sprintf("%x", secret), fmt.Sprintf("% x", secret), strings.Trim(fmt.Sprint(secret), "[]"), strings.Trim(fmt.Sprintf("%#v", secret), "[]byte{}")} {
+						if strings.Contains(text, written) {
+							t.Errorf("%s with %s has the %s", name, format, secretName)
+						}
+					}
 				}
-			}
-			if !strings.Contains(text, "77") {
-				t.Errorf("%s with %s is only %s", name, verb, text)
+				if !strings.Contains(text, "maxconnections:77") {
+					t.Errorf("%s with %s is only %s", name, format, text)
+				}
 			}
 		}
 	}

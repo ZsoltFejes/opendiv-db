@@ -1,9 +1,12 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // liesInside returns whether inner is the folder outer or somewhere in it, also if links lead there or the folders do not exist
@@ -37,8 +40,22 @@ func withoutLinks(path string) string {
 	return filepath.Join(withoutLinks(parent), filepath.Base(path))
 }
 
+// hasBrokenLink returns whether path leads through a link that cannot be followed.
+func hasBrokenLink(path string) bool {
+	for folder := path; folder != filepath.Dir(folder); folder = filepath.Dir(folder) {
+		if _, err := os.Stat(folder); err == nil {
+			return false
+		}
+		if information, err := os.Lstat(folder); err == nil && information.Mode()&fs.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // sameFolder asks the disk, which knows about links and whether letter case matters. Folders that do not exist are the same if
-// they have the same name in the same folder. Letter case is ignored then, because the disk cannot be asked.
+// they have the same name in the same folder. Letter case and how Unicode builds the letters do not count then, because the disk
+// cannot be asked.
 func sameFolder(a, b string) bool {
 	informationA, errA := os.Stat(a)
 	informationB, errB := os.Stat(b)
@@ -48,5 +65,5 @@ func sameFolder(a, b string) bool {
 	if errA == nil || errB == nil || a == filepath.Dir(a) || b == filepath.Dir(b) {
 		return false
 	}
-	return strings.EqualFold(filepath.Base(a), filepath.Base(b)) && sameFolder(filepath.Dir(a), filepath.Dir(b))
+	return strings.EqualFold(norm.NFD.String(filepath.Base(a)), norm.NFD.String(filepath.Base(b))) && sameFolder(filepath.Dir(a), filepath.Dir(b))
 }

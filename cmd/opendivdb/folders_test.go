@@ -49,6 +49,7 @@ func TestLiesInside(t *testing.T) {
 		{"missing/data/a/b", "missing/data", true},
 		{"MISSING/certificate", "missing", true},
 		{"missing2", "missing", false},
+		{"B\u00fccher/certificate", "Bu\u0308cher", true},
 		{"link-to-data/missing/certificate", "data/missing", true},
 		{"data/missing/certificate", "link-to-data/missing", true},
 		{"data2/missing", "data/missing", false},
@@ -78,6 +79,26 @@ func TestLiesInsideWithOtherLetterCase(t *testing.T) {
 		same := err == nil
 		if inside := liesInside(filepath.Join(root, "DATA", "certificate"), filepath.Join(root, "data")); inside != same {
 			t.Errorf("%s: the folder counts as inside: %t, want %t", name, inside, same)
+		}
+	}
+}
+
+func TestBrokenLink(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"good": "data", "nowhere": "missing", "circle": "circle"} {
+		if err := os.Symlink(filepath.Join(root, target), filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]bool{
+		"data": false, "good": false, "good/new/deeper": false, "missing": false, "missing/new": false,
+		"nowhere": true, "nowhere/data": true, "circle": true, "circle/a/b": true,
+	} {
+		if broken := hasBrokenLink(filepath.Join(root, path)); broken != want {
+			t.Errorf("hasBrokenLink(%s) returned %t", path, broken)
 		}
 	}
 }

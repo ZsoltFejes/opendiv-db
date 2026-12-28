@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"sync/atomic"
@@ -73,16 +74,19 @@ type Config struct {
 	Log *slog.Logger
 }
 
-// String returns the limits, but neither the password nor the certificate with its key, for all verbs of fmt together with
-// GoString. Two ways to print a Config still show them: converting it to JSON, and printing a struct that has it in an
-// unexported field.
+// String returns the limits, but neither the password nor the certificate with its key.
 func (c Config) String() string {
 	return fmt.Sprintf("{MaxDocumentSize:%d MaxConnections:%d MaxSubscriptions:%d}", c.MaxDocumentSize, c.MaxConnections, c.MaxSubscriptions)
 }
 
-// GoString returns the same as String, together with the type.
-func (c Config) GoString() string {
-	return "server.Config" + c.String()
+// Format makes fmt print the same as String, together with the type for %#v. It cannot do that for the verbs p and w, which are
+// not for structs: with them, fmt prints all fields. Converting a Config to JSON and printing a struct that has it in an
+// unexported field also show the password and the key.
+func (c Config) Format(state fmt.State, verb rune) {
+	if verb == 'v' && state.Flag('#') {
+		io.WriteString(state, "server.Config")
+	}
+	io.WriteString(state, c.String())
 }
 
 func (c Config) validate() error {
@@ -132,9 +136,9 @@ func (s *Server) String() string {
 	return "server.Server" + s.config.String()
 }
 
-// GoString returns the same as String.
-func (s *Server) GoString() string {
-	return s.String()
+// Format makes fmt print the same as String, except for the verbs p and w.
+func (s *Server) Format(state fmt.State, _ rune) {
+	io.WriteString(state, s.String())
 }
 
 // New returns a Server for the database.

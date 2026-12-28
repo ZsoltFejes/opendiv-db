@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -39,15 +40,19 @@ type Config struct {
 	CAFile string
 }
 
-// String returns the configuration without the password, for all verbs of fmt together with GoString. Two ways to print a Config
-// still show the password: converting it to JSON, and printing a struct that has it in an unexported field.
+// String returns the configuration without the password.
 func (c Config) String() string {
 	return fmt.Sprintf("{Address:%q CAFile:%q}", c.Address, c.CAFile)
 }
 
-// GoString returns the same as String, together with the type.
-func (c Config) GoString() string {
-	return "client.Config" + c.String()
+// Format makes fmt print the same as String, together with the type for %#v. It cannot do that for the verbs p and w, which are
+// not for structs: with them, fmt prints all fields. Converting a Config to JSON and printing a struct that has it in an
+// unexported field also show the password.
+func (c Config) Format(state fmt.State, verb rune) {
+	if verb == 'v' && state.Flag('#') {
+		io.WriteString(state, "client.Config")
+	}
+	io.WriteString(state, c.String())
 }
 
 // authorities returns nil for those of the operating system.

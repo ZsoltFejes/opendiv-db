@@ -287,13 +287,16 @@ func TestSecretsAreNotPrinted(t *testing.T) {
 		printed := make(map[string]string)
 		for name, value := range map[string]any{
 			"config": running.config, "pointer to config": &running.config, "database": database,
-			"collection": fruits, "query": fruits.Limit(1),
+			"config in a struct": struct{ Config Config }{running.config},
+			"collection":         fruits, "query": fruits.Limit(1),
 		} {
-			for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
-				printed[name+" with "+verb] = fmt.Sprintf(verb, value)
+			for _, verb := range "vtbcoOdqxXUeEfFgGs" { // The comment of Config names the two others.
+				for _, flags := range []string{"%", "%+", "%#", "% "} {
+					printed[name+" with "+flags+string(verb)] = fmt.Sprintf(flags+string(verb), value)
+				}
 			}
 		}
-		for _, verb := range []string{"%v", "%#v"} {
+		for _, verb := range []string{"%v", "%#v", "%d", "%x"} {
 			if text := printed["config with "+verb]; !strings.Contains(text, testAddress) || !strings.Contains(text, running.config.CAFile) {
 				t.Errorf("the configuration is printed as %q", text)
 			}
@@ -312,7 +315,7 @@ func TestSecretsAreNotPrinted(t *testing.T) {
 		_, err = foreignAnswer.open(t).Collection("Fruits").Document(t.Context(), "apple")
 		printed["answer that repeats the password"] = err.Error()
 		for name, text := range printed {
-			if strings.Contains(text, testPassword) || strings.Contains(text, content) {
+			if strings.Contains(text, testPassword) || strings.Contains(text, fmt.Sprintf("%x", testPassword)) || strings.Contains(text, content) {
 				t.Errorf("%s has a secret: %s", name, text)
 			}
 		}

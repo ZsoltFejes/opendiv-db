@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -123,10 +124,22 @@ func TestNoSettings(t *testing.T) {
 	}
 }
 
-func TestYesAndNo(t *testing.T) {
-	loaded := mustLoad(t, writeFile(t, "database:\n  encrypted: no\n  flush_writes: yes\n", t.TempDir(), "opendivdb.yml"))
-	if loaded.database.encrypted || !loaded.database.flushWrites {
-		t.Errorf("encrypted is %t and flush_writes is %t", loaded.database.encrypted, loaded.database.flushWrites)
+func TestAddressForListening(t *testing.T) {
+	for _, address := range []string{":7500", "localhost:7500", "0.0.0.0:7500", "127.0.0.1:0", "[::]:7500", "[fe80::1%en0]:7500", "my_host.example:7500"} {
+		content := fmt.Sprintf("address: %q\nbackup:\n  listen: %q\n", address, address)
+		loaded := mustLoad(t, writeFile(t, content, t.TempDir(), "opendivdb.yml"))
+		if loaded.address != address || loaded.backup.listen != address {
+			t.Errorf("%s is read as %s and %s", address, loaded.address, loaded.backup.listen)
+		}
+	}
+}
+
+func TestAddressOfTheMainCopy(t *testing.T) {
+	for _, address := range []string{"db.example:7400", "127.0.0.1:7400", "[::1]:7400", "[fe80::1%25en0]:7400", "bücher.example:7400"} {
+		loaded := mustLoad(t, writeFile(t, fmt.Sprintf("backup:\n  main: %q\n", address), t.TempDir(), "opendivdb.yml"))
+		if loaded.backup.main != address {
+			t.Errorf("%s is read as %s", address, loaded.backup.main)
+		}
 	}
 }
 
@@ -169,46 +182,88 @@ func TestMissingSettingsFile(t *testing.T) {
 
 func TestWrongSettings(t *testing.T) {
 	for content, wanted := range map[string][]string{
-		"\nadress: x":                                {"line 2", `"adress"`},
-		"database:\n  pth: x":                        {"line 2", `"database.pth"`},
-		"backup:\n  database: {}":                    {"line 2", `"backup.database"`},
-		"path: x":                                    {"line 1", `"path"`},
-		"address: a\naddress: b":                     {"line 2", `"address"`, "twice"},
-		"database: {}\ndatabase: {}":                 {"line 2", `"database"`, "twice"},
-		"backup:\n  main: a\n  listen: b\n  main: c": {"line 4", `"backup.main"`, "twice"},
-		"address: a\n---\naddress: b":                {"more than one"},
-		"address: a\n---\n[":                         {"line"},
-		"address: a\n]":                              {"line"},
-		"- address":                                  {"line 1"},
-		"address":                                    {"line 1"},
-		"address: 7500":                              {"line 1", "address", "text"},
-		"address: [a]":                               {"address", "text"},
-		"address: !secret a":                         {"address", "text"},
-		"address:":                                   {"address", "no value"},
-		`password_file: ""`:                          {"password_file", "no value"},
-		"database:\n  path: ~":                       {"line 2", "database.path", "no value"},
-		"database: data":                             {"database"},
-		"server_names: db.example":                   {"server_names", "list"},
-		"server_names: [a, [b]]":                     {"server_names", "text"},
-		`server_names: [a, ""]`:                      {"server_names", "no value"},
-		"server_names:":                              {"server_names", "no value"},
-		"max_document_size: -1":                      {"max_document_size", "whole number"},
-		"max_connections: -1":                        {"max_connections", "whole number"},
-		"max_connections: 1.5":                       {"max_connections", "whole number"},
-		"max_connections: 99999999999999999999":      {"max_connections", "whole number"},
-		"max_subscriptions: many":                    {"max_subscriptions", "whole number"},
-		"max_subscriptions:":                         {"max_subscriptions", "no value"},
-		"database:\n  cache_limit: -1":               {"database.cache_limit", "whole number"},
-		"database:\n  cache_timeout: -0.5":           {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: .nan":           {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: .inf":           {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: 1e10":           {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: soon":           {"database.cache_timeout", "seconds"},
-		"database:\n  encrypted: 0":                  {"database.encrypted", "true or false"},
-		"database:\n  encrypted: \"false\"":          {"database.encrypted", "true or false"},
-		"database:\n  flush_writes: maybe":           {"database.flush_writes", "true or false"},
-		"backup: &a\n  backup: *a":                   {`"backup.backup"`},
-		"server_names: &a [*a]":                      {"server_names", "text"},
+		"\nadress: x":                {"line 2", `"adress"`},
+		"database:\n  pth: x":        {"line 2", `"database.pth"`},
+		"backup:\n  database: {}":    {"line 2", `"backup.database"`},
+		"path: x":                    {"line 1", `"path"`},
+		"address: a:1\naddress: b:1": {"line 2", `"address"`, "twice"},
+		"database: {}\ndatabase: {}": {"line 2", `"database"`, "twice"},
+		"backup:\n  main: a:1\n  listen: b:1\n  main: c:1": {"line 4", `"backup.main"`, "twice"},
+		"address: a:1\n---\naddress: b:1":                  {"more than one"},
+		"address: a:1\n---\n[":                             {"not valid YAML", "line 3"},
+		"address: a:1\n]":                                  {"not valid YAML", "line"},
+		"- address":                                        {"line 1"},
+		"address":                                          {"line 1"},
+		"address: 7500":                                    {"line 1", "address", "\":7500\""},
+		"address: [a]":                                     {"address", "\":7500\""},
+		"address: !secret a":                               {"address", "\":7500\""},
+		"address:":                                         {"address", "no value"},
+		`password_file: ""`:                                {"password_file", "no value"},
+		"database:\n  path: ~":                             {"line 2", "database.path", "no value"},
+		"database: data":                                   {"database"},
+		"server_names: db.example":                         {"server_names", "list"},
+		"server_names: [a, [b]]":                           {"server_names", "text"},
+		`server_names: [a, ""]`:                            {"server_names", "no value"},
+		"server_names:":                                    {"server_names", "no value"},
+		"max_document_size: -1":                            {"max_document_size", "whole number"},
+		"max_connections: -1":                              {"max_connections", "whole number"},
+		"max_connections: 1.5":                             {"max_connections", "whole number"},
+		"max_connections: 99999999999999999999":            {"max_connections", "whole number"},
+		"max_subscriptions: many":                          {"max_subscriptions", "whole number"},
+		"max_subscriptions:":                               {"max_subscriptions", "no value"},
+		"database:\n  cache_limit: -1":                     {"database.cache_limit", "whole number"},
+		"database:\n  cache_timeout: -0.5":                 {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: .nan":                 {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: .inf":                 {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: 1e10":                 {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: soon":                 {"database.cache_timeout", "seconds"},
+		"database:\n  encrypted: 0":                        {"database.encrypted", "true or false"},
+		"database:\n  encrypted: \"false\"":                {"database.encrypted", "true or false"},
+		"database:\n  flush_writes: maybe":                 {"database.flush_writes", "true or false"},
+		"backup: &a\n  backup: *a":                         {`"backup.backup"`},
+		"server_names: &a [*a]":                            {"server_names", "text"},
+
+		"address: \"7500\"":                   {"line 1", "address", "\":7500\""},
+		"address: localhost":                  {"address", "port"},
+		"address: \"localhost:\"":             {"address", "port"},
+		"address: a:https":                    {"address", "port"},
+		"address: a:65536":                    {"address", "port"},
+		"address: \"*:7500\"":                 {"address"},
+		"address: 192.168.1.300:7500":         {"address"},
+		"address: a b:7500":                   {"address"},
+		"backup:\n  listen: 7400":             {"backup.listen", "\":7400\""},
+		"backup:\n  main: db.example":         {"line 2", "backup.main", "\"db.example:7400\""},
+		"backup:\n  main: \":7400\"":          {"backup.main", "\"db.example:7400\""},
+		"backup:\n  main: https://a:1":        {"backup.main"},
+		"backup:\n  main: a@b:1":              {"backup.main"},
+		"backup:\n  main: a b:1":              {"backup.main"},
+		"backup:\n  main: a:x":                {"backup.main"},
+		"backup:\n  main: 192.168.1.300:7400": {"backup.main"},
+		"backup:\n  main: a:1/b":              {"backup.main"},
+		"backup:\n  main: ::1:7400":           {"backup.main"},
+
+		"database.path: data":                        {"line 1", `below "database:"`},
+		"max_connections: 010":                       {"max_connections", "whole number"},
+		"max_connections: 0x10":                      {"max_connections", "whole number"},
+		"max_connections: 1_000":                     {"max_connections", "whole number"},
+		"max_connections: \"5\"":                     {"max_connections", "whole number"},
+		"database:\n  cache_timeout: 010":            {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: 1e-12":          {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: 0.000000000001": {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: 10000000000":    {"database.cache_timeout", "seconds"},
+		"database:\n  cache_timeout: \"5\"":          {"database.cache_timeout", "seconds"},
+		"database:\n  encrypted: no":                 {"database.encrypted", "true or false"},
+		"database:\n  encrypted: \"no\"":             {"database.encrypted", "true or false"},
+		"database:\n  flush_writes: yes":             {"database.flush_writes", "true or false"},
+
+		"password_file: ~/password":             {"line 1", "password_file", "~"},
+		"certificate: ~/a":                      {"certificate", "~"},
+		"certificate_key: ~/a":                  {"certificate_key", "~"},
+		"self_signed_folder: \"~\"":             {"self_signed_folder", "~"},
+		"database:\n  path: ~somebody/data":     {"line 2", "database.path", "~"},
+		"database:\n  encryption_key_file: ~/a": {"database.encryption_key_file", "~"},
+		"database:\n  salt_file: ~/a":           {"database.salt_file", "~"},
+		"backup:\n  key_file: ~/a":              {"backup.key_file", "~"},
 	} {
 		file := writeFile(t, content, t.TempDir(), "opendivdb.yml")
 		_, err := loadSettings(file)
@@ -224,6 +279,21 @@ func TestWrongSettings(t *testing.T) {
 func TestWrongSettingsDoNotShowSecrets(t *testing.T) {
 	for _, content := range []string{
 		"password: hunter2",
+		"correct-hunter-battery-staple: x",
+		"hunterabchunterabchunterabc: x",
+		"{hunterabc}",
+		"database: {hunterabc}",
+		"hunterabc:",
+		"address: hunter2",
+		"address: hunter2 hunter2:7500",
+		"address: a:hunter2",
+		"address: \"hunter2:\"",
+		"backup: {listen: hunter2}",
+		"backup: {main: hunter2}",
+		"backup: {main: hunter2 x:7400}",
+		"backup: {main: \"%hunter2:7400\"}",
+		"backup: {main: hunter2@a:7400}",
+		"password_file: ~hunter2",
 		"password: *hunter2",
 		"password: !hunter2 x",
 		"password: &hunter2",

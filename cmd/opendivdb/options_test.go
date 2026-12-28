@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
@@ -47,23 +48,23 @@ func TestServeWithMinimalSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (opendivdb.Config{Path: filepath.Join(folder, "data"), EncryptionKey: testKey}); options.database != want {
-		t.Errorf("the database is %+v, want %+v", options.database, want)
+	if want := (opendivdb.Config{Path: filepath.Join(folder, "data"), EncryptionKey: testKey}); options.database() != want {
+		t.Errorf("the database is %+v, want %+v", options.database(), want)
 	}
-	if options.address != ":7500" || options.server.Password != testPassword {
-		t.Errorf("address and password are %q and %q", options.address, options.server.Password)
+	if options.address != ":7500" || options.server().Password != testPassword {
+		t.Errorf("address and password are %q and %q", options.address, options.server().Password)
 	}
 	// Zero means that the package server chooses.
-	if options.server.MaxDocumentSize != 0 || options.server.MaxConnections != 0 || options.server.MaxSubscriptions != 0 {
-		t.Errorf("the limits are %v", options.server)
+	if options.server().MaxDocumentSize != 0 || options.server().MaxConnections != 0 || options.server().MaxSubscriptions != 0 {
+		t.Errorf("the limits are %v", options.server())
 	}
-	if options.backupAddress != "" || options.backupKey != "" {
-		t.Errorf("backups can connect to %q with %q, although backup.listen is missing", options.backupAddress, options.backupKey)
+	if options.backupAddress != "" || options.backupKey() != "" {
+		t.Errorf("backups can connect to %q with %q, although backup.listen is missing", options.backupAddress, options.backupKey())
 	}
 	if options.selfSignedFile == "" || filepath.Dir(options.selfSignedFile) != filepath.Join(folder, "certificate") {
 		t.Errorf("the certificate is in %q", options.selfSignedFile)
 	}
-	if _, err := server.New(nil, options.server); err != nil {
+	if _, err := server.New(nil, options.server()); err != nil {
 		t.Errorf("the package server does not accept the options: %v", err)
 	}
 }
@@ -92,14 +93,14 @@ func TestServeWithAllSettings(t *testing.T) {
 		Path: filepath.Join(folder, "data"), EncryptionKey: testKey, Salt: testSalt,
 		CacheTimeout: 1500 * time.Millisecond, CacheLimit: 40, FlushWrites: true,
 	}
-	if options.database != wantDatabase {
-		t.Errorf("the database is %+v, want %+v", options.database, wantDatabase)
+	if options.database() != wantDatabase {
+		t.Errorf("the database is %+v, want %+v", options.database(), wantDatabase)
 	}
-	if limits := options.server; limits.MaxDocumentSize != 5000 || limits.MaxConnections != 20 || limits.MaxSubscriptions != 30 {
+	if limits := options.server(); limits.MaxDocumentSize != 5000 || limits.MaxConnections != 20 || limits.MaxSubscriptions != 30 {
 		t.Errorf("the limits are %v", limits)
 	}
-	if options.server.Password != testPassword || options.backupAddress != ":7400" || options.backupKey != testBackupKey {
-		t.Errorf("password, address and key are %q, %q and %q", options.server.Password, options.backupAddress, options.backupKey)
+	if options.server().Password != testPassword || options.backupAddress != ":7400" || options.backupKey() != testBackupKey {
+		t.Errorf("password, address and key are %q, %q and %q", options.server().Password, options.backupAddress, options.backupKey())
 	}
 	if options.selfSignedFile != "" {
 		t.Errorf("%s is used although there is an own certificate", options.selfSignedFile)
@@ -117,13 +118,12 @@ func TestBackupOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := backupOptions{
-		database:    opendivdb.Config{Path: filepath.Join(folder, "data"), CacheTimeout: 1500 * time.Millisecond, CacheLimit: 40, FlushWrites: true},
-		mainAddress: "db.example:7400",
-		key:         testBackupKey,
+	want := opendivdb.Config{Path: filepath.Join(folder, "data"), CacheTimeout: 1500 * time.Millisecond, CacheLimit: 40, FlushWrites: true}
+	if options.database() != want {
+		t.Errorf("the database is %+v, want %+v", options.database(), want)
 	}
-	if options != want {
-		t.Errorf("the options are %v with %+v, want %v", options, options.database, want)
+	if options.mainAddress != "db.example:7400" || options.key() != testBackupKey {
+		t.Errorf("address and key of the main copy are %q and %q", options.mainAddress, options.key())
 	}
 }
 
@@ -166,18 +166,18 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 	}{
 		"empty file for serve":        {[]command{serve}, "", testVariables, []string{"address"}},
 		"empty file for the rest":     {[]command{backup, promote}, "", testVariables, []string{"database.path"}},
-		"no path":                     {[]command{serve, backup, promote}, strings.Replace(minimalSettings, `path: "data"`, "flush_writes: true", 1), testVariables, []string{"database.path"}},
-		"no main copy":                {[]command{backup}, strings.Replace(minimalSettings, "main:", "listen:", 1), testVariables, []string{"backup.main"}},
+		"no path":                     {[]command{serve, backup, promote}, strings.Replace(minimalSettings, `path: "data"`, "flush_writes: true", 1), testVariables, []string{"database.path", "path below \"database:\""}},
+		"no main copy":                {[]command{backup}, strings.Replace(minimalSettings, "main:", "listen:", 1), testVariables, []string{"backup.main", "main below \"backup:\""}},
 		"no password":                 {[]command{serve}, minimalSettings, without("OPENDIVDB_PASSWORD"), []string{"password_file", "OPENDIVDB_PASSWORD"}},
 		"no key of the backup":        {[]command{backup}, minimalSettings, without("OPENDIVDB_BACKUP_KEY"), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
 		"no key for backups":          {[]command{serve}, strings.Replace(minimalSettings, "main:", "listen:", 1), without("OPENDIVDB_BACKUP_KEY"), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
-		"no encryption":               {[]command{serve, backup}, minimalSettings, without("OPENDIVDB_ENCRYPTION_KEY"), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "database.encrypted: false"}},
+		"no encryption":               {[]command{serve, backup}, minimalSettings, without("OPENDIVDB_ENCRYPTION_KEY"), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "\"encrypted: false\" below \"database:\""}},
 		"key without encryption":      {[]command{serve, backup}, unencrypted, testVariables, []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "database.encrypted"}},
 		"empty key":                   {[]command{serve, backup}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", ""), []string{"OPENDIVDB_ENCRYPTION_KEY", "empty"}},
 		"salt without key":            {[]command{serve, backup}, minimalSettings, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
 		"salt without encryption":     {[]command{serve, backup}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
 		"two passwords":               {[]command{serve}, "password_file: password\n" + minimalSettings, testVariables, []string{"password_file", "OPENDIVDB_PASSWORD"}},
-		"two keys":                    {[]command{serve, backup}, minimalSettings + "  key_file: key\n  listen: x\n", testVariables, []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
+		"two keys":                    {[]command{serve, backup}, minimalSettings + "  key_file: key\n  listen: \":7400\"\n", testVariables, []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
 		"empty salt":                  {[]command{serve, backup}, minimalSettings, with("OPENDIVDB_SALT", ""), []string{"OPENDIVDB_SALT", "empty"}},
 		"only a certificate":          {[]command{serve}, "certificate: a\n" + minimalSettings, testVariables, []string{"certificate", "certificate_key"}},
 		"only its key":                {[]command{serve}, "certificate_key: a\n" + minimalSettings, testVariables, []string{"certificate", "certificate_key"}},
@@ -216,6 +216,23 @@ func TestSettingsOfTheOtherCommandAreNotNeeded(t *testing.T) {
 	}
 }
 
+// The folder would exist after the certificate was created in it.
+func TestDatabaseIsLinkThatLeadsNowhere(t *testing.T) {
+	loaded, folder := loadText(t, strings.Replace(minimalSettings, `"certificate"`, `"real/certificate"`, 1))
+	if err := os.Symlink(filepath.Join(folder, "real"), filepath.Join(folder, "data")); err != nil {
+		t.Fatal(err)
+	}
+	_, serveErr := loaded.forServe(environment(testVariables...))
+	_, backupErr := loaded.forBackup(environment(testVariables...))
+	_, promoteErr := loaded.forPromote()
+	for _, err := range []error{serveErr, backupErr, promoteErr} {
+		checkError(t, err, "database.path", "link")
+	}
+	if _, err := os.Stat(filepath.Join(folder, "real")); err == nil {
+		t.Error("the folder of the database was created for the certificate")
+	}
+}
+
 func TestOptionsDoNotPrintSecrets(t *testing.T) {
 	loaded, _ := loadText(t, minimalSettings+"  listen: \":7400\"\n")
 	lookUp := environment(append([]string{"OPENDIVDB_SALT", testSalt}, testVariables...)...)
@@ -227,23 +244,92 @@ func TestOptionsDoNotPrintSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, printed := range map[string]struct {
-		value any
-		known string
-	}{
-		"serve": {forServe, ":7500"}, "pointer for serve": {&forServe, ":7500"},
-		"backup": {forBackup, "db.example"}, "pointer for backup": {&forBackup, "db.example"},
+	for name, value := range map[string]any{
+		"serve": forServe, "pointer for serve": &forServe,
+		"backup": forBackup, "pointer for backup": &forBackup,
+		"exported field":   struct{ Options serveOptions }{forServe},
+		"unexported field": struct{ options backupOptions }{forBackup},
 	} {
-		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
-			text := fmt.Sprintf(verb, printed.value)
-			for _, secret := range []string{testPassword, testKey, testSalt, testBackupKey} {
-				if strings.Contains(text, secret) {
-					t.Errorf("%s with %s has a secret: %s", name, verb, text)
+		for _, flags := range []string{"", "+", "#", " ", "0", "-300"} {
+			for _, verb := range "vTtbcoOdqxXUeEfFgGspw" {
+				format := "%" + flags + string(verb)
+				text := strings.ToLower(fmt.Sprintf(format, value))
+				for _, secret := range []string{testPassword, testKey, testSalt, testBackupKey} {
+					for _, written := range []string{secret, fmt.Sprintf("%x", secret), fmt.Sprintf("% x", secret)} {
+						if strings.Contains(text, written) {
+							t.Errorf("%s with %s has a secret: %s", name, format, text)
+						}
+					}
 				}
-			}
-			if !strings.Contains(text, printed.known) {
-				t.Errorf("%s with %s is only %s", name, verb, text)
 			}
 		}
 	}
+}
+
+func TestWarnings(t *testing.T) {
+	loaded, folder := loadText(t, minimalSettings)
+	warnings := func(variables ...string) []string {
+		t.Helper()
+		options, err := loaded.forServe(environment(variables...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return options.warnings
+	}
+	if found := warnings(testVariables...); len(found) > 0 {
+		t.Errorf("there are warnings without a reason: %q", found)
+	}
+
+	const shortKey = "fifteen letters"
+	short := []string{"OPENDIVDB_PASSWORD", testPassword, "OPENDIVDB_BACKUP_KEY", testBackupKey, "OPENDIVDB_ENCRYPTION_KEY", shortKey}
+	forBackup, err := loaded.forBackup(environment(short...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for command, found := range map[string][]string{"serve": warnings(short...), "backup": forBackup.warnings} {
+		if len(found) != 1 || !strings.Contains(found[0], "encryption key") || strings.Contains(found[0], shortKey) {
+			t.Errorf("a short encryption key leads to these warnings of %s: %q", command, found)
+		}
+	}
+
+	if err := os.Chmod(filepath.Join(folder, "certificate", keyFileName), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if found := warnings(testVariables...); len(found) != 1 || !strings.Contains(found[0], keyFileName) || strings.Contains(found[0], folder) {
+		t.Errorf("a key that others can read leads to these warnings: %q", found)
+	}
+}
+
+func TestWarningsAboutOwnCertificate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loaded, folder := loadText(t, "certificate: a.crt\ncertificate_key: a.key\n"+minimalSettings)
+		certificate, key, err := newCertificate([]string{"db.example"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, string(certificate), folder, "a.crt")
+		keyFile := writeFile(t, string(key), folder, "a.key")
+		check := func(wanted ...string) {
+			t.Helper()
+			options, err := loaded.forServe(environment(testVariables...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(options.warnings) != len(wanted) {
+				t.Fatalf("the warnings are %q, want %d", options.warnings, len(wanted))
+			}
+			for i, text := range wanted {
+				if !strings.Contains(options.warnings[i], text) || strings.Contains(options.warnings[i], folder) {
+					t.Errorf("the warning is %q, want one with %q", options.warnings[i], text)
+				}
+			}
+		}
+		check()
+		if err := os.Chmod(keyFile, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		check("certificate_key")
+		time.Sleep(11 * 365 * 24 * time.Hour)
+		check("certificate_key", "expired")
+	})
 }

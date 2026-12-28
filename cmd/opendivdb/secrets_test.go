@@ -35,7 +35,6 @@ func TestSecretFromFile(t *testing.T) {
 		"  " + testPassword:      "  " + testPassword,
 		"\n" + testPassword:      "\n" + testPassword,
 		"line one\r\nline two\n": "line one\r\nline two",
-		" ":                      " ",
 	} {
 		secret, err := testSecret.read(writeFile(t, content, t.TempDir(), "secret"), environment())
 		if err != nil || secret != want {
@@ -71,6 +70,10 @@ func TestWrongSecrets(t *testing.T) {
 	}{
 		"both":                      {good, environment("TEST_SECRET", testPassword), []string{"secret_file", "TEST_SECRET"}},
 		"file and empty variable":   {good, environment("TEST_SECRET", ""), []string{"secret_file", "TEST_SECRET"}},
+		"blank variable":            {"", environment("TEST_SECRET", " \t\n"), []string{"TEST_SECRET", "empty"}},
+		"only spaces":               {writeFile(t, "  ", folder, "spaces"), environment(), []string{"secret_file", "empty"}},
+		"space and line break":      {writeFile(t, " \n", folder, "space"), environment(), []string{"secret_file", "empty"}},
+		"only line breaks":          {writeFile(t, "\n\n\r\n", folder, "breaks"), environment(), []string{"secret_file", "empty"}},
 		"empty variable":            {"", environment("TEST_SECRET", ""), []string{"TEST_SECRET", "empty"}},
 		"empty file":                {writeFile(t, "", folder, "empty"), environment(), []string{"secret_file", "empty"}},
 		"only a line break":         {writeFile(t, "\n", folder, "break"), environment(), []string{"secret_file", "empty"}},

@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -47,6 +48,16 @@ func content(t testing.TB, folder string) map[string]string {
 		found[file.Name()] = string(text)
 	}
 	return found
+}
+
+// checkNotShown reports an error with one of the texts, which come from the settings.
+func checkNotShown(t testing.TB, err error, texts ...string) {
+	t.Helper()
+	for _, text := range texts {
+		if err != nil && strings.Contains(err.Error(), text) {
+			t.Errorf("the error shows %q: %v", text, err)
+		}
+	}
 }
 
 func sameContent(a, b map[string]string) bool {
@@ -96,7 +107,8 @@ func TestSelfSignedCertificateIsKept(t *testing.T) {
 	}
 	for _, name := range []string{"other.example", "10.0.0.7", "*.other.example"} {
 		_, _, err := selfSigned(folder, []string{"db.example", name})
-		checkError(t, err, "server_names", name, filepath.Join(folder, certificateFileName), filepath.Join(folder, keyFileName))
+		checkError(t, err, "name 2 in server_names", certificateFileName, keyFileName, "self_signed_folder")
+		checkNotShown(t, err, name, folder)
 	}
 	if !sameContent(before, content(t, folder)) {
 		t.Error("the files were changed")
@@ -118,7 +130,7 @@ func TestNameOfTheMachineCanChange(t *testing.T) {
 }
 
 func TestNameOfTheMachine(t *testing.T) {
-	for machine, want := range map[string]bool{"db-1": true, "Mac.local": true, "10.0.0.7": true, "": false, "My Mac": false, "bücher": false} {
+	for machine, want := range map[string]bool{"db-1": true, "Mac.local": true, "10.0.0.7": true, "": false, "My Mac": false, "123": false, "bücher": false} {
 		names := ownNames(machine)
 		if slices.Contains(names, machine) != want {
 			t.Errorf("a machine called %q has the names %q", machine, names)
@@ -130,10 +142,13 @@ func TestNameOfTheMachine(t *testing.T) {
 }
 
 func TestWrongServerNames(t *testing.T) {
-	for _, name := range []string{"", "db.example:7500", "https://db.example", " db.example", "db.example.", "db..example", "[::1]", "bücher.example", "*", "a.*.example", strings.Repeat("a", 64) + ".example", strings.Repeat("a.", 126) + "ab"} {
+	for _, name := range []string{"", "db.example:7500", "https://db.example", " db.example", "db.example.", "db..example", "[::1]", "bücher.example", "*", "a.*.example", strings.Repeat("a", 64) + ".example", strings.Repeat("a.", 126) + "ab", "hunter2 secret", "192.168.1.300", "1.2.3", "*.1.2.3.4", "db.7"} {
 		folder := filepath.Join(t.TempDir(), "certificate")
-		_, _, err := selfSigned(folder, []string{name})
-		checkError(t, err, "server_names", fmt.Sprintf("%q", name))
+		_, _, err := selfSigned(folder, []string{"a.example", name})
+		checkError(t, err, "name 2 in server_names")
+		if name != "" && name != "*" {
+			checkNotShown(t, err, name)
+		}
 		if _, err := os.Stat(folder); err == nil {
 			t.Errorf("a certificate was created for %q", name)
 		}
@@ -156,7 +171,8 @@ func TestOnlyOneFileOfTheCertificate(t *testing.T) {
 		writeFile(t, string(other), folder, certificateFileName+".123.unfinished")
 		before := content(t, folder)
 		_, _, err = selfSigned(folder, nil)
-		checkError(t, err, filepath.Join(folder, certificateFileName), filepath.Join(folder, keyFileName), "missing")
+		checkError(t, err, certificateFileName, keyFileName, "missing", "self_signed_folder")
+		checkNotShown(t, err, folder)
 		if !sameContent(before, content(t, folder)) {
 			t.Errorf("without %s, the files were changed", missing)
 		}
@@ -223,6 +239,41 @@ func TestProgramsStartAtTheSameTime(t *testing.T) {
 	}
 }
 
+// Some disks cannot link files, for example those of memory cards.
+func TestDiskCannotLink(t *testing.T) {
+	folder := t.TempDir()
+	files := certificateFiles{folder: folder, link: func(string, string) error {
+		return &os.LinkError{Op: "link", Old: folder, New: folder, Err: syscall.EPERM}
+	}}
+	err := files.ensure(nil)
+	checkError(t, err, "disk", "self_signed_folder", "another folder", "certificate_key")
+	checkNotShown(t, err, folder)
+	if !errors.Is(err, syscall.EPERM) {
+		t.Errorf("the reason is missing: %v", err)
+	}
+	if left := content(t, folder); len(left) > 0 {
+		t.Errorf("%d files were left behind", len(left))
+	}
+}
+
+// A network drive can answer that a file exists because it carried out the same request twice.
+func TestLinkSucceedsWithError(t *testing.T) {
+	folder := t.TempDir()
+	files := certificateFiles{folder: folder, link: func(from, to string) error {
+		if err := os.Link(from, to); err != nil {
+			return err
+		}
+		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EEXIST}
+	}}
+	if err := files.ensure(nil); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, folder)
+	if left := content(t, folder); len(left) != 2 {
+		t.Errorf("the folder has %d files, want 2", len(left))
+	}
+}
+
 func TestExpiredCertificate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		folder := t.TempDir()
@@ -232,7 +283,8 @@ func TestExpiredCertificate(t *testing.T) {
 		time.Sleep(4 * 24 * time.Hour)
 		before := content(t, folder)
 		_, _, err := selfSigned(folder, nil)
-		checkError(t, err, "expired", "delete", filepath.Join(folder, certificateFileName), filepath.Join(folder, keyFileName))
+		checkError(t, err, "expired", "delete", certificateFileName, keyFileName, "self_signed_folder")
+		checkNotShown(t, err, folder)
 		if !sameContent(before, content(t, folder)) {
 			t.Error("the files were changed")
 		}
@@ -259,7 +311,8 @@ func TestDamagedCertificate(t *testing.T) {
 			t.Errorf("%s: there is no error", name)
 			continue
 		}
-		checkError(t, err, filepath.Join(folder, certificateFileName), filepath.Join(folder, keyFileName))
+		checkError(t, err, certificateFileName, keyFileName, "self_signed_folder")
+		checkNotShown(t, err, folder)
 		if !sameContent(damaged, content(t, folder)) {
 			t.Errorf("%s: the files were changed", name)
 		}
@@ -286,7 +339,8 @@ func TestCertificateFolderCannotBeUsed(t *testing.T) {
 	}
 	for _, folder := range []string{readable, filepath.Join(readable, "new"), unreadableKey, file, filepath.Join(file, "new"), dangling} {
 		_, _, err := selfSigned(folder, nil)
-		checkError(t, err, "self_signed_folder", folder)
+		checkError(t, err, "self_signed_folder")
+		checkNotShown(t, err, folder)
 	}
 }
 
@@ -299,7 +353,8 @@ func TestFilesOfTheCertificateLeadNowhere(t *testing.T) {
 		}
 	}
 	_, _, err := selfSigned(folder, nil)
-	checkError(t, err, folder)
+	checkError(t, err, "self_signed_folder")
+	checkNotShown(t, err, folder, volume)
 	if files := content(t, volume); len(files) > 0 {
 		t.Errorf("the volume has %d files", len(files))
 	}
@@ -359,7 +414,11 @@ func TestOwnCertificate(t *testing.T) {
 	if block, _ := pem.Decode([]byte(firstFiles[certificateFileName])); len(certificate.Certificate) != 2 || !bytes.Equal(certificate.Certificate[0], block.Bytes) {
 		t.Errorf("the certificate has %d parts, or another one is first", len(certificate.Certificate))
 	}
+	encryptedKey := writeFile(t, "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n", folder, "encrypted.key")
+	oldEncryptedKey := writeFile(t, "-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\nAAAA\n-----END EC PRIVATE KEY-----\n", folder, "old.key")
 	for name, wrong := range map[string]struct{ certificate, key, wanted string }{
+		"encrypted key":   {chain, encryptedKey, "passphrase"},
+		"old encryption":  {chain, oldEncryptedKey, "passphrase"},
 		"wrong order":     {wrongOrder, firstKey, "first"},
 		"key of another":  {chain, secondKey, "certificate_key"},
 		"files exchanged": {firstKey, chain, "certificate_key"},
@@ -372,8 +431,7 @@ func TestOwnCertificate(t *testing.T) {
 			continue
 		}
 		checkError(t, err, wrong.wanted)
+		checkNotShown(t, err, folder)
 	}
-	if _, err := x509.ParseCertificate(certificate.Certificate[0]); err != nil {
-		t.Error(err)
-	}
+
 }

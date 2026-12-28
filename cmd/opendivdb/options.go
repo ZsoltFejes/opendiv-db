@@ -3,55 +3,45 @@ package main
 import (
 	"errors"
 	"fmt"
+	"unicode/utf8"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
 	"github.com/ZsoltFejes/opendiv-db/v3/server"
 )
 
+// hidden returns a value that is secret or has a secret in it. fmt never calls a function, so it cannot print the value, whatever
+// the verb is and wherever the function is stored.
+type hidden[T any] func() T
+
+func hide[T any](value T) hidden[T] { return func() T { return value } }
+
 // serveOptions is what the command serve needs.
 type serveOptions struct {
 	address  string
-	database opendivdb.Config
-	server   server.Config
+	database hidden[opendivdb.Config]
+	server   hidden[server.Config]
 	// selfSignedFile is the certificate that clients have to trust. It is empty if there is an own one.
 	selfSignedFile string
 	// backupAddress is where the program waits for backups. It is empty if there are none.
 	backupAddress string
-	backupKey     string
-}
-
-// String returns the options without secrets, for the verbs v, s and q of fmt together with GoString. Printing a struct that has
-// them in an unexported field still shows the secrets.
-func (o serveOptions) String() string {
-	return fmt.Sprintf("{address:%q database:%q encrypted:%t server:%v selfSignedFile:%q backupAddress:%q}",
-		o.address, o.database.Path, o.database.EncryptionKey != "", o.server, o.selfSignedFile, o.backupAddress)
-}
-
-// GoString returns the same as String, together with the type.
-func (o serveOptions) GoString() string {
-	return "main.serveOptions" + o.String()
+	backupKey     hidden[string]
+	// warnings are for the log. They contain no secrets.
+	warnings []string
 }
 
 // backupOptions is what the command backup needs.
 type backupOptions struct {
-	database opendivdb.Config
+	database hidden[opendivdb.Config]
 	// mainAddress is where the main copy waits for backups.
 	mainAddress string
-	key         string
+	key         hidden[string]
+	// warnings are for the log. They contain no secrets.
+	warnings []string
 }
 
-// String returns the options without secrets, in the same way as that of serveOptions.
-func (o backupOptions) String() string {
-	return fmt.Sprintf("{database:%q encrypted:%t mainAddress:%q}", o.database.Path, o.database.EncryptionKey != "", o.mainAddress)
-}
-
-// GoString returns the same as String, together with the type.
-func (o backupOptions) GoString() string {
-	return "main.backupOptions" + o.String()
-}
-
-// forServe returns the options for serve. environment looks up a variable like os.LookupEnv. If everything else is right, it
-// creates the self-signed certificate if that is needed and not there yet.
+// forServe returns the options for serve. environment looks up a variable like os.LookupEnv. As its last step, it creates the
+// self-signed certificate if that is needed and not there yet. What only the packages check, such as the length of the password,
+// can still be wrong then.
 func (s settings) forServe(environment func(string) (string, bool)) (serveOptions, error) {
 	options, err := s.serveOptions(environment)
 	if err != nil {
@@ -62,7 +52,7 @@ func (s settings) forServe(environment func(string) (string, bool)) (serveOption
 
 func (s settings) serveOptions(environment func(string) (string, bool)) (serveOptions, error) {
 	if s.address == "" {
-		return serveOptions{}, errors.New(`address is missing, for example ":7500"`)
+		return serveOptions{}, errors.New(`address is missing. It is where clients can connect, for example ":7500"`)
 	}
 	database, err := s.databaseConfig(environment)
 	if err != nil {
@@ -75,20 +65,31 @@ func (s settings) serveOptions(environment func(string) (string, bool)) (serveOp
 	if err != nil {
 		return serveOptions{}, err
 	}
-	options := serveOptions{address: s.address, database: database, backupAddress: s.backup.listen}
-	if options.backupAddress != "" {
-		if options.backupKey, err = s.backupKey(environment); err != nil {
+	backupKey := ""
+	if s.backup.listen != "" {
+		if backupKey, err = s.backupKey(environment); err != nil {
 			return serveOptions{}, err
 		}
 	}
-	options.server = server.Config{
-		Password:         password,
-		MaxDocumentSize:  s.maxDocumentSize,
-		MaxConnections:   s.maxConnections,
-		MaxSubscriptions: s.maxSubscriptions,
+	certificate, selfSignedFile, err := s.serverCertificate()
+	if err != nil {
+		return serveOptions{}, err
 	}
-	options.server.Certificate, options.selfSignedFile, err = s.serverCertificate()
-	return options, err
+	return serveOptions{
+		address:  s.address,
+		database: hide(database),
+		server: hide(server.Config{
+			Password:         password,
+			Certificate:      certificate,
+			MaxDocumentSize:  s.maxDocumentSize,
+			MaxConnections:   s.maxConnections,
+			MaxSubscriptions: s.maxSubscriptions,
+		}),
+		selfSignedFile: selfSignedFile,
+		backupAddress:  s.backup.listen,
+		backupKey:      hide(backupKey),
+		warnings:       append(encryptionWarnings(database.EncryptionKey), s.certificateWarnings(certificate)...),
+	}, nil
 }
 
 // forBackup returns the options for backup. environment looks up a variable like os.LookupEnv.
@@ -106,13 +107,18 @@ func (s settings) backupOptions(environment func(string) (string, bool)) (backup
 		return backupOptions{}, err
 	}
 	if s.backup.main == "" {
-		return backupOptions{}, errors.New(`backup.main is missing. It is the address of the main copy, for example "db.example:7400"`)
+		return backupOptions{}, fmt.Errorf(`%s is missing. It is the address of the main copy, for example "db.example:7400"`, below("backup.main"))
 	}
 	key, err := s.backupKey(environment)
 	if err != nil {
 		return backupOptions{}, err
 	}
-	return backupOptions{database: database, mainAddress: s.backup.main, key: key}, nil
+	return backupOptions{
+		database:    hide(database),
+		mainAddress: s.backup.main,
+		key:         hide(key),
+		warnings:    encryptionWarnings(database.EncryptionKey),
+	}, nil
 }
 
 // forPromote returns the folder of the database, which is all that promote needs.
@@ -126,7 +132,10 @@ func (s settings) forPromote() (string, error) {
 
 func (s settings) databasePath() (string, error) {
 	if s.database.path == "" {
-		return "", errors.New("database.path is missing. It is the folder of the database")
+		return "", fmt.Errorf("%s is missing. It is the folder of the database", below("database.path"))
+	}
+	if hasBrokenLink(s.database.path) {
+		return "", errors.New("database.path leads through a link that cannot be followed, for example because the folder behind it does not exist")
 	}
 	return s.database.path, nil
 }
@@ -150,7 +159,8 @@ func (s settings) databaseConfig(environment func(string) (string, bool)) (opend
 		return opendivdb.Config{}, fmt.Errorf("there is a salt (%s or %s) without an encryption key (%s or %s)",
 			saltSource.setting, saltSource.variable, encryptionKeySource.setting, encryptionKeySource.variable)
 	case key == "" && s.database.encrypted:
-		return opendivdb.Config{}, fmt.Errorf("%w. A key cannot be added later. If the documents should not be encrypted, set database.encrypted: false",
+		return opendivdb.Config{}, fmt.Errorf("%w. A key cannot be added later. "+
+			`If the documents should not be encrypted, write "encrypted: false" below "database:"`,
 			encryptionKeySource.missing())
 	case key != "" && !s.database.encrypted:
 		return opendivdb.Config{}, fmt.Errorf("database.encrypted is false, but there is an encryption key (%s or %s)",
@@ -172,4 +182,15 @@ func (s settings) backupKey(environment func(string) (string, bool)) (string, er
 		err = backupKeySource.missing()
 	}
 	return key, err
+}
+
+// recommendedKeyLength is the number of characters below which there is a warning about the encryption key. Existing databases can
+// have a shorter one.
+const recommendedKeyLength = 16
+
+func encryptionWarnings(key string) []string {
+	if key == "" || utf8.RuneCountInString(key) >= recommendedKeyLength {
+		return nil
+	}
+	return []string{fmt.Sprintf("the encryption key has fewer than %d characters, so somebody who gets the files can find it by trying", recommendedKeyLength)}
 }

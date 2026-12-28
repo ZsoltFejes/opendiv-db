@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,6 +32,7 @@ const (
 	// certificatePermissions let everybody copy the certificate to the clients. It is not secret.
 	certificatePermissions = 0o644
 	keyPermissions         = 0o600
+	othersCanRead          = 0o044
 
 	yearsValid = 10
 	// clockDifference is how far the clock of a client may be behind when the certificate is created.
@@ -61,6 +64,10 @@ func ownCertificate(certificateFile, keyFile string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
+	if isEncrypted(encodedKey) {
+		return tls.Certificate{}, errors.New("the key in the file named in certificate_key has a passphrase, and it must not have one. " +
+			"This command writes a copy without a passphrase: openssl pkey -in OLD -out NEW")
+	}
 	certificate, err := tls.X509KeyPair(encodedCertificate, encodedKey)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("the files named in certificate and certificate_key cannot be used. "+
@@ -69,16 +76,40 @@ func ownCertificate(certificateFile, keyFile string) (tls.Certificate, error) {
 	return certificate, nil
 }
 
+// isEncrypted finds the two ways in which the PEM format marks a key with a passphrase.
+func isEncrypted(key []byte) bool {
+	return bytes.Contains(key, []byte("BEGIN ENCRYPTED PRIVATE KEY")) || bytes.Contains(key, []byte("Proc-Type: 4,ENCRYPTED"))
+}
+
+// certificateWarnings is for what does not keep the program from starting. Clients refuse an own certificate that has expired.
+// Others can be allowed to read the key on purpose, for example in Kubernetes.
+func (s settings) certificateWarnings(certificate tls.Certificate) []string {
+	var warnings []string
+	own := s.certificateKey != ""
+	file, description := s.certificateKey, "the file named in certificate_key"
+	if !own {
+		file, description = filepath.Join(s.selfSignedFolder, keyFileName), keyFileName+" in self_signed_folder"
+	}
+	if information, err := os.Stat(file); err == nil && information.Mode()&othersCanRead != 0 {
+		warnings = append(warnings, "other users of this computer can read the key of the certificate, "+description)
+	}
+	if end := certificate.Leaf.NotAfter; own && time.Now().After(end) {
+		warnings = append(warnings, fmt.Sprintf("the certificate expired on %s, so clients refuse it", end.Format(time.DateOnly)))
+	}
+	return warnings
+}
+
 // selfSigned returns the certificate in folder and the file that has it. It is created if there is none, for the names of this
-// computer and names, and then stays the same, because the clients have to trust it. The files are never changed.
+// computer and names, and then stays the same, because the clients have to trust it. The files are never changed. Errors show
+// neither folder nor names, because they come from the settings.
 func selfSigned(folder string, names []string) (certificate tls.Certificate, file string, err error) {
-	for _, name := range names {
+	for i, name := range names {
 		if !validServerName(name) {
-			return tls.Certificate{}, "", fmt.Errorf("%q in server_names is neither a name such as db.example nor an IP address. "+
-				"It must not have a port, and other letters than a to z must be written in the form that starts with xn--", name)
+			return tls.Certificate{}, "", fmt.Errorf("name %d in server_names is neither a name such as name.example nor an IP address. "+
+				"It must not have a port, and letters other than a to z must be written in the form that starts with xn--", i+1)
 		}
 	}
-	files := certificateFiles{certificate: filepath.Join(folder, certificateFileName), key: filepath.Join(folder, keyFileName)}
+	files := certificateFiles{folder: folder, link: os.Link}
 	if err := files.ensure(names); err != nil {
 		return tls.Certificate{}, "", fmt.Errorf("certificate in self_signed_folder: %w", err)
 	}
@@ -86,23 +117,28 @@ func selfSigned(folder string, names []string) (certificate tls.Certificate, fil
 	if err != nil {
 		return tls.Certificate{}, "", fmt.Errorf("certificate in self_signed_folder: %w", err)
 	}
-	return certificate, files.certificate, nil
+	return certificate, files.certificate(), nil
 }
 
 // certificateFiles are the two files of a self-signed certificate.
 type certificateFiles struct {
-	certificate string
-	key         string
+	folder string
+	// link gives a file a second name, and returns an error if there is a file with that name.
+	link func(from, to string) error
 }
+
+func (f certificateFiles) certificate() string { return filepath.Join(f.folder, certificateFileName) }
+
+func (f certificateFiles) key() string { return filepath.Join(f.folder, keyFileName) }
 
 // ensure creates the files if neither exists. The key comes first and the certificate second, so this looks for them in the
 // other order: if another program creates them meanwhile, a certificate without a key is never seen.
 func (f certificateFiles) ensure(names []string) error {
-	certificateExists, err := exists(f.certificate)
+	certificateExists, err := exists(f.certificate())
 	if err != nil {
 		return err
 	}
-	keyExists, err := exists(f.key)
+	keyExists, err := exists(f.key())
 	if err != nil {
 		return err
 	}
@@ -110,7 +146,7 @@ func (f certificateFiles) ensure(names []string) error {
 	case certificateExists && keyExists:
 		return nil
 	case certificateExists:
-		return missingFile(f.key, f.certificate)
+		return missingFile(keyFileName, certificateFileName)
 	case keyExists:
 		return f.finish()
 	}
@@ -124,8 +160,8 @@ func missingFile(missing, other string) error {
 // create writes both files completely under other names first and then links them to their names, which never replaces a file.
 // If it is interrupted between the two links, the certificate stays there under its other name for finish.
 func (f certificateFiles) create(names []string) error {
-	if err := os.MkdirAll(filepath.Dir(f.certificate), folderPermissions); err != nil {
-		return err
+	if err := os.MkdirAll(f.folder, folderPermissions); err != nil {
+		return fmt.Errorf("creating the folder: %w", withoutPath(err))
 	}
 	machine, err := os.Hostname()
 	if err != nil {
@@ -135,42 +171,46 @@ func (f certificateFiles) create(names []string) error {
 	if err != nil {
 		return err
 	}
-	unfinishedCertificate, err := writeBeside(f.certificate, certificate, certificatePermissions)
+	unfinishedCertificate, err := writeBeside(f.certificate(), certificate, certificatePermissions)
 	if err != nil {
 		return err
 	}
-	unfinishedKey, err := writeBeside(f.key, key, keyPermissions)
+	unfinishedKey, err := writeBeside(f.key(), key, keyPermissions)
 	if err != nil {
-		return errors.Join(err, os.Remove(unfinishedCertificate))
+		os.Remove(unfinishedCertificate)
+		return err
 	}
 	defer os.Remove(unfinishedKey)
-	if err := os.Link(unfinishedKey, f.key); err != nil {
-		os.Remove(unfinishedCertificate)
-		if errors.Is(err, fs.ErrExist) {
-			return f.finish() // Another program was faster.
-		}
-		return err
+	err = f.link(unfinishedKey, f.key())
+	if err == nil {
+		return f.linkCertificate(unfinishedCertificate)
 	}
-	return f.linkCertificate(unfinishedCertificate)
+	// If the key exists, another program was faster. But it can also be the key from here, because some network drives carry out a
+	// request twice and return the error of the second time. So finish must still find the certificate from here.
+	defer os.Remove(unfinishedCertificate)
+	if errors.Is(err, fs.ErrExist) {
+		return f.finish()
+	}
+	return fmt.Errorf("the disk of self_signed_folder cannot be used, because files cannot have a second name there (hard link). "+
+		"Choose another folder, or set certificate and certificate_key: %w", withoutPath(err))
 }
 
 // finish looks for the certificate of a key that is already there, which another program may be creating at this moment, or
 // which it could not finish.
 func (f certificateFiles) finish() error {
-	key, err := os.ReadFile(f.key)
+	key, err := os.ReadFile(f.key())
 	if err != nil {
-		return err
+		return fmt.Errorf("reading %s: %w", keyFileName, withoutPath(err))
 	}
-	folder := filepath.Dir(f.certificate)
-	entries, err := os.ReadDir(folder)
+	entries, err := os.ReadDir(f.folder)
 	if err != nil {
-		return err
+		return fmt.Errorf("reading the folder: %w", withoutPath(err))
 	}
 	for _, entry := range entries {
 		if !strings.HasPrefix(entry.Name(), certificateFileName+".") || !strings.HasSuffix(entry.Name(), unfinishedEnding) {
 			continue
 		}
-		unfinished := filepath.Join(folder, entry.Name())
+		unfinished := filepath.Join(f.folder, entry.Name())
 		certificate, err := os.ReadFile(unfinished)
 		if err != nil {
 			continue // The other program has finished meanwhile.
@@ -179,17 +219,17 @@ func (f certificateFiles) finish() error {
 			return f.linkCertificate(unfinished)
 		}
 	}
-	if finished, err := exists(f.certificate); finished || err != nil {
+	if finished, err := exists(f.certificate()); finished || err != nil {
 		return err
 	}
-	return missingFile(f.certificate, f.key)
+	return missingFile(certificateFileName, keyFileName)
 }
 
 // linkCertificate gives the certificate its name. Another program may do the same with the same certificate at the same time.
 func (f certificateFiles) linkCertificate(unfinished string) error {
-	if err := os.Link(unfinished, f.certificate); err != nil {
-		if finished, _ := exists(f.certificate); !finished {
-			return err
+	if err := f.link(unfinished, f.certificate()); err != nil {
+		if finished, _ := exists(f.certificate()); !finished {
+			return fmt.Errorf("creating %s: %w", certificateFileName, withoutPath(err))
 		}
 	}
 	os.Remove(unfinished) // If this fails, only a file that nobody needs stays there.
@@ -198,17 +238,18 @@ func (f certificateFiles) linkCertificate(unfinished string) error {
 
 // load also checks that clients can accept the certificate.
 func (f certificateFiles) load(names []string) (tls.Certificate, error) {
-	certificate, err := tls.LoadX509KeyPair(f.certificate, f.key)
+	certificate, err := tls.LoadX509KeyPair(f.certificate(), f.key())
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("%s and %s cannot be used. Bring the right files back, or delete both to get a new certificate: %w", f.certificate, f.key, err)
+		return tls.Certificate{}, fmt.Errorf("%s and %s cannot be used. Bring the right files back, or delete both to get a new certificate: %w",
+			certificateFileName, keyFileName, withoutPath(err))
 	}
-	const replace = "To get a new certificate, delete %s and %s, and give the new one to all clients"
+	const replace = "To get a new certificate, delete " + certificateFileName + " and " + keyFileName + " in this folder, and give the new one to all clients"
 	if end := certificate.Leaf.NotAfter; time.Now().After(end) {
-		return tls.Certificate{}, fmt.Errorf("it expired on %s. "+replace, end.Format(time.DateOnly), f.certificate, f.key)
+		return tls.Certificate{}, fmt.Errorf("it expired on %s. "+replace, end.Format(time.DateOnly))
 	}
-	for _, name := range names {
+	for i, name := range names {
 		if !validFor(certificate.Leaf, name) {
-			return tls.Certificate{}, fmt.Errorf("it is not valid for %q, which is in server_names. "+replace, name, f.certificate, f.key)
+			return tls.Certificate{}, fmt.Errorf("it is not valid for name %d in server_names. "+replace, i+1)
 		}
 	}
 	return certificate, nil
@@ -226,19 +267,24 @@ func exists(file string) (bool, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, fmt.Errorf("looking for %s: %w", filepath.Base(file), withoutPath(err))
+	}
+	return true, nil
 }
 
-// writeBeside writes an unfinished file, whose name starts with that of file, and returns its path. The content is on the drive afterwards.
+// writeBeside writes an unfinished file, whose name starts with that of file, and returns its path. The content is on the drive
+// afterwards.
 func writeBeside(file string, content []byte, permissions fs.FileMode) (string, error) {
 	unfinished, err := os.CreateTemp(filepath.Dir(file), filepath.Base(file)+".*"+unfinishedEnding)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("creating %s: %w", filepath.Base(file), withoutPath(err))
 	}
 	_, writeErr := unfinished.Write(content)
 	err = errors.Join(writeErr, unfinished.Chmod(permissions), unfinished.Sync(), unfinished.Close())
 	if err != nil {
-		return "", errors.Join(err, os.Remove(unfinished.Name()))
+		os.Remove(unfinished.Name())
+		return "", fmt.Errorf("writing %s: %w", filepath.Base(file), withoutPath(err))
 	}
 	return unfinished.Name(), nil
 }
@@ -289,11 +335,27 @@ func ownNames(machine string) []string {
 	return names
 }
 
-// serverNamePattern allows underscores, which some networks use although the standard does not have them.
-var serverNamePattern = regexp.MustCompile(`^(\*\.)?` + label + `(\.` + label + `)*$`)
+// hostNamePattern allows underscores, which some networks use although the standard does not have them.
+var hostNamePattern = regexp.MustCompile(`^` + label + `(\.` + label + `)*$`)
 
 const label = `[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?`
 
+func isHostName(name string) bool {
+	return len(name) <= 253 && hostNamePattern.MatchString(name) && !endsWithNumber(name)
+}
+
+// endsWithNumber finds mistyped IP addresses. The last part of a name is never a number.
+func endsWithNumber(name string) bool {
+	return strings.Trim(name[strings.LastIndex(name, ".")+1:], "0123456789") == ""
+}
+
+// isIPAddress also accepts an address with a network interface, such as fe80::1%en0.
+func isIPAddress(text string) bool {
+	_, err := netip.ParseAddr(text)
+	return err == nil
+}
+
+// validServerName accepts what a certificate can be valid for. *.name.example stands for all names with one more part.
 func validServerName(name string) bool {
-	return net.ParseIP(name) != nil || len(name) <= 253 && serverNamePattern.MatchString(name)
+	return net.ParseIP(name) != nil || isHostName(strings.TrimPrefix(name, "*."))
 }
