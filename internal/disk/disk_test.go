@@ -1,6 +1,7 @@
 package disk_test
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"io/fs"
@@ -205,5 +206,23 @@ func expectInPlace(t *testing.T, d disk.Disk, path string, lock disk.Lock, want 
 	t.Helper()
 	if inPlace, err := d.InPlace(path, lock); err != nil || inPlace != want {
 		t.Errorf("InPlace returned %t, %v, want %t", inPlace, err, want)
+	}
+}
+
+func TestReadAround(t *testing.T) {
+	d := simulated.New(rand.New(rand.NewPCG(1, 1)))
+	content := bytes.Repeat([]byte("x"), 20_000)
+	file := create(t, d, "file", string(content))
+	if got, complete, err := disk.ReadAround(file, 100, 30_000); err != nil || !complete || !bytes.Equal(got, content[100:]) {
+		t.Errorf("ReadAround returned %d bytes, %t, %v", len(got), complete, err)
+	}
+	if got, complete, err := disk.ReadAround(file, 30_000, 5); err != nil || !complete || len(got) != 0 {
+		t.Errorf("behind the end, ReadAround returned %d bytes, %t, %v", len(got), complete, err)
+	}
+	d.FailReads("file", 9000, 9001)
+	want := bytes.Clone(content[100:])
+	clear(want[8192-100 : 12288-100])
+	if got, complete, err := disk.ReadAround(file, 100, 30_000); err != nil || complete || !bytes.Equal(got, want) {
+		t.Errorf("around a bad sector, ReadAround returned %d bytes, %t, %v", len(got), complete, err)
 	}
 }

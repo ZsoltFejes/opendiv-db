@@ -16,8 +16,9 @@ const (
 	headLengthPlace = 4
 	bodyLengthPlace = 8
 	frameCheckPlace = 12
-	frameSize       = 16
 
+	// FrameSize is the size of the beginning of each record, which has the size of the rest.
+	FrameSize = 16
 	// LargestBody is the size of the largest body that a record can have.
 	LargestBody = 1 << 30
 
@@ -85,7 +86,7 @@ func (c *Codec) Append(target []byte, position int64, record Record) ([]byte, er
 	target = append(target, context[placeSize:]...)
 	target = append(target, 0, 0, 0, 0) // The checksum follows below.
 	target = c.cipher.Seal(target, plainHead, context[:])
-	storedHead := target[start+frameSize:]
+	storedHead := target[start+FrameSize:]
 	binary.LittleEndian.PutUint32(target[start+frameCheckPlace:], checksum(context[:], storedHead))
 	if written.hasBody {
 		target = c.cipher.Seal(target, record.Body, append(context[:], storedHead...))
@@ -96,23 +97,25 @@ func (c *Codec) Append(target []byte, position int64, record Record) ([]byte, er
 // decoded is a record whose body was not looked at.
 type decoded struct {
 	head
-	stored     Stored // without the body
-	storedBody []byte
+	stored    Stored // without the body
+	bodyStart int64
 	// additional is what the body is authenticated with.
 	additional []byte
 }
 
-func (c *Codec) decodeHead(content []byte, position int64) (decoded, error) {
-	if len(content) < frameSize || string(content[:len(marker)]) != marker {
+// decodeHead needs only the frame and the head in content. Available is the size of the file from position on.
+func (c *Codec) decodeHead(content []byte, position, available int64) (decoded, error) {
+	size, valid := HeadSize(content)
+	if !valid {
 		return decoded{}, fmt.Errorf("%w: there is no record at %d", ErrDamaged, position)
 	}
 	headLength, bodyLength := binary.LittleEndian.Uint32(content[headLengthPlace:]), binary.LittleEndian.Uint32(content[bodyLengthPlace:])
-	end := frameSize + int64(headLength) + int64(bodyLength)
-	if end > int64(len(content)) {
+	end := size + int64(bodyLength)
+	if end > available || size > int64(len(content)) {
 		return decoded{}, fmt.Errorf("%w: the record at %d has no end", ErrDamaged, position)
 	}
 	context := c.context(position, headLength, bodyLength)
-	storedHead, storedBody := content[frameSize:][:headLength], content[frameSize+int64(headLength):end]
+	storedHead := content[FrameSize:size]
 	if checksum(context[:], storedHead) != binary.LittleEndian.Uint32(content[frameCheckPlace:]) {
 		return decoded{}, fmt.Errorf("%w: the record at %d has a wrong checksum", ErrDamaged, position)
 	}
@@ -130,25 +133,33 @@ func (c *Codec) decodeHead(content []byte, position int64) (decoded, error) {
 	return decoded{
 		head:       head,
 		stored:     Stored{Record: head.Record, Position: position, Length: end},
-		storedBody: storedBody,
+		bodyStart:  size,
 		additional: append(context[:], storedHead...),
 	}, nil
 }
 
+// HeadSize returns how many bytes at the beginning of content are needed for DecodeHead. It is not valid if there is no record.
+func HeadSize(content []byte) (size int64, valid bool) {
+	if len(content) < FrameSize || string(content[:len(marker)]) != marker {
+		return 0, false
+	}
+	return FrameSize + int64(binary.LittleEndian.Uint32(content[headLengthPlace:])), true
+}
+
 // DecodeHead reads the record at the beginning of content without its body, and does not check that. Position is the place of
-// content in the file.
-func (c *Codec) DecodeHead(content []byte, position int64) (Stored, error) {
-	found, err := c.decodeHead(content, position)
+// content in the file, and available is the size of the file from there on, because content does not need to have the body.
+func (c *Codec) DecodeHead(content []byte, position, available int64) (Stored, error) {
+	found, err := c.decodeHead(content, position, available)
 	return found.stored, err
 }
 
 // Decode reads the record at the beginning of content. If only the body is damaged, it returns the rest and ErrBodyDamaged.
 func (c *Codec) Decode(content []byte, position int64) (Stored, error) {
-	found, err := c.decodeHead(content, position)
+	found, err := c.decodeHead(content, position, int64(len(content)))
 	if err != nil || !found.hasBody {
 		return found.stored, err
 	}
-	body, err := c.cipher.Open(found.storedBody, found.additional)
+	body, err := c.cipher.Open(content[found.bodyStart:found.stored.Length], found.additional)
 	if err != nil {
 		return found.stored, fmt.Errorf("%w: the record at %d: %w", ErrBodyDamaged, position, err)
 	}

@@ -1,0 +1,356 @@
+package datafile_test
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+)
+
+var testTime = time.Date(2026, 12, 28, 1, 2, 3, 0, time.UTC)
+
+func check(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newDisk(t testing.TB) *simulated.Disk {
+	t.Helper()
+	d := simulated.New(rand.New(rand.NewPCG(1, 1)))
+	check(t, d.CreateFolder("db"))
+	return d
+}
+
+func create(t testing.TB, d disk.Disk, folder string) *datafile.File {
+	t.Helper()
+	file, err := datafile.Create(d, folder, 7, encryption.Plain{})
+	check(t, err)
+	return file
+}
+
+func document(number uint64, id, data string) record.Record {
+	return record.Record{Kind: record.Document, Number: number, ID: id, Time: testTime, Body: []byte(data)}
+}
+
+func deletion(number uint64, id string) record.Record {
+	return record.Record{Kind: record.Deletion, Number: number, ID: id, Time: testTime}
+}
+
+// reopen opens the file as the list of a journal describes it.
+func reopen(t testing.TB, d disk.Disk, file *datafile.File, follows bool) *datafile.File {
+	t.Helper()
+	reopened, err := datafile.Open(d, "db", file.Header(), file.Extent(), follows, encryption.Plain{})
+	check(t, err)
+	return reopened
+}
+
+// contents returns what is known about each document: its data, or why there is none.
+func contents(t testing.TB, file *datafile.File) map[string]string {
+	t.Helper()
+	check(t, file.Load())
+	found := map[string]string{}
+	check(t, file.Each(func(stored record.Stored, err error) error {
+		switch {
+		case errors.Is(err, record.ErrBodyDamaged):
+			found[stored.ID] = "damaged"
+		case err != nil:
+			return err
+		case stored.Kind == record.Deletion:
+			found[stored.ID] = "deleted"
+		case stored.Kind == record.Unreadable:
+			found[stored.ID] = "unreadable"
+		default:
+			found[stored.ID] = string(stored.Body)
+		}
+		return nil
+	}))
+	return found
+}
+
+func expect(t testing.TB, file *datafile.File, want map[string]string) {
+	t.Helper()
+	if got := contents(t, file); !maps.Equal(got, want) {
+		t.Errorf("the file has %v, want %v", got, want)
+	}
+}
+
+func TestLastVersionCounts(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1"), document(2, "pear", "2"), document(3, "apple", "3"),
+		deletion(4, "pear"), deletion(5, "plum"), document(6, "plum", "6")))
+	want := map[string]string{"apple": "3", "plum": "6"}
+	expect(t, file, want)
+	file.Drop()
+	expect(t, file, want)
+	expect(t, reopen(t, d, file, false), want)
+	if usage, _ := file.Usage(); usage.Documents != 2 || file.Extent().Records != 6 {
+		t.Errorf("the file has %d documents in %d records, want 2 in 6", usage.Documents, file.Extent().Records)
+	}
+	for id, state := range map[string]datafile.State{"apple": datafile.Exists, "pear": datafile.Missing, "other": datafile.Missing} {
+		if _, got, err := file.Read(id); err != nil || got != state {
+			t.Errorf("%s is %v, %v, want %v", id, got, err, state)
+		}
+	}
+	if stored, _, err := file.Read("apple"); err != nil || string(stored.Body) != "3" || stored.Number != 3 || !stored.Time.Equal(testTime) {
+		t.Errorf("Read returned %v, %v", stored, err)
+	}
+}
+
+// What a file that follows a damaged one does not have can still be in the damaged one.
+func TestFollowingFileKnowsItsLimits(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1"), deletion(2, "pear"), record.Record{Kind: record.Unreadable, Number: 3, ID: "plum"}))
+	following := reopen(t, d, file, true)
+	expect(t, following, map[string]string{"apple": "1", "pear": "deleted", "plum": "unreadable"})
+	for id, state := range map[string]datafile.State{
+		"apple": datafile.Exists, "pear": datafile.Missing, "plum": datafile.Unreadable, "other": datafile.Unknown,
+	} {
+		if _, got, err := following.Read(id); err != nil || got != state {
+			t.Errorf("%s is %v, %v, want %v", id, got, err, state)
+		}
+	}
+	following.StopFollowing()
+	expect(t, following, map[string]string{"apple": "1", "plum": "unreadable"})
+	if _, got, err := following.Read("other"); err != nil || got != datafile.Missing {
+		t.Errorf("after StopFollowing, another document is %v, %v, want Missing", got, err)
+	}
+}
+
+func TestDamage(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", `"some text"`), document(2, "pear", "2")))
+	path := "db/" + datafile.Name(7)
+	good := d.Content(path)
+	place := bytes.Index(good, []byte("some text"))
+
+	damaged := bytes.Clone(good)
+	damaged[place]++
+	d.SetContent(path, damaged)
+	expect(t, reopen(t, d, file, false), map[string]string{"apple": "damaged", "pear": "2"})
+	if stored, _, err := reopen(t, d, file, false).Read("apple"); !errors.Is(err, record.ErrBodyDamaged) || stored.ID != "apple" {
+		t.Errorf("Read returned %v, %v, want ErrBodyDamaged", stored, err)
+	}
+
+	for name, damage := range map[string]func(){
+		"head": func() {
+			d.SetContent(path, append(bytes.Clone(good[:place-10]), append([]byte{1}, good[place-9:]...)...))
+		},
+		"cut":      func() { d.SetContent(path, good[:len(good)-1]) },
+		"missing":  func() { d.SetContent(path, nil) },
+		"bad part": func() { d.SetContent(path, good); d.FailReads(path, 100, 101) },
+	} {
+		damage()
+		if err := reopen(t, d, file, false).Load(); !errors.Is(err, record.ErrDamaged) {
+			t.Errorf("%s: Load returned %v, want ErrDamaged", name, err)
+		}
+	}
+	d.SetContent(path, good)
+	d.FailReads(path, 0, 0)
+	extent := file.Extent()
+	extent.Records++
+	incomplete, err := datafile.Open(d, "db", file.Header(), extent, false, encryption.Plain{})
+	check(t, err)
+	if err := incomplete.Load(); !errors.Is(err, record.ErrDamaged) {
+		t.Errorf("with a record less than expected, Load returned %v, want ErrDamaged", err)
+	}
+	// The list has the salt too, so the header is not needed.
+	d.SetContent(path, append(make([]byte, record.HeaderSize), good[record.HeaderSize:]...))
+	d.FailReads(path, 0, 0)
+	expect(t, reopen(t, d, file, false), map[string]string{"apple": `"some text"`, "pear": "2"})
+}
+
+// limitedDisk cannot open files, like a program with too many of them.
+type limitedDisk struct{ disk.Disk }
+
+func (limitedDisk) Open(string) (disk.File, error) { return nil, syscall.EMFILE }
+
+func TestOtherErrorsAreNoDamage(t *testing.T) {
+	d := newDisk(t)
+	file := reopen(t, limitedDisk{d}, create(t, d, "db"), false)
+	if err := file.Load(); !errors.Is(err, syscall.EMFILE) || errors.Is(err, record.ErrDamaged) {
+		t.Errorf("Load returned %v, want only EMFILE", err)
+	}
+}
+
+func TestDiscardedWriteChangesNothing(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1")))
+	want := map[string]string{"apple": "1"}
+	expect(t, file, want)
+	if _, err := file.Write(document(2, "apple", "2")); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, file, want)
+	check(t, file.Discard())
+	if size, err := file.Size(); err != nil || size != file.Extent().Length {
+		t.Errorf("after Discard, the file has %d bytes, %v, want %d", size, err, file.Extent().Length)
+	}
+	expect(t, reopen(t, d, file, false), want)
+
+	written, err := file.Write(document(2, "apple", "3"))
+	check(t, err)
+	file.Commit(written)
+	expect(t, file, map[string]string{"apple": "3"})
+	expect(t, reopen(t, d, file, false), map[string]string{"apple": "3"})
+
+	d.SetSpace(int64(len(d.Content("db/"+datafile.Name(7))) + 5))
+	if _, err := file.Write(document(3, "apple", "4")); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("Write returned %v, want ENOSPC", err)
+	}
+	check(t, file.Discard())
+	d.FailPower()
+	d.SetSpace(-1)
+	if d.Content("db/"+datafile.Name(7)) != nil { // Its name was not flushed.
+		expect(t, reopen(t, d, file, false), map[string]string{"apple": "3"})
+	}
+}
+
+// A write does not need the index, which can be large.
+func TestWritingWithoutIndex(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1")))
+	file = reopen(t, d, file, false)
+	written, err := file.Write(document(2, "pear", "2"))
+	check(t, err)
+	file.Commit(written)
+	if _, loaded := file.Usage(); loaded || d.BytesRead("db/"+datafile.Name(7)) != 0 {
+		t.Error("the write loaded the index")
+	}
+	expect(t, file, map[string]string{"apple": "1", "pear": "2"})
+}
+
+// If a file is closed without flushing it, nobody hears that the drive could not write it.
+func TestFileIsFlushedBeforeClosing(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1")))
+	check(t, d.FlushFolder("db"))
+	if closed, err := file.CloseHandle(); err != nil || !closed {
+		t.Fatalf("CloseHandle returned %t, %v", closed, err)
+	}
+	expect(t, file, map[string]string{"apple": "1"}) // It opens again by itself.
+	check(t, file.Append(document(2, "pear", "2")))
+	d.SetFailures(1)
+	if closed, err := file.CloseHandle(); closed || !errors.Is(err, simulated.ErrFailed) {
+		t.Errorf("CloseHandle returned %t, %v, want the error of the drive", closed, err)
+	}
+}
+
+func TestFlushedContentSurvives(t *testing.T) {
+	d := newDisk(t)
+	check(t, d.FlushFolder(""))
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1")))
+	check(t, file.Flush())
+	check(t, d.FlushFolder("db"))
+	extent := file.Extent()
+	check(t, file.Append(document(2, "pear", "2")))
+	d.FailPower()
+	reopened, err := datafile.Open(d, "db", file.Header(), extent, false, encryption.Plain{})
+	check(t, err)
+	expect(t, reopened, map[string]string{"apple": "1"})
+}
+
+// Bodies larger than the parts in which a file is read, and many small ones, in every order.
+func TestLargeAndSmallDocuments(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	want := map[string]string{}
+	for number := range 3000 {
+		id, data := fmt.Sprint("document ", number%2000), fmt.Sprint(number)
+		if number%500 == 0 {
+			data = `"` + strings.Repeat("x", 3<<20) + `"`
+		}
+		want[id] = data
+		check(t, file.Append(document(uint64(number+1), id, data)))
+	}
+	expect(t, file, want)
+	reopened := reopen(t, d, file, false)
+	expect(t, reopened, want)
+	ids, err := reopened.IDs()
+	if err != nil || len(ids) != 2000 {
+		t.Errorf("IDs returned %d IDs, %v", len(ids), err)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, slices.Sorted(maps.Keys(want))) {
+		t.Error("IDs returned other IDs than were written")
+	}
+}
+
+func TestCreateKeepsExistingFile(t *testing.T) {
+	d := newDisk(t)
+	create(t, d, "db")
+	if _, err := datafile.Create(d, "db", 7, encryption.Plain{}); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("Create returned %v, want ErrExist", err)
+	}
+}
+
+func TestErrorOfVisitEndsEach(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1"), document(2, "pear", "2")))
+	check(t, file.Load())
+	enough, visits := errors.New("enough"), 0
+	err := file.Each(func(record.Stored, error) error {
+		visits++
+		return enough
+	})
+	if !errors.Is(err, enough) || visits != 1 {
+		t.Errorf("Each returned %v after %d visits", err, visits)
+	}
+}
+
+func BenchmarkDataFile(b *testing.B) {
+	folder := b.TempDir()
+	file := create(b, disk.System{}, folder)
+	body := strings.Repeat("x", 1000)
+	for number := range 3500 {
+		check(b, file.Append(document(uint64(number), fmt.Sprintf("0b2f1c2e-1111-4222-8333-%012d", number), body)))
+	}
+	check(b, file.Load())
+	b.Run("load 3500 documents", func(b *testing.B) {
+		for b.Loop() {
+			file.Drop()
+			check(b, file.Load())
+		}
+	})
+	b.Run("read one", func(b *testing.B) {
+		for b.Loop() {
+			_, _, err := file.Read("0b2f1c2e-1111-4222-8333-000000000100")
+			check(b, err)
+		}
+	})
+	b.Run("read all 3500", func(b *testing.B) {
+		for b.Loop() {
+			check(b, file.Each(func(record.Stored, error) error { return nil }))
+		}
+	})
+	b.Run("write", func(b *testing.B) {
+		r := document(1, "0b2f1c2e-1111-4222-8333-000000000100", body)
+		for b.Loop() {
+			written, err := file.Write(r)
+			check(b, err)
+			file.Commit(written)
+		}
+	})
+}

@@ -55,6 +55,15 @@ func testRecords() map[string]record.Record {
 	}
 }
 
+func headSize(t testing.TB, encoded []byte) int64 {
+	t.Helper()
+	size, valid := record.HeadSize(encoded)
+	if !valid {
+		t.Fatal("there is no record")
+	}
+	return size
+}
+
 func TestRecordComesBack(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
 		codec := newCodec(t, record.NewHeader(record.DataFile, 7), keys)
@@ -68,7 +77,7 @@ func TestRecordComesBack(t *testing.T) {
 			if !reflect.DeepEqual(got, record.Stored{Record: want, Position: 4711, Length: int64(len(encoded))}) {
 				t.Errorf("%s came back as %.300v", name, got)
 			}
-			head, err := codec.DecodeHead(encoded, 4711)
+			head, err := codec.DecodeHead(encoded[:headSize(t, encoded)], 4711, int64(len(encoded)))
 			want.Body = nil
 			if err != nil || !reflect.DeepEqual(head, record.Stored{Record: want, Position: 4711, Length: int64(len(encoded))}) {
 				t.Errorf("the head of %s came back as %.300v, %v", name, head, err)
@@ -82,7 +91,7 @@ func TestEveryChangedByteIsNoticed(t *testing.T) {
 		codec := newCodec(t, record.NewHeader(record.DataFile, 7), keys)
 		want := document("apple", `{"Name":"Apple"}`)
 		encoded := encode(t, codec, 100, want)
-		stored, err := codec.DecodeHead(encoded, 100)
+		stored, err := codec.DecodeHead(encoded, 100, int64(len(encoded)))
 		if err != nil {
 			t.Fatal(err)
 		}
