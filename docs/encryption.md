@@ -1,0 +1,46 @@
+# Encryption
+
+A database is encrypted if `Config.EncryptionKey` is set. This page says how that works, what it protects from, and what not. The bytes in the files are described in [storage.md](storage.md).
+
+## Setting it up
+
+```
+openssl rand -hex 32
+```
+
+This creates a good `EncryptionKey`. It needs at least 26 characters, because whoever has the files can try out short ones as fast as a computer can calculate. The library cannot tell whether a long key is a good one, so do not invent it.
+
+`Salt` is optional and becomes part of the key. It is not read from the configuration file, so that the file alone is not enough to read the documents. A `Salt` without an `EncryptionKey` is an error.
+
+**Without the key and the salt, nobody can read the documents, and nobody can help.** Keep a copy of both in another place than the database.
+
+The key of an existing database cannot be changed. Create a new database with the new key and copy the documents.
+
+## How it works
+
+1. The main key of the database is derived from `EncryptionKey` and `Salt` with HKDF-SHA-256.
+2. Each file has a random salt of 32 bytes in its header. Its own key is derived from the main key and this salt, again with HKDF-SHA-256.
+3. Each record in a file is encrypted with AES-256-GCM and a random nonce of 12 bytes. The head of a record, which has the ID and the time, and the body with the data are encrypted separately, so that the index of a file can be built without the data.
+
+Each file has its own key because random nonces must not repeat with the same key. With a single key for the whole database, that would become too likely after about 4 billion records. A file never has that many.
+
+AES-GCM also notices every change. The kind and number of the file, the position and the lengths of the record are authenticated with its head, and the head is authenticated with the body. So a record cannot be changed, moved within its file, copied to another file, or combined with the body of another one.
+
+The header of each file has a value that is derived from the same main key and the salt of the file, but for another purpose. It shows whether the key is right and says nothing about the key itself. `Open` returns `ErrWrongKey` because of this value. The header also has a checksum, so that a damaged header is not mistaken for a wrong key.
+
+## What it protects from
+
+- **Somebody reads the files**, for example on a stolen drive, a copy of a volume or a backup. IDs, times and data are encrypted.
+- **Somebody changes the files.** Changed records are damage to the library: it returns `ErrUnreadable` and never the changed content.
+- **Somebody puts a file without encryption into the database.** It is refused.
+
+## What it does not protect from
+
+- **Names of collections** are names of folders, so everybody can read them.
+- **Sizes and times.** The files show about how many documents there are, how long each one is, and when something was written.
+- **An older state.** Whoever can write to the folder can replace a whole collection by an older copy of it. The library cannot tell that from restoring a backup. A live backup notices it if the whole database was replaced.
+- **Deleting files.** That is noticed as damage or as a missing collection, but the documents are gone.
+- **The running program.** The key and documents are in its memory, and also in the swap space of the system if that is not encrypted.
+- **Old content on the drive.** A deleted document stays in its file, encrypted, until the file is cleaned, and afterwards wherever the drive keeps old blocks. The key is needed to read it.
+
+The live backup encrypts its connection with a key of its own, which has nothing to do with this one. See [replication.md](replication.md).
