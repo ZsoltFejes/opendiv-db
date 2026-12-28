@@ -49,6 +49,16 @@ func (c *Collection) Where(field string, operator Operator, value any) *Query {
 	return &Query{repository: c.repository, collection: c.name, matcher: newFilter(field, operator, value)}
 }
 
+// OrderBy returns a query for all documents that have the field, sorted by it. See Query.OrderBy.
+func (c *Collection) OrderBy(field string, direction Direction) *Query {
+	return c.all().OrderBy(field, direction)
+}
+
+// Limit returns a query for the first documents, at most count. See Query.Limit.
+func (c *Collection) Limit(count int) *Query {
+	return c.all().Limit(count)
+}
+
 // Subscribe returns a Subscription to all documents.
 func (c *Collection) Subscribe() (*Subscription, error) {
 	return c.all().Subscribe()

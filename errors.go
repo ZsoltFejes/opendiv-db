@@ -17,7 +17,7 @@ var (
 	ErrUnreadable = storage.ErrUnreadable
 	// ErrWrongKey reports that a database has documents and none of them can be read with the given key.
 	ErrWrongKey = errors.New("documents cannot be read with this key")
-	// ErrInvalidFilter reports a filter that cannot be applied to a document or at all.
+	// ErrInvalidFilter reports a filter, order, limit or start of a query that cannot be applied to a document or at all.
 	ErrInvalidFilter = errors.New("invalid filter")
 	// ErrReplica reports that a folder belongs to a replica. Only OpenReplica opens it, until Promote is called.
 	ErrReplica = errors.New("folder belongs to a replica")

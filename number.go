@@ -9,8 +9,8 @@ import (
 	"strconv"
 )
 
-// integerPrecision is the number of bits used to compare a field to an integer. The largest integers need 64; the rest is
-// for digits after the decimal point in the field.
+// integerPrecision is the number of bits used to compare numbers without rounding them to float64. The largest integers
+// need 64; the rest is for digits after the decimal point in the field.
 const integerPrecision = 512
 
 // number is a number to compare fields to.
@@ -33,6 +33,20 @@ func newNumber(value reflect.Value) (number, bool) {
 		return number{rounded: rounded}, err == nil
 	}
 	return number{}, false
+}
+
+// exactNumber returns field, a JSON value, without rounding it to a float64, and false if it is not a number. Numbers with
+// an exponent that is out of range become infinite or zero.
+func exactNumber(field string) (*big.Float, bool) {
+	rounded, err := strconv.ParseFloat(field, 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return nil, false
+	}
+	exact, _, err := big.ParseFloat(field, 10, integerPrecision, big.ToNearestEven)
+	if err != nil {
+		return big.NewFloat(rounded), true
+	}
+	return exact, true
 }
 
 // compareNumber returns the order of field, a JSON value, and value like cmp.Compare. It returns false if field is not a
