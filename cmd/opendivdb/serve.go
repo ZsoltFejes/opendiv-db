@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
@@ -21,6 +22,8 @@ const (
 	stoppingTime = 9 * time.Second
 	// longestBackupWait is how much of it the backup gets at most.
 	longestBackupWait = 4 * time.Second
+	// refusedInterval is the time between two lines about refused connections. Strangers decide how many there are.
+	refusedInterval = time.Minute
 )
 
 func serveCommand(file string, _ io.Writer) error {
@@ -132,7 +135,9 @@ func (s servers) serve(ctx context.Context) error {
 	backingUp, stopBackingUp := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopBackingUp()
 	backupsEnded := make(chan error, 1)
+	var refusedLogged sync.WaitGroup
 	if s.backups != nil {
+		refusedLogged.Go(func() { s.logRefused(serving) })
 		s.log.Info("backups can connect", "address", s.backupListener.Addr().String())
 		go func() {
 			err := s.backups.Serve(backingUp, s.backupListener)
@@ -152,11 +157,31 @@ func (s servers) serve(ctx context.Context) error {
 	}
 	stopServing(err)
 	began := <-stopping
+	refusedLogged.Wait() // The line about the backup must be the last one.
 	if s.backups != nil {
 		s.waitForBackup(min(longestBackupWait, stoppingTime-time.Since(began)))
 	}
 	stopBackingUp()
 	return errors.Join(err, <-backupsEnded)
+}
+
+// logRefused writes a line when the server for backups has refused connections since the last one, until ctx ends.
+func (s servers) logRefused(ctx context.Context) {
+	ticker := time.NewTicker(refusedInterval)
+	defer ticker.Stop()
+	var logged int64
+	for ended := false; !ended; {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			ended = true
+		}
+		if count, address := s.backups.Refused(); count > logged {
+			s.log.Warn("closed connections to the server for backups, because they did not prove that they have the key, or were too many",
+				"count", count-logged, "latest_address", address)
+			logged = count
+		}
+	}
 }
 
 // waitForBackup writes into the log whether a backup has everything. It claims no more than the server knows: without an answer,

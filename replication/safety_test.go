@@ -257,7 +257,9 @@ func TestMoreThanHalfMissing(t *testing.T) {
 					stop := run(t, both.backup)
 					synctest.Wait()
 					if test.kept {
-						both.expectKept(t, test.count, fmt.Sprint(test.missing), fmt.Sprint(test.count))
+						both.expectKept(t, test.count, fmt.Sprint(test.missing), fmt.Sprint(test.count),
+							// Whoever does what the text says must not lose anything, whichever side is right.
+							"stop both programs", "without replacing any", "move the folder")
 					} else {
 						both.expectEqual(t)
 					}

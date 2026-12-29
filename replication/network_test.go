@@ -35,7 +35,7 @@ func (n *network) start(t testing.TB, server *Server) (stop func() error) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	listener, ended := n.Listen(), make(chan error, 1)
-	go func() { ended <- server.serve(ctx, listener) }()
+	go func() { ended <- server.Serve(ctx, listener) }()
 	stop = sync.OnceValue(func() error {
 		cancel()
 		return <-ended

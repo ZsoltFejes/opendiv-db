@@ -3,6 +3,7 @@ package replication
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,6 +19,8 @@ type watchedConnection struct {
 	limit         time.Duration
 	timer         *time.Timer
 	forgetContext func() bool
+	// received says that the other side has sent anything.
+	received atomic.Bool
 }
 
 func watch(ctx context.Context, connection net.Conn, limit time.Duration) net.Conn {
@@ -33,6 +36,7 @@ func watch(ctx context.Context, connection net.Conn, limit time.Duration) net.Co
 func (c *watchedConnection) Read(buffer []byte) (int, error) {
 	count, err := c.Conn.Read(buffer)
 	if count > 0 {
+		c.received.Store(true)
 		c.timer.Reset(c.limit)
 	}
 	return count, err

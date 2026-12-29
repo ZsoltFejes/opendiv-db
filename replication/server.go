@@ -35,8 +35,8 @@ type limits struct {
 	listTime          time.Duration
 	answerDocuments   int
 	answerBytes       int
-	// connections are for all backups together. Each is an open file, of which the main program must not run out.
-	connections int64
+	// strangers and backups are how many connections can be open at the same time, see admission.
+	strangers, backups int
 }
 
 // Server lets backups copy a database. The database can be used as usual meanwhile, and its writes never wait for
@@ -48,7 +48,9 @@ type Server struct {
 	advance func() (opendivdb.Position, error)
 	tls     *tls.Config
 	limits  limits
-	running atomic.Bool
+	// refusals are of all runs together.
+	refusals refusals
+	running  atomic.Bool
 	// current is the session while the server runs, and nil otherwise.
 	current atomic.Pointer[session]
 }
@@ -77,7 +79,8 @@ func NewServer(database *opendivdb.Database, key string) (*Server, error) {
 			listTime:          500 * time.Millisecond,
 			answerDocuments:   1000,
 			answerBytes:       8 << 20,
-			connections:       100,
+			strangers:         100,
+			backups:           100,
 		},
 	}, nil
 }
@@ -92,12 +95,7 @@ func (s *Server) ListenAndServe(ctx context.Context, address string) error {
 	if err != nil {
 		return fmt.Errorf("replication server: %w", err)
 	}
-	return s.serve(ctx, listener)
-}
-
-// Serve does the same as ListenAndServe with a listener, which it closes. The listener must not encrypt anything itself.
-func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
-	return s.serve(ctx, listener)
+	return s.Serve(ctx, listener)
 }
 
 var errNotServing = errors.New("the server does not run")
@@ -132,8 +130,8 @@ func (s *Server) WaitForBackup(ctx context.Context) error {
 
 var errRunning = errors.New("replication: this is running already")
 
-// serve closes the listener.
-func (s *Server) serve(ctx context.Context, listener net.Listener) error {
+// Serve does the same as ListenAndServe with a listener, which it closes. The listener must not encrypt anything itself.
+func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	defer listener.Close()
 	if !s.running.CompareAndSwap(false, true) {
 		return errRunning
@@ -164,7 +162,13 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 		}
 	})
 
-	var open atomic.Int64
+	admission := &admission{
+		ctx:          ctx,
+		maxStrangers: s.limits.strangers,
+		maxBackups:   s.limits.backups,
+		refusals:     &s.refusals,
+		backups:      make(map[net.Conn]struct{}),
+	}
 	web := &http.Server{
 		Handler:           session.handler(),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
@@ -173,15 +177,12 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 		// Strangers can connect as often as they like, and a library does not print.
 		ErrorLog: log.New(io.Discard, "", 0),
 		ConnState: func(connection net.Conn, state http.ConnState) {
-			switch state {
-			case http.StateNew:
+			if state == http.StateNew {
 				started.Add(1)
-				if open.Add(1) > s.limits.connections {
-					connection.Close()
-				}
-			case http.StateClosed:
+			}
+			admission.follow(connection, state)
+			if state == http.StateClosed {
 				session.arrivals.close(connection)
-				open.Add(-1)
 				started.Done()
 			}
 		},
@@ -197,4 +198,11 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 		return nil
 	}
 	return fmt.Errorf("replication server: %w", err)
+}
+
+// Refused returns how many connections the server has closed or lost since NewServer because the other side did not prove that
+// it has the key, or because there were too many, and the address of the latest one. A connection on which nothing arrived
+// counts only if it was kept open, because it can be a check whether the server is there. A backup with another key counts too.
+func (s *Server) Refused() (count int64, latestAddress string) {
+	return s.refusals.all()
 }

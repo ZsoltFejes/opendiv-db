@@ -42,7 +42,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	setLimits := func() {
 		both.server.limits = limits{
 			requestBytes: 16 << 20, rememberedChanges: 5 + random.IntN(100), listNames: 1 + random.IntN(10), listTime: time.Second,
-			answerDocuments: 1 + random.IntN(10), answerBytes: 1 + random.IntN(5000), connections: 100,
+			answerDocuments: 1 + random.IntN(10), answerBytes: 1 + random.IntN(5000), strangers: 100, backups: 100,
 		}
 	}
 	setLimits()

@@ -394,6 +394,59 @@ func TestServerFails(t *testing.T) {
 	})
 }
 
+// Strangers decide how often they come, so they get at most one line a minute. The last line of the log is about the backup.
+func TestRefusedConnectionsAreLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := newMemoryServers(t)
+		const message = "closed connections to the server for backups"
+		expectLines := func(when string, want int, texts ...string) {
+			t.Helper()
+			synctest.Wait()
+			if found := running.log.lines(message); len(found) != want {
+				t.Errorf("%s, there are %d lines, want %d: %q", when, len(found), want, found)
+			}
+			if len(texts) > 0 {
+				running.expect(append(texts, "level=WARN", message)...)
+			}
+		}
+		connect := func(count int) {
+			for range count {
+				stranger, err := running.backupNetwork.Dial(t.Context(), "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprint(stranger, "hello")
+				stranger.Close()
+			}
+		}
+		_, err := running.run(func(cancel context.CancelCauseFunc) {
+			time.Sleep(10 * time.Minute)
+			expectLines("without strangers", 0)
+			connect(3)
+			time.Sleep(time.Minute)
+			expectLines("after a minute", 1, "count=3", `latest_address="client 3"`)
+			for range 10 {
+				connect(1)
+				time.Sleep(6 * time.Second)
+			}
+			expectLines("after another minute", 2, "count=10", `latest_address="client 13"`)
+			time.Sleep(time.Hour)
+			expectLines("an hour later", 2)
+			connect(1)
+			synctest.Wait()
+			sendSignal(cancel)
+		})
+		if err != nil {
+			t.Error(err)
+		}
+		expectLines("at the end", 3, "count=1 ", `latest_address="client 14"`)
+		lines := running.log.lines("")
+		if last := lines[len(lines)-1]; !strings.Contains(last, "could not confirm that a backup has every change") {
+			t.Errorf("the last line is %q", last)
+		}
+	})
+}
+
 // The folder can belong to a backup, or not be usable at all.
 func TestServeWithWrongFolder(t *testing.T) {
 	t.Parallel()

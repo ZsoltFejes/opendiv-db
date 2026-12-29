@@ -734,7 +734,7 @@ func TestStrangerPrintsNothing(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	ended := make(chan error, 1)
 	server := newServer(t, openDatabase(t, opendivdb.Config{}))
-	go func() { ended <- server.serve(ctx, listener) }()
+	go func() { ended <- server.Serve(ctx, listener) }()
 
 	plain, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
@@ -765,54 +765,136 @@ func TestStrangerPrintsNothing(t *testing.T) {
 	}
 }
 
-// Every connection is an open file of the main program, so those who never prove that they have the key must not keep them.
+// countOpen returns how many of the connections the server has not closed.
+func countOpen(connections []net.Conn) int {
+	synctest.Wait()
+	open := 0
+	for _, connection := range connections {
+		_ = connection.SetReadDeadline(time.Now().Add(time.Millisecond)) // This fails if the connection is closed.
+		if _, err := connection.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
+			open++
+		}
+	}
+	return open
+}
+
+// Every connection is an open file of the main program, so those who never prove that they have the key must not keep them. And
+// however many there are, they must not keep out a backup.
 func TestSilentStrangers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		connection := &network{}
 		server := newServer(t, openDatabase(t, opendivdb.Config{}))
-		server.limits.connections = 3
+		server.limits.strangers = 3
 		connection.start(t, server)
 		client := connection.client(t, testKey)
 		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
 			t.Fatal(err)
 		}
 		var strangers []net.Conn
-		for range 5 {
-			stranger, err := connection.Dial(t.Context(), "", "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer stranger.Close()
-			strangers = append(strangers, stranger)
-		}
-		countOpen := func() int {
-			synctest.Wait()
-			open := 0
-			for _, stranger := range strangers {
-				_ = stranger.SetReadDeadline(time.Now().Add(time.Millisecond)) // This fails if the connection is closed.
-				if _, err := stranger.Read(make([]byte, 1)); errors.Is(err, os.ErrDeadlineExceeded) {
-					open++
+		connect := func(count int) {
+			for range count {
+				stranger, err := connection.Dial(t.Context(), "", "")
+				if err != nil {
+					t.Fatal(err)
 				}
+				t.Cleanup(func() { stranger.Close() })
+				strangers = append(strangers, stranger)
 			}
-			return open
 		}
-		if open := countOpen(); open != 2 {
-			t.Errorf("%d strangers are connected, want 2", open)
+		connect(5)
+		if open, latest := countOpen(strangers), countOpen(strangers[2:]); open != 3 || latest != 3 {
+			t.Errorf("%d strangers are connected, %d of them the latest three, want 3", open, latest)
+		}
+		if _, err := connection.client(t, testKey).connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Errorf("a backup cannot connect next to strangers: %v", err)
+		}
+		connect(1)
+		if count, address := server.Refused(); count != 3 || address != "client 4" {
+			t.Errorf("Refused returned %d and %q, want the three oldest strangers, of which client 4 came last", count, address)
 		}
 		time.Sleep(longestGreeting)
-		if open := countOpen(); open != 0 {
+		if open := countOpen(strangers); open != 0 {
 			t.Errorf("after 30 s, %d strangers are still connected", open)
 		}
-		// Those with the key stay, and new ones get in again.
+		if count, _ := server.Refused(); count != 6 {
+			t.Errorf("Refused returned %d, want 6", count)
+		}
 		if _, err := client.collections(t.Context()); err != nil {
 			t.Errorf("the backup lost its connection: %v", err)
 		}
-		if connection.Dialed() != 6 {
-			t.Errorf("there were %d connections, want 6", connection.Dialed())
+		if connection.Dialed() != 8 {
+			t.Errorf("there were %d connections, want 8", connection.Dialed())
+		}
+	})
+}
+
+func TestTooManyBackups(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connection := &network{}
+		server := newServer(t, openDatabase(t, opendivdb.Config{}))
+		server.limits.backups = 2
+		connection.start(t, server)
+		clients := []*client{connection.client(t, testKey), connection.client(t, testKey)}
+		for range 2 {
+			for number, client := range clients {
+				if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
+					t.Fatalf("backup %d: %v", number, err)
+				}
+			}
+			if _, err := connection.client(t, testKey).connect(t.Context(), opendivdb.Position{}); err == nil {
+				t.Error("one backup more could connect")
+			}
+		}
+		if count, address := server.Refused(); count != 2 || address != "client 4" {
+			t.Errorf("Refused returned %d and %q, want 2 and client 4", count, address)
+		}
+		clients[0].http.CloseIdleConnections()
+		synctest.Wait()
+		if _, err := connection.client(t, testKey).connect(t.Context(), opendivdb.Position{}); err != nil {
+			t.Errorf("after one has left, another cannot connect: %v", err)
+		}
+	})
+}
+
+func TestRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connection := &network{}
+		server := newServer(t, openDatabase(t, opendivdb.Config{}))
+		stop := connection.start(t, server)
+		expect := func(when string, want int64, wantAddress string) {
+			t.Helper()
+			synctest.Wait()
+			if count, address := server.Refused(); count != want || address != wantAddress {
+				t.Errorf("%s: Refused returned %d and %q, want %d and %q", when, count, address, want, wantAddress)
+			}
+		}
+		dial := func() net.Conn {
+			t.Helper()
+			dialed, err := connection.Dial(t.Context(), "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dialed
 		}
 		if _, err := connection.client(t, testKey).connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Errorf("another backup cannot connect: %v", err)
+			t.Fatal(err)
 		}
+		expect("a backup", 0, "")
+		dial().Close()
+		expect("somebody who only looks whether the port is open", 0, "")
+		if _, err := connection.client(t, testKey+"!").connect(t.Context(), opendivdb.Position{}); !errors.Is(err, ErrWrongKey) {
+			t.Fatalf("connect with another key returned %v", err)
+		}
+		expect("another key", 1, "client 3")
+		plain := dial()
+		fmt.Fprint(plain, "GET / HTTP/1.1\r\n\r\n")
+		plain.Close()
+		expect("without encryption", 2, "client 4")
+		dial()
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+		expect("connected when the server ends", 2, "client 4")
 	})
 }
 
@@ -823,6 +905,36 @@ func TestWrongKey(t *testing.T) {
 		client := connection.client(t, testKey+"!")
 		if _, err := client.connect(t.Context(), opendivdb.Position{}); !errors.Is(err, ErrWrongKey) {
 			t.Errorf("connect with another key returned %v, want ErrWrongKey", err)
+		}
+	})
+}
+
+// Whoever has the key can answer, but must not send the backup to somebody else, least of all without encryption.
+func TestRedirectIsNotFollowed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, err := serverTLS(testKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{"http://elsewhere.example" + connectPath, "https://elsewhere.example" + connectPath, "/elsewhere"} {
+			connection := &network{}
+			var requests atomic.Int64
+			web := &http.Server{Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				requests.Add(1)
+				http.Redirect(writer, request, target, http.StatusTemporaryRedirect)
+			})}
+			listener := tls.NewListener(connection.Listen(), config)
+			ended := make(chan error, 1)
+			go func() { ended <- web.Serve(listener) }()
+			_, err := connection.client(t, testKey).connect(t.Context(), opendivdb.Position{})
+			if err == nil || !strings.Contains(err.Error(), "307") {
+				t.Errorf("%s: connect returned %v, want the status of the answer", target, err)
+			}
+			if requests.Load() != 1 || connection.Dialed() != 1 {
+				t.Errorf("%s: there were %d requests on %d connections, want one", target, requests.Load(), connection.Dialed())
+			}
+			web.Close()
+			<-ended
 		}
 	})
 }
