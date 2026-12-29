@@ -1,0 +1,10 @@
+# Only what is needed to build the program is sent, so that no database, key or setting can get into the image or the build cache.
+*
+!go.mod
+!go.sum
+!**/*.go
+**/*_test.go
+test/**
+# Tools keep copies of the source in hidden folders, for example other worktrees.
+**/.*
+**/.*/**
