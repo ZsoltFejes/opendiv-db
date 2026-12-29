@@ -95,10 +95,15 @@ func (s *Server) ListenAndServe(ctx context.Context, address string) error {
 	return s.serve(ctx, listener)
 }
 
+// Serve does the same as ListenAndServe with a listener, which it closes. The listener must not encrypt anything itself.
+func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
+	return s.serve(ctx, listener)
+}
+
 var errNotServing = errors.New("the server does not run")
 
 // WaitForBackup waits until a connected backup has stored every change made so far. Call it before the main copy stops for
-// good, while ListenAndServe still runs, so that the backup can take its place without losing anything.
+// good, while ListenAndServe or Serve still runs, so that the backup can take its place without losing anything.
 //
 // A change was made so far if the Write or Delete had returned before WaitForBackup was called. Others can go on writing: if a
 // document is written again meanwhile, the backup has this version or a later one, or none if it was deleted in between. Other

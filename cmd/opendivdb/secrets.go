@@ -26,6 +26,11 @@ var (
 	backupKeySource     = secretSource{name: "the key of the backup", setting: "backup.key_file", variable: "OPENDIVDB_BACKUP_KEY"}
 )
 
+// origin names the places where the secret can come from, for errors about its value.
+func (s secretSource) origin() string {
+	return s.setting + " or the variable " + s.variable
+}
+
 // read returns an empty text if there is neither a file nor a variable. A file or a variable that is there but blank is an
 // error, because somebody wanted a secret and would not notice that there is none. One line break at the end of the file is
 // ignored, because editors add it. Everything else counts, also spaces and what is in the variable.

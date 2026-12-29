@@ -93,6 +93,40 @@ func TestListenAfterTheEnd(t *testing.T) {
 	}
 }
 
+// A program that opens the listener itself knows the address before the server runs, also if the system chooses the port.
+func TestServeWithListener(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	backup, err := OpenBackup(opendivdb.Config{Path: t.TempDir()}, listener.Addr().String(), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := newServer(t, openDatabase(t, opendivdb.Config{}))
+	ctx, stop := context.WithCancel(t.Context())
+	served, copied := make(chan error, 1), make(chan error, 1)
+	go func() { served <- server.Serve(ctx, listener) }()
+	copying, stopCopying := context.WithCancel(t.Context())
+	go func() { copied <- backup.Run(copying) }()
+	waiting, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	for err = errNotServing; errors.Is(err, errNotServing); { // The server takes a moment to start.
+		err = server.WaitForBackup(waiting)
+	}
+	if err != nil {
+		t.Errorf("the backup did not reach the server: %v", err)
+	}
+	stop()
+	stopCopying()
+	if err := errors.Join(<-served, <-copied); err != nil {
+		t.Error(err)
+	}
+	if err := listener.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("closing the listener again returned %v, want ErrClosed", err)
+	}
+}
+
 func TestNewServerRefuses(t *testing.T) {
 	if _, err := NewServer(openDatabase(t, opendivdb.Config{}), "too short"); err == nil {
 		t.Error("a short key was accepted")

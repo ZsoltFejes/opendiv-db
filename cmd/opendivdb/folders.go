@@ -1,11 +1,14 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -66,4 +69,20 @@ func sameFolder(a, b string) bool {
 		return false
 	}
 	return strings.EqualFold(norm.NFD.String(filepath.Base(a)), norm.NFD.String(filepath.Base(b))) && sameFolder(filepath.Dir(a), filepath.Dir(b))
+}
+
+// folderProblem explains why the folder of a database cannot be opened. It shows neither a path that does not exist, because
+// that is a value from the settings, nor the error of a document, because that can have a part of its content in it.
+func folderProblem(err error) error {
+	const folder = "the folder in database.path "
+	switch {
+	case errors.Is(err, opendivdb.ErrWrongKey):
+		return fmt.Errorf("the encryption key from %s, or the salt from %s, is not the one of the database in database.path: %w",
+			encryptionKeySource.origin(), saltSource.origin(), opendivdb.ErrWrongKey)
+	case errors.Is(err, opendivdb.ErrReplica):
+		return fmt.Errorf(folder+`belongs to a backup. If this system should take over, stop the backup and use "opendivdb promote" first: %w`, opendivdb.ErrReplica)
+	case errors.Is(err, opendivdb.ErrNotReplica):
+		return fmt.Errorf(folder+"cannot be used for a backup. It must be empty, or have been used for a backup before: %w", opendivdb.ErrNotReplica)
+	}
+	return fmt.Errorf(folder+"cannot be used: %w", withoutPath(err))
 }
