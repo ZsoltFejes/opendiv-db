@@ -1,6 +1,6 @@
 # opendiv-db as a server
 
-The program `opendivdb` offers a database to several programs over the network. Go programs use it with the package `client`, the SDK, which has the same methods as the package `opendivdb`. The connection is always encrypted, and one password gives full access.
+The program `opendivdb` offers a database to several programs over the network. Go programs use it with the package `client`, the SDK, which has the same methods as the package `opendivdb`. The connection is always encrypted.
 
 - [First steps](#first-steps)
 - [The SDK](#the-sdk)
@@ -9,7 +9,7 @@ The program `opendivdb` offers a database to several programs over the network. 
 - [Starting, stopping and the log](#starting-stopping-and-the-log)
 - [Live backup](#live-backup)
 - [Switching over to the backup](#switching-over-to-the-backup)
-- [When the main copy is gone](#when-the-main-copy-is-gone)
+- [When something went wrong](#when-something-went-wrong)
 - [Containers](#containers)
 - [Offering the database of a Go program](#offering-the-database-of-a-go-program)
 - [Speed and limits](#speed-and-limits)
@@ -127,7 +127,9 @@ func chat(ctx context.Context, author string) error {
 		return err
 	}
 	defer latest.Unsubscribe()
-	go show(ctx, latest)
+	showing, stop := context.WithCancel(ctx)
+	defer stop()
+	go show(showing, latest)
 
 	lines := bufio.NewScanner(os.Stdin)
 	for lines.Scan() {
@@ -138,18 +140,20 @@ func chat(ctx context.Context, author string) error {
 	return lines.Err()
 }
 
-// show prints each message once, until the subscription ends.
+// show prints each message once, until ctx or the subscription ends.
 func show(ctx context.Context, latest *client.Subscription) {
 	shown := make(map[string]bool)
 	for {
 		documents, err := latest.Next(ctx)
-		if ctx.Err() != nil || errors.Is(err, opendivdb.ErrSubscriptionClosed) || errors.Is(err, client.ErrClosed) {
+		if ctx.Err() != nil {
 			return // The program ends.
 		}
 		if err != nil {
 			log.Print(err)
-			time.Sleep(5 * time.Second) // Some errors are returned again at once.
-			continue
+			if errors.Is(err, opendivdb.ErrSubscriptionClosed) {
+				return // The subscription is over, for example because the password was changed.
+			}
+			continue // The subscription goes on.
 		}
 		// The latest message is the first one, so this goes from the last to the first.
 		for index := len(documents) - 1; index >= 0; index-- {
@@ -220,23 +224,42 @@ if len(documents) > 0 {
 
 **The next request** connects again by itself. `Connect` is not needed again. A request without a time limit in its context gives up after a minute without a connection, or when the server does not react for 45 seconds.
 
-**A subscription** connects again by itself, after 1 second at first and then at most every 10 seconds. `Next` waits meanwhile **and does not tell you**. After that, it returns the current result if it is another one than before. If you need to know whether the server can be reached, send another request, for example `database.Collections(ctx)`. `Next` returns an error only
+**A subscription** connects again by itself, after 1 second at first and then at most every 10 seconds. `Next` waits meanwhile **and does not tell you**. After that, it returns the current result if it is another one than before. If you need to know whether the server can be reached, send another request, for example `database.Collections(ctx)`.
 
-- if the password, the certificate or the query itself is refused. Then the subscription is over, and `Next` returns the same error each time;
-- if the server answers but refuses the subscription for about a minute, for example because there are too many. The subscription goes on trying. Until it succeeds, the last result can be outdated;
-- if the query fails, for example with `ErrInvalidFilter` because somebody saved another type in the field. `Next` then waits for the next change;
-- after `Unsubscribe` or `Close`, or when its context ends.
+**If an error of `Next` is `opendivdb.ErrSubscriptionClosed`, the subscription is over**, and every later call returns the same. Compare with `errors.Is`, because the text starts with the reason. That happens
 
-So a program can write an error to its log, wait a few seconds and call `Next` again, as `show` does in the example above. Without the pause, it would repeat an error that stays as fast as it can.
+- if the password, the certificate or the query itself is refused. Write it to your log and tell somebody, because the program gets no more changes. After you have solved it, subscribe again;
+- after `Unsubscribe` or `Close`.
+
+After every other error, call `Next` again. The subscription goes on, and `Next` waits, so no pause is needed:
+
+- The server answers but has refused the subscription for about a minute, for example because there are too many. Until it succeeds, the last result can be outdated.
+- The query fails, for example with `ErrInvalidFilter` because somebody saved another type in the field. `Next` then waits for the next change.
+
+If the context of `Next` has ended, it returns the error of the context. `show` in the example above treats all three cases.
 
 The context of `Subscribe` is only for starting. The subscription lasts until `Unsubscribe` or `Close`. After `Unsubscribe`, it takes a moment until its place on the server is free.
 
 ### Moving from the package to the server
 
-1. Stop the program that uses the folder of the database. From then on, only the server may use it.
-2. Write the encryption key and the salt that the program used into the files of the settings, and set `database.path` to the folder. If the database is not encrypted, write `encrypted: false` below `database:` instead.
-3. Make sure that the user who runs `opendivdb` may write to the folder and everything in it.
-4. Start `serve`, replace `Open` by `Connect` in the program, and add a context to each call.
+1. Stop the program that uses the folder of the database, for good: [only one program may use it](#settings).
+2. Make a copy of the folder, for example with `cp -Rp data data-copy`.
+3. Write the encryption key and the salt that the program used into the files of the settings, and set `database.path` to the folder. If the database is not encrypted, write `encrypted: false` below `database:` instead.
+4. Make sure that the user who runs `opendivdb` may write to the folder and everything in it.
+5. Start `serve`, and look for documents that you know before you change any program. **A wrong `database.path` is no error**: `serve` creates the folder and offers an empty database. These lines print what is there:
+
+   ```go
+   collections, err := database.Collections(ctx)
+   if err != nil {
+   	return err
+   }
+   for _, collection := range collections {
+   	documents, err := database.Collection(collection.Name).Documents(ctx)
+   	fmt.Println(collection.Name, len(documents), err)
+   }
+   ```
+
+6. Replace `Open` by `Connect` in the program, and add a context to each call.
 
 ## Settings
 
@@ -279,7 +302,7 @@ backup:
 | `max_document_size` | Size of the largest document that clients can save, in bytes. Default: 16777216 (16 MiB). |
 | `max_connections` | Default: 1000. One program with the SDK needs one connection for 100 requests and subscriptions at the same time. |
 | `max_subscriptions` | For all clients together. Default: 1000. |
-| `database.path` | Folder of the database. Needed by all commands. Nothing else may use it. |
+| `database.path` | Folder of the database. Needed by all commands. If it does not exist, `serve` creates an empty database there. **Only one program may use it at a time.** Nothing notices a second one, and changes can get lost then. |
 | `database.encryption_key_file`, `database.salt_file` | Files with the encryption key and the salt. |
 | `database.encrypted` | Write `false` if the documents should not be encrypted. Otherwise, nothing starts without an encryption key, because a key cannot be added later. |
 | `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot damage it. The very last changes can be missing after one nevertheless. Default: `false`, which is faster. Recommended for a server, because several programs rely on it. |
@@ -302,20 +325,22 @@ The settings file never contains a secret. Each one comes from its own file or f
 
 Create each with `openssl rand -hex 32`. Do not invent a password: whoever reaches the port can try out as many as they like, and only a long random one helps against that. One line break at the end of a file does not count, everything else does. A program that reads the same file must remove the line break too.
 
-Whoever has the password can read, change and delete everything. Give it to your backends and never to an app or a browser. To change it, change the file, start `serve` again, and give it to the programs.
+There is one password for everything, without users and permissions: whoever has it can read, change and delete everything. Give it to your backends and never to an app or a browser.
+
+**To change it**, change the file, start `serve` again, and give it to the programs. Subscriptions of programs with the old one end. **If you have a backup, change the file on its system too.** This is true for every secret, the certificate and the settings: otherwise, you notice the difference on the day on which the backup takes over. The encryption key and the salt can never be changed.
 
 ## Certificates
 
 The server uses only TLS 1.3, and a client always checks the certificate. Neither can be switched off. The name in `client.Config.Address` must be in the certificate.
 
-**Self-signed:** With `self_signed_folder`, the first start creates `server.crt` and `server.key` in it, valid for 10 years. The certificate is for `localhost`, `127.0.0.1`, `::1`, the name of the computer, and what `server_names` has. So write the name that clients use into `server_names` before the first start. Copy `server.crt` to the clients and name it in `CAFile`. It is not secret. `server.key` is, and stays on the server.
+**Self-signed:** With `self_signed_folder`, the first start creates `server.crt` and `server.key` in it, valid for 10 years. The certificate is for `localhost`, `127.0.0.1`, `::1`, the name of the computer, and what `server_names` has. So write the name that clients use into `server_names` before the first start. Copy `server.crt` to the clients and name it in `CAFile`. It is not secret. `server.key` is, and only the systems of the main copy and of the backup have it.
 
-If you add a name later, `serve` does not start until you delete both files. It creates others then, and every client needs the other `server.crt`.
+If you add a name later, `serve` does not start until you delete both files. It creates others then, and every client needs the other `server.crt`. Copy both files to the system of the backup too.
 
 **Your own certificate:** Set `certificate` and `certificate_key`. The file of the certificate also has the ones in between, if there are any, with that of the server first. If it comes from a public authority, leave `CAFile` empty. If it comes from your own authority, `CAFile` is the certificate of that authority. This creates an authority and a certificate for `db.example`:
 
 ```sh
-openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Example authority" -keyout ca.key -out ca.crt
+openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Example authority" -addext "basicConstraints=critical,CA:TRUE" -keyout ca.key -out ca.crt
 openssl req -newkey rsa:3072 -nodes -subj "/CN=db.example" -keyout server.key -out server.csr
 printf "subjectAltName=DNS:db.example,DNS:localhost\nextendedKeyUsage=serverAuth\n" > server.ext
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -extfile server.ext -out server.crt
@@ -324,7 +349,7 @@ chmod 600 ca.key server.key
 
 The clients need `ca.crt`, the server needs `server.crt` and `server.key`. Keep `ca.key` away from the server: whoever has it can pretend to be any server.
 
-A renewed certificate is used only after `serve` was started again. Subscriptions survive that. `CAFile` is read by `Connect`, so programs have to connect again if that file changes. It can contain several certificates, so you can give the clients the next one in advance.
+A renewed certificate is used only after `serve` was started again. Subscriptions survive that. Copy it and its key to the system of the backup too, each time. `CAFile` is read by `Connect`, so programs have to connect again if that file changes. It can contain several certificates, so you can give the clients the next one in advance.
 
 ## Starting, stopping and the log
 
@@ -343,6 +368,10 @@ Lines of `serve`:
 
 | `msg` | Meaning |
 |---|---|
+| `starting the database` | With the `version` |
+| `other users of this computer can read the key of the certificate, …` | Use `chmod 600` for the file that the line names |
+| `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](#certificates) |
+| `the encryption key has fewer than 16 characters, so somebody who gets the files can find it by trying` | It cannot be changed for this database. Protect the files and all copies of them well |
 | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
 | `backups can connect` | The port for backups is open |
 | `clients can connect` | Everything is ready |
@@ -351,7 +380,7 @@ Lines of `serve`:
 | `closed connections that did not send the password in time` | Strangers, or a very slow network. The limit is 10 seconds |
 | `closed connections because there were too many` | See `max_connections` |
 | `could not answer requests because of errors on this side` | `code` and `cause` say why, for example `unreadable` for a damaged file. The error at the client names the document |
-| `stopping` | With the `reason` |
+| `stopping` | With the `reason`. It is the last line if `backup.listen` is not set. Otherwise, the program was killed before it was done |
 | `cut off requests that took too long to stop` | They did not end within 5 seconds |
 | `a request ended with a panic, which is a mistake in the program` | Please report it with the whole line |
 | `a connected backup has every change that could be copied. When it is stopped, the end of its log says what could not` | The last line, if `backup.listen` is set and a backup confirmed everything |
@@ -361,6 +390,7 @@ Lines of `backup`:
 
 | `msg` | Meaning |
 |---|---|
+| `starting the backup` | With the `version` and the address of the main copy. The warning about a short encryption key can follow, as above |
 | `connected to the main copy` | The main copy answers. This does not say that everything is copied |
 | `up to date for the first time since the start` | Both copies were compared, and the backup had every change at that moment. `not_copied` is the number of documents that it could not copy |
 | `nothing can be copied at the moment` | `problem` says why. The backup keeps trying |
@@ -374,7 +404,7 @@ To check from outside whether the server runs, open a connection to the port and
 
 ## Live backup
 
-`opendivdb backup` keeps a copy of the database on another system. A change usually arrives there within a fraction of a second. It is not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. The [README](../README.md#live-backup) describes what it does when documents or the whole database are missing on the main copy.
+`opendivdb backup` keeps a copy of the database on another system. A change usually arrives there within a fraction of a second. It is not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. The [README](../README.md#live-backup) describes what it does when many documents are missing on the main copy. To go back in time, copy its folder regularly. That is possible while the program runs.
 
 In this example, the main copy runs on `db.example` and the backup on `db2.example`. Create the key of the backup once, next to the other secrets:
 
@@ -383,7 +413,7 @@ openssl rand -hex 32 > secrets/backup_key
 chmod 600 secrets/backup_key
 ```
 
-Write this file, and use it on both systems without a difference. Then each can take the place of the other one:
+Write this file, and use it on both systems without a difference. Then each can take the place of the other one. Whatever you change later, in this file, the secrets or the certificate, change it on both:
 
 ```yaml
 address: ":7500"
@@ -402,7 +432,7 @@ backup:
 ```
 
 1. Start `opendivdb serve --config opendivdb.yml` on `db.example`. If it already has a certificate without these names, delete that first, see [Certificates](#certificates).
-2. Copy the program, `opendivdb.yml` and the folders `secrets` and `certificate` to `db2.example`, in a way that nobody can read along, such as `scp`. With the same certificate, the clients also trust the backup when it takes over. Do **not** copy the folder `data`.
+2. Copy the program, `opendivdb.yml` and the folders `secrets` and `certificate` to `db2.example`, in a way that nobody can read along, such as `scp`. With the same certificate, the clients also trust the backup when it takes over. Do **not** copy the folder `data`. The system of the backup has every secret and all documents then, so protect it like the main copy.
 3. Start `opendivdb backup --config opendivdb.yml` on `db2.example`. Port 7400 of `db.example` must be reachable from there, and nothing in between may decrypt the connection.
 4. Wait for `up to date for the first time since the start` with `not_copied=0`.
 
@@ -416,20 +446,31 @@ Do this when both systems still run, for example to move to another computer. In
 
 **There must never be two main copies at the same time.** Programs would write to one or the other, and nothing can bring the two together again. That is why the program never switches over by itself.
 
-As long as you have not used `promote`, you can go back at any time: start `serve` on the old main copy and `backup` on the other system again.
+**Going back:**
+
+- Before `promote`, at any time: start `serve` on the old main copy and `backup` on the other system again.
+- After `promote`, only **if no client has connected to the promoted database yet**: stop it, start `serve` on the old main copy, move the folder `data` of the other system away, and start `backup` there.
+- **As soon as a client has written to the promoted database, never start `serve` on the old main copy again.** It lacks these changes. Go on to step 9, so that the old system becomes a backup and gets them. Then do another switch-over in the other direction.
 
 **1. Prepare.** Choose a quiet moment. While clients write without a pause, the backup can be behind, and `serve` waits only 4 seconds for it. If there are several backups, stop all except the one that takes over, because the main copy cannot say which one has everything. If one of the others was not stopped but lost its network, wait two minutes until the main copy has noticed that.
 
-**2. Look at the log of the backup.** The latest line about its state must be one of these two, after the time:
+Compare the settings, the secrets and the certificate of both systems. This prints the same values on both if they are the same:
+
+```sh
+openssl dgst -sha256 opendivdb.yml secrets/* certificate/*
+```
+
+**2. Look at the log of the backup.** The latest line about its state must be one of these three, after the time:
 
 ```
 level=INFO msg="up to date for the first time since the start" not_copied=0
 level=INFO msg="up to date again" not_copied=0
+level=INFO msg="there are no documents any more that could not be copied" count=0
 ```
 
 If `nothing can be copied at the moment` or `not copied` comes later, solve that first. This is only a check before you begin. It can be old, and does not prove that the backup has the latest changes.
 
-**3. Stop `serve` on the main copy** with one signal, and wait until it has ended, which takes up to 9 seconds. From here on, clients cannot save anything until step 7. A change that returns an error at this moment may have been saved or not.
+**3. Stop `serve` on the main copy** with one signal, and wait until it has ended, which takes up to 9 seconds. From here on, clients cannot save anything until step 8. A change that returns an error at this moment may have been saved or not.
 
 **4. Read the last line of its log.** It must be exactly this, after the time:
 
@@ -454,7 +495,7 @@ After Ctrl+C, the reason is `received a signal: interrupt`.
 
 | Last line | What to do |
 |---|---|
-| `not_copied` is above 0 | The lines `not copied` before it name the documents, or the first 100. They are missing in the backup or older there. A line without `id` is about a whole collection, for example because many of its documents are missing on the main copy; the [README](../README.md#when-documents-are-missing-on-the-main-copy) says what to do then. Go on if you can do without them. Otherwise, start both programs again, solve the `reason`, for example by saving the document again, and begin with step 1 |
+| `not_copied` is above 0 | The lines `not copied` before it name the documents, or the first 100. They are missing in the backup or older there. A line without `id` is about a whole collection. Its `reason` says whether many documents of it are missing on the main copy; the [README](../README.md#when-documents-are-missing-on-the-main-copy) says what to do then. If **a whole collection** is missing on the main copy, the backup has more than the main copy and not less: going on brings these documents back, also those that somebody deleted on purpose. If single documents are named, go on only if you can do without them. Otherwise, start both programs again, solve the `reason`, for example by saving the document again, and begin with step 1 |
 | `not_copied=unknown`, or another line | The backup cannot say anything, for example because it was started again or killed. Start both programs again and begin with step 1 |
 
 **6. Make sure that the old main copy cannot start again**, also not when its computer restarts. Then make the backup an ordinary database:
@@ -471,9 +512,12 @@ It must answer `The backup is an ordinary database now.`
 ./opendivdb serve --config opendivdb.yml
 ```
 
-**8. Lead the clients to this system.** Either let the name `db.example` point to it, then programs with the SDK find it by themselves when they connect again, or change the address in the programs and start them again.
+**8. Lead the clients to this system.** From the first change on, there is no way back except through step 9.
 
-**9. Start another backup.** The old system can do it: move its folder `data` away, and start `opendivdb backup` there with the same file. `db.example` must point to the present main copy. Keep the old folder until the backup is up to date.
+- Either let the name `db.example` point to it. Then programs with the SDK find it by themselves when they connect again.
+- Or change the address in the programs and start them again. Then change `backup.main` in the settings of both systems too, because the next backup would look for the main copy at the old address.
+
+**9. Start another backup.** The old system can do it: move its folder `data` away, for example with `mv data old-data`, and start `opendivdb backup` there with the same file. The address in `backup.main` must lead to the present main copy. If you have more backups, do the same with each of them. They stop with `the main copy is not the database that was copied before` otherwise. Keep the old folders until the backup is up to date and you have checked the documents.
 
 ### What the two last lines prove
 
@@ -481,23 +525,97 @@ It must answer `The backup is an ordinary database now.`
 - The number in the line of `backup` closes that gap, but **only together with the good line of `serve` from the same switch-over**. Alone, `not_copied=0` can mean that the backup did not know about the latest changes.
 - Together, they say that the backup equals the main copy. They do not say that the main copy was complete: if it lost files before, for example because somebody deleted a few of them, the backup has followed that like any deletion. Compare numbers that you know, such as the number of documents in important collections, before you delete the old folder.
 
-## When the main copy is gone
+## When something went wrong
 
-If the computer or the drive of the main copy is broken, the backup can take over. Some of the last changes can be missing then, and no line of a log says which.
+**First make a copy of the folder `data` of the backup**, whatever happened. Stop `backup` before, so that it follows nothing any more. A backup becomes equal to the main copy, so what the main copy has lost can soon be deleted in the backup too:
 
-First decide whether you need it. If the main copy only stopped and its drive is fine, start `serve` there again: it usually has more than the backup. After a power failure, the very last changes can be missing there too.
+```sh
+cp -Rp data data-copy
+```
+
+If there already is a `data-copy`, use another name and keep the older one too.
+
+And **never delete a folder of a database** before you have looked for the documents in another one. "Move it away" means to give it another name on the same drive.
+
+| What happened | Go to |
+|---|---|
+| The computer or the drive of the main copy is broken | [The main copy is gone](#the-main-copy-is-gone) |
+| The main copy had no power or its system crashed, and it can start again | [After a power failure](#after-a-power-failure) |
+| `document is not readable` | [A damaged document](#a-damaged-document) |
+| `the backup stopped to protect its documents` | [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
+| `its file .opendivdb-identity is damaged or from another version of the program` | [A damaged identity file](#a-damaged-identity-file) |
+
+### The main copy is gone
+
+The backup can take over. Some of the last changes can be missing then, and no line of a log says which. If only the program stopped, and not the computer, start `serve` there again: the main copy has everything.
 
 1. Make sure that the old main copy is really off and cannot come back, for example after a restart or when the network works again. If you cannot reach it, that does not mean that nobody else can.
-2. Look at the log of the backup. The time of the first `nothing can be copied at the moment` is about when the connection ended. If the main copy went silent, for example without power, the backup notices that up to 90 seconds later. Usually, only changes of the last moment are missing. It can be more
+2. Look at the log of the backup. The time of the first `nothing can be copied at the moment` after the latest `up to date` line is about when the connection ended. If the main copy went silent, for example without power, the backup notices that up to 90 seconds later. Usually, only changes of the last moment are missing. It can be more
    - if clients wrote without a pause, because the backup can be behind then,
    - if there was no `up to date` line since the start or since an earlier interruption: the backup had not compared everything yet, and documents of any age can be missing,
    - if there are lines `not copied`: these documents are missing or older.
-3. Stop `backup`. Its last line does not tell you whether anything is missing here, not even with `not_copied=0`.
-4. Go on with `promote` and `serve`, as in steps 6 to 9 above.
+3. If you have several backups, compare their logs. Take the one that was connected and up to date last and has no `not copied`. Keep the folders of all others as they are until you have checked the documents.
+4. Stop `backup`, if it still runs, and make the copy of its folder. Its last line does not tell you whether anything is missing here, not even with `not_copied=0`.
+5. Go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
 
-Programs may have shown their users changes that are gone now. If the old drive can still be read, keep it: it has them. Never start `serve` on it for the clients, and never use it for a backup without emptying it first.
+Programs may have shown their users changes that are gone now. If the old drive can still be read, keep it: it has them. Never start `serve` on it for the clients.
 
-If `backup` has ended by itself with `the backup stopped to protect its documents`, the main copy is another database than before, or an older state of it. Nothing was changed in the backup. See [Errors](#errors).
+### After a power failure
+
+The main copy can lack its last changes, also those that were confirmed. Without `flush_writes`, it can be many more, and files can be damaged, see [A damaged document](#a-damaged-document). The backup usually has these changes, **but it deletes them as soon as both programs run again**. So before you start `serve` again:
+
+1. Stop `backup` and copy its folder, as above.
+2. Look at its log. If the backup was up to date until the failure and has no `not copied`, it usually has more than the main copy. If the last changes matter to you, let it take over: go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
+3. Otherwise, start `serve` and `backup` again. The copy still has what the main copy lost. [Documents that only the copy has](#documents-that-only-the-copy-has) brings back those that are missing completely. A document that is there in an older state is not found in this way.
+
+If `serve` starts by itself with the computer, nobody can do this in time. So start it by hand after a failure, or copy the folder of the backup regularly.
+
+### Documents that only the copy has
+
+This works if both systems have the same encryption key and salt. Stop `backup` and `serve`. Bring the copy of the folder of the backup to the system of the main copy, next to `data` and with the name `data-copy`. Then list what is only there:
+
+```sh
+for folder in data data-copy; do
+  (cd $folder && find . -type f -not -name .opendivdb-identity -not -path '*/.opendivdb/*' | LC_ALL=C sort) > $folder.txt
+done
+LC_ALL=C comm -13 data.txt data-copy.txt > missing.txt
+cat missing.txt
+```
+
+Each line is a collection and a document. Remove the lines of documents that somebody deleted on purpose after the copy was made or just before the failure. Then copy the others, as the user who runs `serve`:
+
+```sh
+tar -C data-copy -c -f - -T missing.txt | tar -C data -x -p -f -
+```
+
+This replaces no document that the main copy has. Start `serve` and `backup` again.
+
+### A damaged document
+
+The error names the document, for example `room-42/7` for the document `7` in the collection `room-42`. **Do not just remove its file.** For the backup, that is a deletion, and it deletes its good version too.
+
+1. Stop `backup`, then `serve`. Copy the folder of the backup, as above.
+2. Move the damaged file away on the main copy: `mv data/room-42/7 damaged-7`
+3. Copy the file `data/room-42/7` from the system of the backup to the same place on the main copy. It must belong to the user who runs `serve`. This works if both systems have the same encryption key and salt.
+4. Start `serve`, read the document, and start `backup`.
+
+If no backup and no other copy has the file, leave out step 3. The document is lost then, but its collection can be queried again. If the file never was a document, step 2 is enough.
+
+### The backup stopped to protect its documents
+
+The main copy is another database than before, or an earlier state of it. Nothing was changed in the backup. Stop `serve` before programs write more into the wrong database, and find out which case it is:
+
+- **The main copy has the wrong folder**, for example because its volume was not connected. Correct that, and start `serve` and `backup` again. What programs have saved in the meantime is in the other folder, so keep that. If its documents are missing in the right one, bring them there as in [Documents that only the copy has](#documents-that-only-the-copy-has), with this folder as `data-copy`.
+- **The backup has the better documents**, for example because the main copy had to be restored from an old copy. Go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
+- **The main copy is right**, for example after a switch-over to another backup. Move the folder `data` of the backup away and start `backup` again.
+
+### A damaged identity file
+
+`.opendivdb-identity` in the folder of the database says which database it is, and whether it is a backup. The documents are not affected. If the file comes from a later version of the program, use that version. Otherwise:
+
+- **On the main copy:** Move the file away and start `serve`. The database counts as another one then, so move the folder `data` of each backup away and start `backup` again.
+- **On the backup:** Move the folder `data` away and start `backup` again.
+- **On the backup, and the main copy is gone:** Move only the file away. The folder is an ordinary database then, so leave out `promote` and start `serve`.
 
 ## Containers
 
@@ -514,7 +632,16 @@ This example runs the main copy and a backup on one computer to try out everythi
 ```sh
 mkdir secrets settings
 for name in password encryption_key salt backup_key; do openssl rand -hex 32 > secrets/$name; done
+chmod 600 secrets/*
 ```
+
+Only the owner can read the secrets then, but the program runs as user 1000. **On Linux**, make that user the owner:
+
+```sh
+sudo chown 1000:1000 secrets/*
+```
+
+If you are another user yourself, give your programs their own copy of `secrets/password`. **With Docker Desktop**, leave `chown` out: containers can read what you can read.
 
 Save this as `settings/opendivdb.yml`:
 
@@ -559,7 +686,7 @@ docker cp opendivdb-1:/data/certificate/server.crt server.crt
 docker logs opendivdb-2
 ```
 
-Clients on this computer can connect to `localhost:7500` now, with `server.crt` as `CAFile`. To let others connect, use `--publish 7500:7500`, and put the name that they use into `server_names` before the first start.
+Clients on this computer can connect to `localhost:7500` now, with `server.crt` as `CAFile`. To let others connect, use `--publish 7500:7500`, and put the name that they use into `server_names` before the first start. If the backup runs on another computer, the main copy also needs `--publish 7400:7400`. On Linux, ports that Docker publishes usually bypass a firewall on the same computer, such as `ufw`. So check from another computer who can reach them, or publish them only on an address of your private network, such as `--publish 10.0.0.5:7400:7400`.
 
 These are the steps of [Switching over to the backup](#switching-over-to-the-backup) with containers. Read the last line after each `docker logs` before you go on:
 
@@ -587,10 +714,22 @@ docker run --detach --name opendivdb-2 --stop-timeout 15 \
   opendivdb serve --config /etc/opendivdb/opendivdb.yml
 ```
 
-`docker rm` keeps the volumes. The old database is still in the volume `opendivdb-1`. To remove everything of this example, **with all documents**:
+`docker rm` keeps the volumes, so the old database is still in the volume `opendivdb-1`. Step 9 moves it away inside the volume and starts the next backup there:
 
 ```sh
-docker rm --force opendivdb-2
+docker run --rm --volume opendivdb-1:/data ubuntu:24.04 mv /data/database /data/old-database
+docker run --detach --name opendivdb-1 --stop-timeout 15 \
+  --network opendivdb \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --volume opendivdb-1:/data --volume "$PWD/settings:/etc/opendivdb:ro" --volume "$PWD/secrets:/run/secrets:ro" \
+  opendivdb backup --config /etc/opendivdb/opendivdb.yml
+docker logs opendivdb-1
+```
+
+To remove everything of this example, **with all documents**:
+
+```sh
+docker rm --force opendivdb-1 opendivdb-2
 docker volume rm opendivdb-1 opendivdb-2
 docker network rm opendivdb
 ```
@@ -599,10 +738,10 @@ What to look out for:
 
 - **Always use `--stop-timeout 15`**, or `stop_grace_period: 15s` in Compose. `serve` needs up to 9 seconds to stop. Docker usually waits for 10, but Docker Desktop kills a container after 3. The last changes can then be missing in the backup, and all you see is that the last line of the log is `stopping` and the exit code 137. Kubernetes waits for 30 seconds, which is enough.
 - **Always give the volume a name.** Without `--volume NAME:/data`, Docker creates a volume with a random name. The next container does not find it and starts with an empty database, and `--rm` or `docker rm -v` deletes it together with the documents. While the container exists, this shows the name: `docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' CONTAINER`
-- **Only one container may use a volume.** Two `serve` on one volume both start, and nothing notices it. In Kubernetes, use a StatefulSet with one replica.
+- **Only one container may use a volume**, see `database.path` under [Settings](#settings). In Kubernetes, use a StatefulSet with one replica.
 - **`address` must be `":7500"`.** With `"localhost:7500"`, nobody outside the container can connect. Limit it with `--publish 127.0.0.1:7500:7500` instead.
 - **Publish a fixed port.** One that Docker chooses can be another one after each start.
-- **The user 1000 needs access.** On Linux, it must be able to read the mounted files. If only their owner can read them, as with the mode 600, use `sudo chown -R 1000:1000 secrets`. If you mount a folder at `/data` instead of a volume, it must belong to that user too. A volume that another program used before can belong to root; the error is `permission denied` then.
+- **The user 1000 needs access.** If you mount a folder at `/data` instead of a volume, it must belong to that user too. A volume that another program used before can belong to root; the error is `permission denied` then.
 - **`self_signed_folder` must be on the volume**, but outside of `database.path`. Otherwise, each new container has another certificate, and no client trusts it. To delete a certificate, use a container with a shell: `docker run --rm --volume opendivdb-1:/data ubuntu:24.04 rm /data/certificate/server.crt /data/certificate/server.key`
 
 ## Offering the database of a Go program
@@ -623,7 +762,7 @@ return databaseServer.ListenAndServe(ctx, ":7500") // until ctx ends
 
 ## Speed and limits
 
-All numbers were measured on one computer, a Mac with an M1 processor and an SSD, with encrypted documents of about 150 bytes unless something else is said. Clients and server ran on it together, connected through TLS. Over a real network, add the time that a message needs there and back.
+All numbers were measured on one computer, a Mac with an M1 processor and an SSD, with encrypted documents of about 150 bytes unless something else is said. The column "Package" is a Go program with the package `opendivdb`, without a server. For the column "SDK", client and server ran on the same computer, connected through TLS. Over a real network, add the time that a message needs there and back.
 
 | | Package | SDK |
 |---|---|---|
@@ -633,16 +772,16 @@ All numbers were measured on one computer, a Mac with an M1 processor and an SSD
 | From the beginning of a write until a subscriber has the latest 50 messages, in a collection of 100 | 0.4 ms | 0.6 ms |
 | The same in a collection of 1,000 | 2.6 ms | 2.9 ms |
 
-These are the values while nothing else ran, and three runs differed by less than 5 %. While other programs kept the computer busy, everything took up to three times as long. While they used the drive a lot, everything that saves a document took 2 to 12 ms. `go test -run '^$' -bench . ./client` in the checkout measures this on your computer, except for `flush_writes`.
+These are the values while nothing else ran, and three runs differed by up to 6 %. While other programs kept the computer busy, everything took up to three times as long. While they used the drive a lot, everything that saves a document took 2 to 12 ms. `go test -run '^$' -bench . ./client` in the checkout measures this on your computer, except for `flush_writes`.
 
-**Every query reads its whole collection**, also with a filter or a limit. The latest 50 of 1,000 documents took 2.3 ms, and of 10,000 documents 270 ms with the default settings. Most of that is reading files: with `cache_limit: 20000`, so that all of them stay in memory, it was 25 ms. So:
+**Every query reads its whole collection**, also with a filter or a limit. Measured with the package, the latest 50 of 1,000 documents took 2.3 ms, and of 10,000 documents 270 ms with the default settings. Most of that is reading files: with `cache_limit: 20000`, so that all of them stay in memory, it was 25 ms. So:
 
 - Divide data into many collections, for example one for each conversation.
 - Set `cache_limit` above the number of documents that are in use, if there is enough memory.
 
 **Each change of a collection runs the query of each subscription to it again.** Subscribe once per conversation in each backend and pass the result on, not once for each chat user.
 
-**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. With 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 190 MB while all of them started, which took 4 seconds, and about 1 GB for 2 seconds each time one document changed.
+**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 190 MB while all of them started, which took 4 seconds, and about 1 GB for 2 seconds each time one document changed.
 
 **Backup:** It stores one document after the other, but the main copy can save several at once. With one client that wrote without a pause, the backup kept up. With 8 clients that wrote other documents without a pause for 30 seconds, about 67,000 were saved, and the backup needed 28 seconds more to catch up. With `flush_writes`, it was 3,800 documents in 20 seconds, and 16 seconds more. Both copies were on the same drive. More than 100,000 changes behind, the backup compares both copies instead.
 
@@ -654,21 +793,20 @@ These are the values while nothing else ran, and three runs differed by less tha
 
 **Security**
 
-- There is one password for everything. There are no users and no permissions.
-- Strangers can try to use up the connections. They cannot get at the documents or use much memory, but about 8 of them a second can make new clients wait for up to 10 seconds, and about 100 a second can lock new clients out (calculated, not measured). Clients that are connected do not notice it. So let a firewall allow only your own computers to reach the ports 7500 and 7400.
+- Whoever has the password can do everything, see [Secrets](#secrets).
+- Strangers can try to use up the connections. They cannot get at the documents or use much memory, but about 8 of them a second can make new clients wait for up to 10 seconds, and about 100 a second can lock new clients out (calculated, not measured). Clients that are connected do not notice it. So let a firewall allow only your own computers to reach the ports 7500 and 7400. With containers, check that it works, see [Containers](#containers).
 
 **Other limits**
 
 - A certificate, a password or a setting that was changed is used after the next start.
 - If the volume of the database is not connected when `serve` starts, and there is an empty folder in its place, that is an empty database for the program. It starts without an error. A backup notices it and stops without deleting anything. Let the program start only when the volume is there.
-- Nothing stops a second program from using the same folder. Never let that happen.
 - There is no transaction over several documents.
 
 ## Errors
 
 ### The program
 
-If something is wrong at the start, the last line begins with `opendivdb:`, and the exit code is 1. Errors never show the values from your settings, because one of them could be a secret in the wrong place.
+If something is wrong at the start, the last line begins with `opendivdb:`, and the exit code is 1. If the command itself is wrong, that is the first line, and an explanation of the commands follows. Errors name the setting and do not show its value, because that could be a secret in the wrong place. Only addresses that have the right form are shown, and where the settings file is.
 
 | Text | What to do |
 |---|---|
@@ -689,10 +827,10 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `address: listen tcp :7500: bind: address already in use` | Another program has the port, maybe a second `serve` |
 | `the folder in database.path cannot be used: permission denied` | The user who runs the program needs to read and write there |
 | `the folder in database.path belongs to a backup` | `serve` does not open a backup. If this system should take over, follow [Switching over to the backup](#switching-over-to-the-backup) |
-| `the folder in database.path cannot be used for a backup` | It is an ordinary database. Use an empty folder for the backup |
+| `the folder in database.path cannot be used for a backup` | It is an ordinary database, and maybe the only one with some of its documents. Never delete it. Move it away, or set `database.path` to another folder |
 | `the folder in database.path is not the folder of a backup` | `promote` was used already, or `database.path` is wrong. Nothing was changed |
-| `the backup stopped to protect its documents: the main copy is not the database that was copied before` | The main copy has another database, for example because its volume is missing. If that is a mistake, correct it there and start `backup` again. If the main copy is right, start `backup` with an empty folder. If the backup has the better documents, stop the main copy and use `promote` |
-| `the backup stopped to protect its documents: the main copy was restored to an earlier state than the backup has` | The same three possibilities |
+| `the folder in database.path cannot be used, because its file .opendivdb-identity is damaged or from another version of the program` | See [A damaged identity file](#a-damaged-identity-file) |
+| `the backup stopped to protect its documents`, with `the main copy is not the database that was copied before` or `the main copy was restored to an earlier state than the backup has` | See [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
 
 If `backup` runs and logs `nothing can be copied at the moment`, look at the end of `problem`:
 
@@ -700,7 +838,7 @@ If `backup` runs and logs `nothing can be copied at the moment`, look at the end
 |---|---|
 | `connection refused`, `no such host`, `i/o timeout` | The main copy does not run, has no `backup.listen`, or the address or a firewall is wrong |
 | `the other side does not have the same key` | The files of `backup.key_file` differ |
-| `no space left on device` | The drive is full. Look which one: the main copy needs to write a little too |
+| `no space left on device` | The drive is full. Look which one: the main copy needs to write a little too. Make space, but never by deleting files in the folder of a database |
 
 ### The SDK
 
@@ -713,18 +851,18 @@ Compare with `errors.Is` and not with the text.
 | `x509: certificate is valid for localhost, not db.example` | The name in `Address` is not in the certificate. Add it to `server_names`, or use another name |
 | `there is no certificate in server.crt` | The file is not in PEM format |
 | `the address "localhost" is not a name and a port, such as db.example:7500` | The port is missing |
-| `connection refused`, `no such host`, `i/o timeout` | The server does not run, the address is wrong, or a firewall is in between |
+| `connection refused`, `no such host`, `i/o timeout`, `TLS handshake timeout` | The server does not run or is overloaded, the address is wrong, or a firewall is in between |
 | `no connection to the server within 1m0s` | The server cannot be reached. The error has the reason of the last attempt |
 | `opendivdb.ErrNotFound` | There is no document with this ID |
 | `opendivdb.ErrChanged` | Somebody changed, created or deleted the document. Read it again and repeat |
 | `opendivdb.ErrInvalidName` | See the [README](../README.md#usage) for the names that are allowed |
 | `opendivdb.ErrInvalidFilter` | The text names the document that has another type in the field, or what is wrong with the query |
-| `opendivdb.ErrUnreadable` | A file is damaged or not a document. The text names it. Bring it back from the backup, or remove it. The whole collection cannot be queried until then, but its other documents can be read one by one |
+| `opendivdb.ErrUnreadable` | A file is damaged or not a document. The text names it. **Do not delete it**, see [A damaged document](#a-damaged-document). The whole collection cannot be queried until then, but its other documents can be read one by one |
 | `opendivdb.ErrUnavailable` | Only in the list that `Collections` returns: the folder of this collection cannot be read on the server, or is a link that leads nowhere |
 | `permission denied` | The user who runs the server may not read or write the folder or the file that the text names |
 | `client.ErrTooLarge` | Make the document smaller, or raise `max_document_size` |
 | `client.ErrTooManySubscriptions` | Unsubscribe from what nobody looks at, or raise `max_subscriptions` |
 | `client.ErrClosed` | `Close` was called |
-| `opendivdb.ErrSubscriptionClosed` | `Unsubscribe` was called |
+| `opendivdb.ErrSubscriptionClosed`: `subscription is closed` at the end | The subscription is over. The text before it is the reason, and the error is that reason too, for example `client.ErrWrongPassword`. Without one, `Unsubscribe` was called. See [When the connection breaks](#when-the-connection-breaks) |
 | `this is not an answer of an opendiv-db server`, `the server does not offer HTTP/2` | Something else is at the address, or in between |
 | `no space left on device` | The drive of the server is full. The change was not saved |

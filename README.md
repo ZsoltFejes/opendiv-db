@@ -7,7 +7,7 @@ There are two ways to use it:
 - **As a package inside one Go program.** Nothing else has to run. This page describes it.
 - **As a server for several programs**, which can run on other computers. The program `opendivdb` has the database, and Go programs use it with an SDK that has the same methods. See [opendiv-db as a server](docs/server.md).
 
-Start with the package if only one program needs the data. The files are the same, so the server can take over the folder later.
+Start with the package if only one program needs the data. The files are the same, so the server can take over the folder later. Decide before the first document whether they should be encrypted: a key cannot be added later, so a folder without encryption stays like that on the server too.
 
 ```
 go get github.com/ZsoltFejes/opendiv-db/v3
@@ -243,18 +243,18 @@ If a comparison finds that documents are missing on the main copy, it looks at e
 
 It still copies new and changed documents of this collection, and follows all others. From then on, comparisons delete nothing in this collection, also after a restart, until you decide what happens next:
 
-- **They were lost:** Stop the program with the main copy, copy the files from the collection's folder in the backup to the main copy, and start it again. This works if both use the same `EncryptionKey` and `Salt`.
-- **They were deleted on purpose:** Stop the backup, delete the collection's folder there, and start it again.
+- **They were lost:** Stop both programs, copy the files that are missing from the collection's folder in the backup to the main copy, without replacing any (`cp -Rnp`), and start both again. This works if both use the same `EncryptionKey` and `Salt`.
+- **They were deleted on purpose:** Stop the backup, move the collection's folder out of its folder, and start it again. Delete it when you are sure.
 
-Smaller losses are followed like any deletion.
+**Smaller losses are followed like any deletion.** So if the main copy may have lost something, for example in a power failure, stop the backup and copy its folder before the main copy runs again. [After a power failure](docs/server.md#after-a-power-failure) describes how to go on.
 
-If a single document is damaged on the main copy, the backup reports it and keeps its good version. Read it from `backup.Database()` and write it on the main copy again.
+If a single document is damaged on the main copy, the backup reports it and keeps its good version. Read it from `backup.Database()` and write it on the main copy again. Do not delete the damaged file: the backup would follow that and delete its good version too.
 
 ### When the main copy is another one
 
-`Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. Then either follow the main copy as it is, by starting the backup with an empty folder, or make the backup the main copy.
+`Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. If the main copy has the wrong folder, correct that and start both programs again. If the backup has the better documents, make it the main copy. Only if the main copy is right, move the folder of the backup away and start the backup with an empty one. Keep the old folder until you have checked the documents.
 
-If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. On the main copy, delete the file, which makes it a different database. In both cases, start the backup with an empty folder then.
+If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. On the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then.
 
 ### Making the backup the main copy
 
@@ -266,7 +266,7 @@ if err := opendivdb.Promote("backup"); err != nil {
 }
 ```
 
-After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more.
+After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more. As soon as something was written to the promoted database, the old one is out of date: move its folder away and use it only to look for documents.
 
 If you change over on purpose, nothing has to be lost. In the program with the main copy, stop everything that writes, and call `WaitForBackup` before you end `ListenAndServe` or `Serve`:
 
@@ -288,7 +288,7 @@ It returns nil when a connected backup has stored every change made so far, and 
 ### Limits
 
 - The last changes before the main copy breaks can be missing in the backup. `WaitForBackup` prevents that only for a planned end.
-- Documents that the main copy loses in a power failure are removed from the backup too. With `FlushWrites`, these are at most the very last ones.
+- Documents that the main copy loses in a power failure are removed from the backup too. With `FlushWrites`, these are at most the very last ones. To keep them, copy the folder of the backup before the main copy runs again.
 - If a single collection of the main copy is restored to an earlier state, the backup follows it.
 - If the disk of the backup ignores letter case and that of the main copy does not, only one of `Apple` and `apple` can be copied. The other is reported.
 - If the disk of the main copy ignores letter case and a program deletes or replaces `apple` under the name `APPLE`, the backup notices that only with the next comparison.
