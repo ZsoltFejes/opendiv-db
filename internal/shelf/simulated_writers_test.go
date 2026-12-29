@@ -117,7 +117,9 @@ func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *r
 		}
 	})
 	group.Go(func() {
+		journal := s.JournalNumber()
 		for range 40 {
+			work.countJournal(s, &journal)
 			if err := work.maintain(s); err != nil {
 				if !isExpected(err) {
 					w.fail(fmt.Errorf("Maintain returned %w", err))

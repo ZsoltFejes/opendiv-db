@@ -21,6 +21,8 @@ type program struct {
 	// isDamaged is true as soon as something was damaged. Documents can be unreadable from then on, but not wrong.
 	isDamaged bool
 	work      *replacements
+	// journal is the number of the current journal, or 0 if the collection was just opened.
+	journal uint64
 }
 
 func newProgram(seed uint64, limit int) (*program, error) {
@@ -31,7 +33,9 @@ func newProgram(seed uint64, limit int) (*program, error) {
 
 func (p *program) open() (*shelf.Shelf, error) {
 	p.disk.StopAfter(max(0, p.limit-p.disk.Operations()))
-	return shelf.Open(p.disk, folder, shelf.Settings{Keys: encryption.Plain{}, Limits: shelf.Limits{Documents: 3, Bytes: 1 << 20, OldBytes: 60}})
+	p.journal = 0
+	limits := shelf.Limits{Documents: 3, Bytes: 1 << 20, OldBytes: 60, Journal: 400}
+	return shelf.Open(p.disk, folder, shelf.Settings{Keys: encryption.Plain{}, Limits: limits})
 }
 
 func (p *program) write(s *shelf.Shelf, document int, data string) error {
@@ -71,6 +75,7 @@ func (p *program) run() error {
 				return err
 			}
 			p.history.observe(s)
+			p.work.countJournal(s, &p.journal)
 		}
 		return nil
 	}
@@ -255,8 +260,8 @@ func TestStopAtEveryOperation(t *testing.T) {
 					}
 				}
 				t.Logf("RESULT stops: %d; in the last program, %v", stops, work)
-				if work.splits.Load() == 0 || work.cleanings.Load() == 0 {
-					t.Error("no file was split, or none was cleaned")
+				if work.splits.Load() == 0 || work.cleanings.Load() == 0 || work.journals.Load() < 4 { // 2 are from closing.
+					t.Error("no file was split, or none was cleaned, or there were too few new journals")
 				}
 			})
 		}

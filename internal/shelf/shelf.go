@@ -78,6 +78,13 @@ type Shelf struct {
 	next uint64
 	// proven is the last write that is known to be on the drive.
 	proven uint64
+	// first is the number of the first write in the journal.
+	first uint64
+	// changes is the size of the changes of documents in the journal, and journalLimit that from which on a new one starts. AnnounceAt is
+	// the size from which on Settings.NeedsWork is called.
+	changes, journalLimit, announceAt int64
+	// earlier is the number of the journal before this one as long as it exists, or 0. It changes only with structure held too.
+	earlier uint64
 	// isFlushNeeded is true if NeedsFlush was called since the last flush began.
 	isFlushNeeded bool
 	// isEnded is true if the last record of the journal says that everything was flushed. The next change takes its place.
@@ -93,8 +100,12 @@ type Shelf struct {
 	// replaced are the data files that others took the place of since the journal started. Apart from the journal, only they have the
 	// versions and deletions that were not copied, so they must stay as long as the journal.
 	replaced []uint64
-	// unused are those of them that somebody was still reading when they were replaced. They are closed later.
-	unused []*datafile.File
+	// obsolete are those that were replaced before the journal started. They are deleted after the earlier journal.
+	obsolete []uint64
+	// isListed is true if the journal has a list of the data files, so that nobody needs the earlier one.
+	isListed bool
+	// retired are replaced files that somebody can still be reading.
+	retired []*datafile.File
 }
 
 // Open opens the collection in a folder, and creates both if necessary. It returns ErrUnavailable together with the reason if that is
@@ -178,6 +189,7 @@ func (s *Shelf) create() error {
 		return err
 	}
 	s.members.Store(newMembers([]*member{first}))
+	s.countJournal(0)
 	// The journal must never name a file that can still get lost.
 	if err := s.flushFolder(); err != nil {
 		return err
@@ -256,6 +268,7 @@ func (s *Shelf) openEnded(found foundFiles, journals []journal.Content) (isOpen 
 	s.members.Store(newMembers(opened))
 	s.next, s.isEnded = records[len(records)-1].Number, true
 	s.proven, s.replaced = s.next-1, replaced
+	s.countJournal(changesIn(s.journal, records))
 	return true, nil
 }
 
@@ -267,7 +280,13 @@ func (s *Shelf) Close() error {
 	if s.isClosed() {
 		return nil
 	}
-	return errors.Join(s.end(), s.release())
+	// The next program reads the whole journal, so a short one is left for it.
+	hasChanges := func() bool { return !s.isEnded && (s.earlier != 0 || s.changes > 0) }
+	err := s.renewJournal(hasChanges)
+	if !errors.Is(err, ErrUnavailable) {
+		err = errors.Join(err, s.end())
+	}
+	return errors.Join(err, s.release())
 }
 
 // end writes that everything was flushed, as the last record of the journal.
@@ -326,13 +345,14 @@ func (s *Shelf) writeEnd() error {
 func (s *Shelf) release() error {
 	s.writing.Lock()
 	defer s.writing.Unlock()
+	s.isClosing = true
 	var problems []error
 	if open := s.members.Swap(&members{}); open != nil {
 		for _, one := range open.sorted {
 			problems = append(problems, one.file.Close())
 		}
 	}
-	for _, file := range s.unused {
+	for _, file := range s.retired {
 		problems = append(problems, file.Close())
 	}
 	if s.journal != nil {

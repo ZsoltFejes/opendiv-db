@@ -79,7 +79,7 @@ func TestInterruptedRecoveryLosesNothing(t *testing.T) {
 		d := newDisk(t)
 		s := open(t, d, flushing())
 		write(t, s, "apple", "1")
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		d.SetContent(files(t, d, ".data")[0], nil)
 		return d
 	}, func(t *testing.T, d *simulated.Disk, _ bool) {

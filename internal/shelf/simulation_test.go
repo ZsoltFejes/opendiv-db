@@ -200,18 +200,28 @@ type world struct {
 	work    *replacements
 }
 
-// replacements counts the data files that took the place of others while programs ran.
-type replacements struct{ splits, cleanings, followers atomic.Uint64 }
+// replacements counts the data files and journals that took the place of others while programs ran.
+type replacements struct{ splits, cleanings, followers, journals atomic.Uint64 }
 
 func (r *replacements) String() string {
-	return fmt.Sprintf("files were split %d times, cleaned %d times and followed %d times", r.splits.Load(), r.cleanings.Load(), r.followers.Load())
+	return fmt.Sprintf("files were split %d times, cleaned %d times and followed %d times, and %d new journals started",
+		r.splits.Load(), r.cleanings.Load(), r.followers.Load(), r.journals.Load())
 }
 
-// expectSome fails the test if data files were not replaced often enough to find mistakes. On a busy computer, the simulation with many
-// writers has less than one split per round.
+// countJournal counts the current journal if it was another one the last time. Last is 0 at the beginning of a program.
+func (r *replacements) countJournal(s *shelf.Shelf, last *uint64) {
+	number := s.JournalNumber()
+	if *last != 0 && number != 0 && number != *last {
+		r.journals.Add(1)
+	}
+	*last = number
+}
+
+// expectSome fails the test if data files and journals were not replaced often enough to find mistakes. On a busy computer, the simulation
+// with many writers has less than one split per round.
 func (r *replacements) expectSome(t *testing.T, rounds uint64) {
 	t.Helper()
-	if *onlySeed == 0 && (r.splits.Load() <= rounds/10 || r.cleanings.Load() <= rounds/10) {
+	if *onlySeed == 0 && (r.splits.Load() <= rounds/10 || r.cleanings.Load() <= rounds/10 || r.journals.Load() <= rounds) {
 		t.Errorf("in %d rounds, %v", rounds, r)
 	}
 }
@@ -249,6 +259,7 @@ func newWorld(seed, kind uint64, work *replacements) (*world, error) {
 	w.settings.Changed = func(string) { w.isAnnounced = true }
 	w.settings.NeedsWork = func() { w.hasWork = true }
 	w.settings.Limits = allLimits[w.random.IntN(len(allLimits))]
+	w.settings.Limits.Journal = []int64{500, 3000, 10_000, 0}[w.random.IntN(4)]
 	w.settings.Keys = encryption.Plain{}
 	if w.random.IntN(2) == 0 {
 		keys, err := encryption.NewKeys("only for tests, 26 characters", fmt.Sprint(seed))
@@ -277,7 +288,9 @@ func (w *world) data() string {
 
 // use changes documents until enough was done or nothing can be changed any more. It returns only errors that must not happen.
 func (w *world) use(s *shelf.Shelf, changes int) error {
+	journal := s.JournalNumber()
 	for range changes {
+		w.work.countJournal(s, &journal)
 		if w.random.IntN(8) == 0 {
 			if err := s.Flush(); err != nil {
 				w.history.observe(s)

@@ -102,11 +102,12 @@ func journalRecords(t testing.TB, d disk.Disk) []record.Record {
 	return nil
 }
 
-// flushHook calls functions before each flush and after each write of a file, whose errors take the place of that of the drive.
+// flushHook calls functions before and after each flush and after each write of a file, whose errors take the place of that of the drive.
 type flushHook struct {
 	disk.Disk
-	before func(path string) error
-	after  func(path string) error
+	before  func(path string) error
+	flushed func(path string) error
+	after   func(path string) error
 	// size is called with the size of a file before the shelf learns it.
 	size func(path string, size int64) int64
 }
@@ -140,7 +141,11 @@ func (f hookedFile) Flush() error {
 			return err
 		}
 	}
-	return f.File.Flush()
+	err := f.File.Flush()
+	if err == nil && f.hook.flushed != nil {
+		err = f.hook.flushed(f.path)
+	}
+	return err
 }
 
 func (f hookedFile) WriteAt(data []byte, offset int64) (int, error) {

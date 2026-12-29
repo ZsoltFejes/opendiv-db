@@ -31,10 +31,11 @@ type sample struct {
 }
 
 // sampleKinds are the ways in which newSample leaves a collection, with those that are tested with encryption too.
-var sampleKinds = map[string]bool{"killed": true, "closed": true, "recovered": false, "followed": false}
+var sampleKinds = map[string]bool{"killed": true, "closed": true, "renewed": false, "recovered": false, "followed": false}
 
-// newSample has old documents that are only in the data file, and later writes that are in the journal too. A recovered one was closed
-// before, and then the journal was damaged. The data file of a followed one was missing for a while.
+// newSample has old documents that are only in the data file, and later writes that are in the journal too. A renewed one has a new journal
+// without them. A recovered one was closed before, and then the journal was damaged. The data file of a followed one was missing for a
+// while.
 func newSample(t *testing.T, settings shelf.Settings, kind string) *sample {
 	t.Helper()
 	d := newDisk(t)
@@ -45,17 +46,17 @@ func newSample(t *testing.T, settings shelf.Settings, kind string) *sample {
 	want := map[string]string{"old": "1", "changed": "2", "deleted": "missing", "new": "2", "other": "missing"}
 	switch kind {
 	case "recovered":
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		path := files(t, d, ".journal")[0]
 		content := d.Content(path)
 		content[4096+20] ^= 1 // in the second header, so that all records are still there
 		d.SetContent(path, content)
 	case "followed":
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		path := files(t, d, ".data")[0]
 		content := d.Content(path)
 		d.SetContent(path, nil)
-		check(t, open(t, d, settings).Close())
+		check(t, open(t, d, settings).CloseWithJournal())
 		d.SetContent(path, content)
 		want["other"] = "unreadable" // The missing file could have had more documents.
 	default:
@@ -67,8 +68,12 @@ func newSample(t *testing.T, settings shelf.Settings, kind string) *sample {
 	check(t, s.Flush())
 	write(t, s, "new", "1")
 	write(t, s, "new", "2")
-	if kind != "killed" {
+	switch kind {
+	case "killed":
+	case "renewed":
 		check(t, s.Close())
+	default:
+		check(t, s.CloseWithJournal())
 	}
 	d.Restart()
 	return &sample{settings, d, allFiles(t, d), want}

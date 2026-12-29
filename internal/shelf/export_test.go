@@ -54,12 +54,12 @@ func (s *Shelf) DataFiles() []uint64 {
 	return numbers
 }
 
-// ReplacedFiles returns the numbers of the data files that others took the place of, and that are still needed because the journal has their
+// ReplacedFiles returns the numbers of the data files that others took the place of, and that are still needed because a journal has their
 // writes.
 func (s *Shelf) ReplacedFiles() []uint64 {
 	s.structure.Lock()
 	defer s.structure.Unlock()
-	return slices.Clone(s.replaced)
+	return append(slices.Clone(s.obsolete), s.replaced...)
 }
 
 // Parts returns the part of each data file that is in use.
@@ -78,4 +78,40 @@ func (s *Shelf) DamagedFiles() []uint64 {
 		numbers = append(numbers, one.damaged...)
 	}
 	return numbers
+}
+
+// JournalLimit returns the size from which on a new journal starts in a collection of a size.
+func (l Limits) JournalLimit(collection int64) int64 { return l.orDefaults().journalLimit(collection) }
+
+// CurrentJournalLimit returns the size from which on a new journal starts after the current one.
+func (s *Shelf) CurrentJournalLimit() int64 {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	return s.journalLimit
+}
+
+// IsJournalFull reports whether the next change needs a new journal first.
+func (s *Shelf) IsJournalFull() bool {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	return s.isJournalFull()
+}
+
+// CloseWithJournal closes the collection without a new journal, so that the current one still has all changes. Close does that if there is
+// no space for a new one.
+func (s *Shelf) CloseWithJournal() error {
+	s.writing.Lock()
+	s.changes = 0
+	s.writing.Unlock()
+	return s.Close()
+}
+
+// JournalNumber returns the number of the current journal, or 0 if the collection is closed.
+func (s *Shelf) JournalNumber() uint64 {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	if s.journal == nil {
+		return 0
+	}
+	return s.journal.Number()
 }

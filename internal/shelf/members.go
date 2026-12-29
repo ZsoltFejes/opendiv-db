@@ -31,6 +31,9 @@ type member struct {
 	// then. Both are guarded by gate.
 	lookedAt     datafile.Extent
 	isUnfinished bool
+
+	// isDamaged is true if the file was found damaged and no other one follows it yet. It is guarded by Shelf.structure.
+	isDamaged bool
 }
 
 func (m *member) info() journal.FileInfo {

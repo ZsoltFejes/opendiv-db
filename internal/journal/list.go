@@ -28,7 +28,7 @@ type FileInfo struct {
 
 // Start is the beginning of a journal.
 type Start struct {
-	// First is the number of the first write in the journal.
+	// First is the number of the first write in the journal. All earlier ones were on the drive when it was created.
 	First uint64
 	// Files are all data files when the journal started. It is nil if the previous journal is still needed to know them.
 	Files []FileInfo `json:",omitempty"`

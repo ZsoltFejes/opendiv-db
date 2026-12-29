@@ -54,6 +54,8 @@ type File struct {
 	handle sync.RWMutex
 	file   disk.File // nil if it is not open
 	closed bool
+	// isRetired says that nobody may begin to use the file any more.
+	isRetired atomic.Bool
 	// written counts the changes of the file, and flushed is the count at the last flush that succeeded.
 	written, flushed atomic.Uint64
 }
@@ -134,8 +136,12 @@ func (f *File) StopFollowing() {
 func (f *File) use(do func(file disk.File) error) error {
 	for {
 		f.handle.RLock()
+		if f.isRetired.Load() {
+			f.leave() // The file can have been opened at the moment when it was retired.
+			return f.closedError()
+		}
 		if f.file != nil {
-			defer f.handle.RUnlock()
+			defer f.leave()
 			return do(f.file)
 		}
 		f.handle.RUnlock()
@@ -145,22 +151,35 @@ func (f *File) use(do func(file disk.File) error) error {
 	}
 }
 
+// leave ends one use of the open file. The last one closes a file that is retired.
+func (f *File) leave() {
+	f.handle.RUnlock()
+	if f.isRetired.Load() {
+		_ = f.tryClose() // The user got what it needed.
+	}
+}
+
 func (f *File) open() error {
 	f.handle.Lock()
 	defer f.handle.Unlock()
 	if f.closed {
-		return fmt.Errorf("using data file %s: %w", f.path, fs.ErrClosed)
+		return f.closedError()
 	}
 	if f.file != nil {
 		return nil
 	}
 	opened, err := f.disk.Open(f.path)
+	if err != nil && f.isRetired.Load() {
+		return f.closedError() // It was deleted.
+	}
 	if err != nil {
 		return describe(f.path, err)
 	}
 	f.file = opened
 	return nil
 }
+
+func (f *File) closedError() error { return fmt.Errorf("using data file %s: %w", f.path, fs.ErrClosed) }
 
 // describe adds record.ErrDamaged to errors which say that content is gone. Drives report bad sectors with EIO. Other errors, for
 // example because the program has too many open files, say nothing about the content.
@@ -313,13 +332,27 @@ func (f *File) Close() error {
 	return f.close()
 }
 
-// TryClose does the same, unless somebody uses the file just now. It reports whether the file is closed.
-func (f *File) TryClose() (closed bool, err error) {
+// Retire does the same without waiting: who uses the file already can go on, and the last one closes it. Then it can be deleted, because
+// nobody else gets an error that looks like damage.
+func (f *File) Retire() error {
+	f.isRetired.Store(true)
+	return f.tryClose()
+}
+
+// tryClose closes the file unless somebody uses it just now.
+func (f *File) tryClose() error {
 	if !f.handle.TryLock() {
-		return false, nil
+		return nil
 	}
 	defer f.handle.Unlock()
-	return true, f.close()
+	return f.close()
+}
+
+// IsClosed reports whether the file was closed for good.
+func (f *File) IsClosed() bool {
+	f.handle.RLock()
+	defer f.handle.RUnlock()
+	return f.closed
 }
 
 // close is called with handle held.

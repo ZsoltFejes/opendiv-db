@@ -24,18 +24,18 @@ func damaged(t testing.TB) *simulated.Disk {
 	s := open(t, d, plain())
 	write(t, s, "old", "1")
 	write(t, s, "older", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	startJournal(t, d)
 	s = open(t, d, plain())
 	write(t, s, "new", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	damageRecord(t, d, files(t, d, ".data")[0], 0)
 	return d
 }
 
 func TestDamagedFileIsFollowed(t *testing.T) {
 	for name, end := range map[string]func(t *testing.T, d *simulated.Disk, s *shelf.Shelf){
-		"closed": func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.Close()) },
+		"closed": func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.CloseWithJournal()) },
 		"killed": func(_ *testing.T, d *simulated.Disk, _ *shelf.Shelf) { d.Restart() },
 		"power failure": func(t *testing.T, d *simulated.Disk, s *shelf.Shelf) {
 			check(t, s.Flush())
@@ -180,7 +180,7 @@ func TestFollowerIsOnTheDrive(t *testing.T) {
 		d := diskOf(t, seed)
 		s := open(t, d, plain())
 		write(t, s, "old", "1")
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		damageRecord(t, d, files(t, d, ".data")[0], 0)
 		s = open(t, d, plain())
 		expectStates(t, s, map[string]string{"old": "1"})
@@ -205,7 +205,7 @@ func TestFailedFlushOfReplacementKeepsItsFile(t *testing.T) {
 		hook := &flushHook{Disk: d}
 		s := open(t, hook, plain())
 		write(t, s, "old", "1")
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		damageRecord(t, d, files(t, d, ".data")[0], 0)
 		s = open(t, hook, flushing())
 		write(t, s, "new", "1")
@@ -346,11 +346,11 @@ func TestFollowerCanBeDamagedToo(t *testing.T) {
 	d := damaged(t)
 	s := open(t, d, plain())
 	check(t, s.Delete("old"))
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	startJournal(t, d)
 	s = open(t, d, plain())
 	write(t, s, "newest", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	second := files(t, d, ".data")[1]
 	damageRecord(t, d, second, 0)
 	s = open(t, d, plain())

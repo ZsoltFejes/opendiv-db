@@ -65,6 +65,10 @@ const (
 
 // change writes the record that prepare returns. Nobody else changes the file in between.
 func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Record, action, error)) (written record.Record, changed bool, err error) {
+	hasWork, err := s.makeRoom()
+	if err != nil {
+		return record.Record{}, false, fmt.Errorf("changing document %s: %w", id, err)
+	}
 	hash := part.Hash(id)
 	for attempt := (followAttempt{}); ; {
 		target, err := s.members.Load().find(hash)
@@ -77,7 +81,7 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 			continue
 		}
 		written, number, err := s.changeIn(target, prepare)
-		hasWork := target.hasGrown(s.settings.Limits)
+		hasWork = target.hasGrown(s.settings.Limits) || hasWork
 		target.gate.Unlock()
 		if err != nil && !s.isCurrent(target) {
 			continue // The file was closed meanwhile.
@@ -156,7 +160,9 @@ func (s *Shelf) append(target *datafile.File, added record.Record, isStamped boo
 		return record.Record{}, err
 	}
 	target.Commit(stored)
+	before := s.journal.Size()
 	s.commit()
+	s.changes += s.journal.Size() - before
 	if s.settings.Changed != nil {
 		s.settings.Changed(added.ID)
 	}
@@ -272,6 +278,14 @@ func (s *Shelf) fail(err error) {
 	if s.failure == nil {
 		s.failure = fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
+}
+
+// refuse does the same without any lock held, and returns the reason.
+func (s *Shelf) refuse(err error) error {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	s.fail(err)
+	return s.failure
 }
 
 // checkFolder returns an error if the folder was removed or replaced. Writing to its open files would go on without an error.

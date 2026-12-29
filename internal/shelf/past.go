@@ -161,8 +161,8 @@ type state struct {
 }
 
 // latest returns the last state that can be reached from the start of a journal without a missing write. If there are several ways to
-// it, the longest one counts, because the writes on it can be the only copies of what a data file had. Latest reports false if no list
-// of data files can be reached.
+// it, the longest one counts, because the writes on it can be the only copies of what a data file had. The state has the writes directly
+// before its start too, because a data file can need them. Latest reports false if no list of data files can be reached.
 func (p *past) latest() (latest state, found bool) {
 	for _, start := range p.starts {
 		reached := p.walk(start)
@@ -176,12 +176,17 @@ func (p *past) latest() (latest state, found bool) {
 			latest, found = reached, true
 		}
 	}
+	if !found && len(p.lists) > 0 {
+		// The last list says at least where to look for the writes that are missing before it.
+		last := slices.Max(slices.Collect(maps.Keys(p.lists)))
+		latest, found = p.walk(journal.Start{First: last, Files: p.lists[last]}), true
+	}
+	latest.start.First = p.firstBefore(latest.start.First)
 	return latest, found
 }
 
 // listStarts returns starts from lists that need no write before them. When such a list was written, its files had everything on the
-// drive. The starts have the writes directly before the lists too, because a damaged file can need them. Lists with no missing write
-// between them lead to the same state, so there is only one start for all of them.
+// drive. Lists with no missing write between them lead to the same state, so there is only one start for all of them.
 func (p *past) listStarts() []journal.Start {
 	var starts []journal.Start
 	var last uint64 // is the last write that can be reached from the starts.
@@ -191,7 +196,7 @@ func (p *past) listStarts() []journal.Start {
 		if number <= last || slices.ContainsFunc(files, needsMore) {
 			continue
 		}
-		starts = append(starts, journal.Start{First: p.firstBefore(number), Files: files})
+		starts = append(starts, journal.Start{First: number, Files: files})
 		for last = number; p.hasWrite(last + 1); last++ {
 		}
 	}
@@ -250,6 +255,19 @@ func (p *past) reaches(before uint64, reached state) bool {
 	return true
 }
 
+// firstMissing returns the first write that is not known and that a data file of the state needs, or the one behind the state.
+func (p *past) firstMissing(reached state) uint64 {
+	first := reached.last + 1
+	for _, info := range reached.files {
+		for number := info.Last + 1; number < min(first, reached.start.First); number++ {
+			if !p.hasWrite(number) {
+				first = number
+			}
+		}
+	}
+	return first
+}
+
 // replaceFiles returns the data files after a replacement. The list can have the new files already, because it can be from a later
 // time than the replacement.
 func replaceFiles(files []journal.FileInfo, replacement journal.Replacement) []journal.FileInfo {
@@ -265,6 +283,14 @@ func replaceFiles(files []journal.FileInfo, replacement journal.Replacement) []j
 // that has them. One changed byte there would look as if anything could be missing.
 func (p *past) writesOf(wanted part.Part, last uint64) []record.Record {
 	return slices.DeleteFunc(p.between(p.firstBefore(last+1)-1, last), func(found record.Record) bool { return !isIn(wanted, found) })
+}
+
+// changesIn returns about how much of a journal with these records are changes of documents.
+func changesIn(from *journal.Journal, records []record.Record) int64 {
+	if slices.ContainsFunc(records, func(r record.Record) bool { return isIn(part.Part{}, r) }) {
+		return from.Size()
+	}
+	return 0
 }
 
 // isIn reports whether a record is a write to a document of the part.

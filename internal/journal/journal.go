@@ -62,7 +62,7 @@ func Create(d disk.Disk, folder string, number uint64, keys record.Keys, start S
 	_, err = created.file.WriteAt(headers, 0)
 	if err == nil {
 		created.end = recordsStart
-		err = created.Write(RepeatedStart(start, 0))
+		err = created.Write(RepeatedStart(start, start.First-1))
 	}
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("creating journal: %w", err), created.file.Close(), d.Remove(created.path))
@@ -77,7 +77,7 @@ func EmptySize(start Start, keys record.Keys) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	encoded, err := empty.encode(RepeatedStart(start, 0), recordsStart)
+	encoded, err := empty.encode(RepeatedStart(start, start.First-1), recordsStart)
 	return recordsStart + int64(len(encoded)), err
 }
 

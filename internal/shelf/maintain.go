@@ -13,13 +13,15 @@ import (
 // copySize is about how much is copied to a new data file at once. A larger document is copied alone.
 const copySize = 1 << 20
 
-// Limits say when data files are split and cleaned. A value of 0 stands for the default.
+// Limits say when data files are split and cleaned, and when a new journal starts. A value of 0 stands for the default.
 type Limits struct {
 	// Documents and Bytes are the most that a data file has before it is split. Old content does not count.
 	Documents int
 	Bytes     int64
 	// OldBytes is the least old content for which a data file is cleaned.
 	OldBytes int64
+	// Journal is the size of the changes in a journal from which on a new one starts. In a small collection, that can be earlier.
+	Journal int64
 }
 
 func (l Limits) orDefaults() Limits {
@@ -27,6 +29,7 @@ func (l Limits) orDefaults() Limits {
 		Documents: cmp.Or(l.Documents, 5000),
 		Bytes:     cmp.Or(l.Bytes, 4<<20),
 		OldBytes:  cmp.Or(l.OldBytes, 4<<20),
+		Journal:   cmp.Or(l.Journal, 64<<20),
 	}
 }
 
@@ -50,14 +53,17 @@ func (l Limits) divide(divided part.Part, usage datafile.Usage) []part.Part {
 	return nil
 }
 
-// Maintain does one round of work: it looks at the data files that grew, and splits or cleans those that need it. It goes on with the
-// other files after an error. Then it tries the same file again only when that grew once more, or when it is called for another reason. If
-// one round was not enough, it calls Settings.NeedsWork.
+// Maintain does one round of work: it starts a new journal if the current one is long, looks at the data files that grew, and splits or
+// cleans those that need it. It goes on with the other files after an error. Then it tries the same file again only when that grew once
+// more, or when it is called for another reason. If one round was not enough, it calls Settings.NeedsWork.
 func (s *Shelf) Maintain() error {
-	s.structure.Lock()
-	s.closeUnused()
-	s.structure.Unlock()
 	var problems []error
+	s.structure.Lock()
+	s.forgetClosed()
+	if err := s.renewJournal(s.isJournalDue); err != nil {
+		problems = append(problems, err)
+	}
+	s.structure.Unlock()
 	hasMore := false
 	_, refusal := s.lastWrite()
 	for _, one := range s.members.Load().sorted {
@@ -125,10 +131,7 @@ func (s *Shelf) renew(one *member) (created []*member, err error) {
 	// From now on, the file is there for what the journal can lose, so all of it must be on the drive. After a failed flush, nobody knows
 	// that, and another one proves nothing.
 	if err := one.file.Flush(); err != nil {
-		s.writing.Lock()
-		defer s.writing.Unlock()
-		s.fail(err)
-		return nil, s.failure
+		return nil, s.refuse(err)
 	}
 	return s.replace(one, wanted)
 }

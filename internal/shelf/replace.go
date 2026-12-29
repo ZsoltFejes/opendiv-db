@@ -3,6 +3,7 @@ package shelf
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 
@@ -77,10 +78,14 @@ func (s *Shelf) createJournal(number uint64, start journal.Start, records []reco
 	return created, nil
 }
 
-// removeFiles removes files of a kind, whose names are not flushed.
+// removeFiles removes files of a kind, and does not flush that. Those that are gone already are no error.
 func (s *Shelf) removeFiles(name func(number uint64) string, numbers []uint64) error {
 	for _, number := range numbers {
-		if err := s.disk.Remove(filepath.Join(s.folder, name(number))); err != nil {
+		// Others can have put another collection in the place of this one, with files of the same names.
+		if err := s.checkFolder(); err != nil {
+			return err
+		}
+		if err := s.disk.Remove(filepath.Join(s.folder, name(number))); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("removing file: %w", err)
 		}
 	}
@@ -121,19 +126,15 @@ func (s *Shelf) replace(old *member, wanted []successor) (created []*member, err
 	if !slices.Contains(created[0].damaged, replaced) {
 		s.replaced = append(s.replaced, replaced)
 	}
-	s.unused = append(s.unused, old.file)
-	s.closeUnused()
+	// Nobody waits for those who still read the file, because that can take as long as they want. The last one closes it.
+	_ = old.file.Retire() // Everything that is needed was flushed, so an error means nothing.
+	s.retired = append(s.retired, old.file)
+	s.forgetClosed()
 	return created, nil
 }
 
-// closeUnused closes the replaced files that nobody reads any more. It waits for nobody, because reading can take as long as the reader
-// wants. It is called with structure held.
-func (s *Shelf) closeUnused() {
-	s.unused = slices.DeleteFunc(s.unused, func(file *datafile.File) bool {
-		closed, _ := file.TryClose() // Everything that is needed was flushed, so an error means nothing.
-		return closed
-	})
-}
+// forgetClosed forgets the replaced files that nobody reads any more. It is called with structure held.
+func (s *Shelf) forgetClosed() { s.retired = slices.DeleteFunc(s.retired, (*datafile.File).IsClosed) }
 
 // sortOut finds out what the data files are for that are in the folder but not in use. The records of the journal say which of them were
 // replaced since it started, and nobody needs those that are left over.

@@ -133,7 +133,7 @@ func TestLostWriteStaysInDamagedFileBehindList(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "pear", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	s = open(t, d, plain())
 	write(t, s, "apple", "1")
 	check(t, s.Flush())
@@ -176,7 +176,7 @@ func TestClosingRecordShowsMissingWrites(t *testing.T) {
 	path, data := files(t, d, ".journal")[0], files(t, d, ".data")[0]
 	before, oldData := len(d.Content(path)), d.Content(data)
 	write(t, s, "apple", "2")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	content := d.Content(path)
 	clear(content[before:bytes.LastIndex(content, []byte("\xffODR"))])
 	d.SetContent(path, content)
@@ -355,7 +355,7 @@ func TestFollowerShowsMissingWrites(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	s = open(t, d, plain())
 	data := files(t, d, ".data")[0]
 	before := d.Content(data)
@@ -381,7 +381,7 @@ func TestLeftoverFollowerIsNoDamage(t *testing.T) {
 			d := newDisk(t).Clone(rand.New(rand.NewPCG(seed, uint64(operation))))
 			s := open(t, d, plain())
 			write(t, s, "apple", "1")
-			check(t, s.Close())
+			check(t, s.CloseWithJournal())
 			s = open(t, d, plain())
 			damageRecord(t, d, files(t, d, ".data")[0], 0)
 			write(t, s, "apple", "2")
@@ -405,7 +405,7 @@ func TestListThatNeedsMissingWriteIsNoStart(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	list, last := lastList(t, d)
 	for index := range list {
 		list[index].Last = last
@@ -430,12 +430,12 @@ func closedAndRecovered(t *testing.T, damage func(d *simulated.Disk) (repair fun
 	s := open(t, d, flushing())
 	write(t, s, "apple", "1")
 	write(t, s, "pear", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	repair := damage(d)
 	s = open(t, d, flushing())
 	write(t, s, "apple", "2")
 	write(t, s, "plum", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	repair()
 	return d
 }
@@ -494,7 +494,7 @@ func TestAnyRecordCanBeDamaged(t *testing.T) {
 			if isRunning {
 				// Only a program that did not create the file itself reads it, and only when it needs a document.
 				write(t, s, "plum", "0")
-				check(t, s.Close())
+				check(t, s.CloseWithJournal())
 				s = open(t, d, flushing())
 				damageRecord(t, d, files(t, d, ".data")[0], 0)
 			}
@@ -532,7 +532,7 @@ func TestInterruptedRecoveryFromList(t *testing.T) {
 		s := open(t, d, flushing())
 		write(t, s, "apple", "1")
 		write(t, s, "pear", "1")
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		path := files(t, d, ".journal")[0]
 		damageRecord(t, d, path, 2)
 		d.SetContent(files(t, d, ".data")[0], nil)
@@ -550,7 +550,7 @@ func TestCutJournalFromList(t *testing.T) {
 	for number := range 6 {
 		write(t, s, fmt.Sprint(number), "1")
 	}
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	damageRecord(t, d, files(t, d, ".journal")[0], 3)
 	open(t, d, plain())
 	d.Restart()

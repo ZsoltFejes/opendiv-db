@@ -118,16 +118,29 @@ func (f *File) Load() error {
 	if f.index != nil {
 		return nil
 	}
-	loaded, records := newIndex(), 0
+	loaded := newIndex()
+	if err := f.readHeads(f.extent, func(stored record.Stored) { loaded.add(stored, f.follows) }); err != nil {
+		return err
+	}
+	f.index = loaded
+	return nil
+}
+
+// Verify reads the file as Load does, also if the index is in memory, and returns the same errors. It keeps nothing. Writing goes on
+// meanwhile.
+func (f *File) Verify() error { return f.readHeads(f.Extent(), func(record.Stored) {}) }
+
+// readHeads calls visit with all records up to an extent, without their bodies.
+func (f *File) readHeads(extent Extent, visit func(stored record.Stored)) error {
+	records := 0
 	err := f.use(func(file disk.File) error {
-		content := &window{file: file, end: f.extent.Length}
-		for position := int64(record.HeaderSize); position < f.extent.Length; {
+		content := &window{file: file, end: extent.Length}
+		for position := int64(record.HeaderSize); position < extent.Length; records++ {
 			stored, err := f.readHead(content, position)
 			if err != nil {
 				return err
 			}
-			loaded.add(stored, f.follows)
-			records++
+			visit(stored)
 			position += stored.Length
 		}
 		return nil
@@ -135,10 +148,9 @@ func (f *File) Load() error {
 	if err != nil {
 		return err
 	}
-	if records != f.extent.Records {
-		return fmt.Errorf("%w: %s has %d records and not %d", record.ErrDamaged, f.path, records, f.extent.Records)
+	if records != extent.Records {
+		return fmt.Errorf("%w: %s has %d records and not %d", record.ErrDamaged, f.path, records, extent.Records)
 	}
-	f.index = loaded
 	return nil
 }
 
@@ -147,12 +159,12 @@ func (f *File) readHead(content *window, position int64) (record.Stored, error) 
 	if err != nil {
 		return record.Stored{}, describe(f.path, err)
 	}
-	if size, valid := record.HeadSize(start); valid && size > int64(len(start)) && position+size <= f.extent.Length {
+	if size, valid := record.HeadSize(start); valid && size > int64(len(start)) && position+size <= content.end {
 		if start, err = content.at(position, size); err != nil {
 			return record.Stored{}, describe(f.path, err)
 		}
 	}
-	stored, err := f.codec.DecodeHead(start, position, f.extent.Length-position)
+	stored, err := f.codec.DecodeHead(start, position, content.end-position)
 	if err != nil {
 		return record.Stored{}, fmt.Errorf("reading %s: %w", f.path, err)
 	}

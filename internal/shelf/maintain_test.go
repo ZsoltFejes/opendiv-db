@@ -86,7 +86,7 @@ func TestLargeFileIsSplit(t *testing.T) {
 	add(halves[0], 4)
 	add(halves[1], 4)
 	expect(t, s, want)
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	list, _ := lastList(t, d)
 	expectParts(t, list)
 	for _, info := range list {
@@ -388,7 +388,7 @@ func TestMaintainFindsDamage(t *testing.T) {
 	for number := range 10 {
 		write(t, s, fmt.Sprint(number), "1")
 	}
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	startJournal(t, d)
 	damageRecord(t, d, folder+"/"+datafile.Name(1), 3)
 	s = open(t, d, splitting())
@@ -419,7 +419,7 @@ func TestFollowerIsSplit(t *testing.T) {
 		d.Restart()
 		s = open(t, d, splitting())
 	}
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	startJournal(t, d) // Only the data files know what was deleted.
 	expectStates(t, open(t, d, plain()), want)
 }
@@ -503,7 +503,7 @@ func TestSlowScanStopsNobody(t *testing.T) {
 	check(t, s.Close())
 }
 
-// A program can have only a certain number of open files. A replaced one is closed at once, or later if somebody was still reading it.
+// A program can have only a certain number of open files. A replaced one is closed at once, or by the last one who still reads it.
 func TestReplacedFilesAreClosed(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -512,8 +512,8 @@ func TestReplacedFilesAreClosed(t *testing.T) {
 		want      int
 	}{
 		{"nobody reads", false, func(*shelf.Shelf) error { return nil }, 3}, // the journal and both halves
-		{"next round of work", true, (*shelf.Shelf).Maintain, 3},
-		{"end", true, (*shelf.Shelf).Close, 0},
+		{"somebody read", true, func(*shelf.Shelf) error { return nil }, 3},
+		{"end", true, (*shelf.Shelf).CloseWithJournal, 0},
 	} {
 		d := &countedDisk{Disk: newDisk(t)}
 		s := open(t, d, splitting())
@@ -524,13 +524,12 @@ func TestReplacedFilesAreClosed(t *testing.T) {
 			visited := 0
 			check(t, s.Scan(func() error { return nil }, func(shelf.Document) error {
 				if visited++; visited == 1 {
-					maintain(t, s)
+					if maintain(t, s); d.open != 4 {
+						t.Errorf("%s: %d files are open, want 4 with the one that is read", test.name, d.open)
+					}
 				}
 				return nil
 			}))
-			if d.open != 4 {
-				t.Errorf("%s: %d files are open, want 4 with the one that was read", test.name, d.open)
-			}
 		} else {
 			maintain(t, s)
 		}

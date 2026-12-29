@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -356,7 +357,7 @@ func TestRecoveryReadsOnlyTheEndOfDataFiles(t *testing.T) {
 	for number := range 100 {
 		write(t, s, fmt.Sprint(number), strings.Repeat("1", 1000))
 	}
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	path := files(t, d, ".data")[0]
 	flushed := len(d.Content(path))
 	s = open(t, d, plain())
@@ -430,7 +431,7 @@ func TestReplacedFileStaysWithEarlierJournal(t *testing.T) {
 		want[fmt.Sprint(number)] = "1"
 	}
 	maintain(t, s)
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	earlier := files(t, d, ".journal")[0]
 	content := d.Content(earlier)
 	startJournal(t, d)
@@ -458,7 +459,7 @@ func afterReplacements(t testing.TB, d *simulated.Disk) (s *shelf.Shelf, want ma
 	}
 	check(t, s.Delete(ids[5]))
 	want[ids[5]] = "missing"
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	s = open(t, d, shelf.Settings{Keys: plain().Keys, Limits: shelf.Limits{Documents: 4, Bytes: 1 << 20, OldBytes: 100}})
 	if maintain(t, s); len(s.Parts()) != 2 {
 		t.Fatalf("there are the files %v, want 2", s.Parts())
@@ -500,7 +501,7 @@ func TestReplacingTwiceChangesNothing(t *testing.T) {
 		if len(s.DataFiles()) != 2 || len(s.DamagedFiles()) > 0 {
 			t.Fatalf("the data files are %v, and %v are damaged", s.DataFiles(), s.DamagedFiles())
 		}
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		list, _ := lastList(t, d)
 		expectParts(t, list)
 	})
@@ -567,13 +568,13 @@ func numberOf(t testing.TB, path string) (number uint64) {
 func TestDamagedJournalAfterSplit(t *testing.T) {
 	t.Parallel()
 	recovered := func(t *testing.T, d *simulated.Disk) { open(t, d, plain()); d.Restart() }
-	closed := func(t *testing.T, d *simulated.Disk) { check(t, open(t, d, plain()).Close()) }
+	closed := func(t *testing.T, d *simulated.Disk) { check(t, open(t, d, plain()).CloseWithJournal()) }
 	for name, end := range map[string]func(t *testing.T, d *simulated.Disk, s *shelf.Shelf){
 		"killed":                    func(_ *testing.T, d *simulated.Disk, _ *shelf.Shelf) { d.Restart() },
 		"killed, recovered, closed": func(t *testing.T, d *simulated.Disk, _ *shelf.Shelf) { d.Restart(); recovered(t, d); closed(t, d) },
-		"closed":                    func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.Close()) },
+		"closed":                    func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.CloseWithJournal()) },
 		"closed, used, killed": func(t *testing.T, d *simulated.Disk, s *shelf.Shelf) {
-			check(t, s.Close())
+			check(t, s.CloseWithJournal())
 			open(t, d, plain())
 			d.Restart()
 		},
@@ -661,7 +662,7 @@ func TestCleaningKeepsUnreadableDocuments(t *testing.T) {
 			d.Restart()
 			s = open(t, d, settings)
 			expectStates(t, s, want)
-			check(t, s.Close())
+			check(t, s.CloseWithJournal())
 			startJournal(t, d)
 			s = open(t, d, settings)
 			expectStates(t, s, want)
@@ -757,7 +758,7 @@ func TestCleaningKeepsDeletionsAfterDamage(t *testing.T) {
 			t.Fatalf("the files %v were replaced, and there are %v, want one that was cleaned", gone, s.Parts())
 		}
 		expectStates(t, s, want)
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		startJournal(t, d)
 		s = open(t, d, cleaning())
 		expectStates(t, s, want)
@@ -773,7 +774,7 @@ func TestReplacedFollowerHasSecondCopies(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, cleaning())
 	write(t, s, "old", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	s = open(t, d, cleaning())
 	write(t, s, "pear", "superseded")
 	write(t, s, "pear", "newer")
@@ -902,7 +903,7 @@ func TestLeftoverOfClosedCollectionIsRemoved(t *testing.T) {
 		write(t, s, fmt.Sprint(number), "1")
 		want[fmt.Sprint(number)] = "1"
 	}
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "0", Body: []byte("1")})
 	s = open(t, d, plain())
 	expect(t, s, want)
@@ -946,7 +947,7 @@ func TestCutJournalWithoutWritesIsNoNewCollection(t *testing.T) {
 	for name, prepare := range map[string]func(t *testing.T, d *simulated.Disk){
 		"recovered once":  func(t *testing.T, d *simulated.Disk) { open(t, d, plain()) },
 		"recovered twice": func(t *testing.T, d *simulated.Disk) { open(t, d, plain()); d.Restart(); open(t, d, plain()) },
-		"closed":          func(t *testing.T, d *simulated.Disk) { check(t, open(t, d, plain()).Close()) },
+		"closed":          func(t *testing.T, d *simulated.Disk) { check(t, open(t, d, plain()).CloseWithJournal()) },
 	} {
 		for _, ids := range [][]string{idsIn(first, 5), idsIn(second, 5)} {
 			d := newDisk(t)
@@ -957,7 +958,7 @@ func TestCutJournalWithoutWritesIsNoNewCollection(t *testing.T) {
 			if maintain(t, s); len(s.Parts()) != 2 { // One of the files is empty.
 				t.Fatalf("there are the files %v, want 2", s.Parts())
 			}
-			check(t, s.Close())
+			check(t, s.CloseWithJournal())
 			startJournal(t, d)
 			for _, path := range files(t, d, ".data") {
 				if len(d.Content(path)) > record.HeaderSize {
@@ -974,6 +975,158 @@ func TestCutJournalWithoutWritesIsNoNewCollection(t *testing.T) {
 					t.Errorf("%s, cut at %d, the document is %s", name, length, got)
 				}
 			})
+		}
+	}
+}
+
+// Whoever gets a later number must not be confirmed while an earlier write is not on the drive. Journals change meanwhile, and only one of
+// the writers who wait flushes for all.
+func TestConfirmedWriteHasNoGapBefore(t *testing.T) {
+	t.Parallel()
+	const writerCount, writeCount = 16, 30
+	most := 0
+	for seed := range uint64(20) {
+		d := newDisk(t).Clone(rand.New(rand.NewPCG(seed, 9)))
+		var flushes atomic.Int64
+		hook := &flushHook{Disk: d, before: func(path string) error {
+			if strings.HasSuffix(path, journal.Suffix) {
+				flushes.Add(1)
+				time.Sleep(20 * time.Microsecond) // Others come while the drive works.
+			}
+			return nil
+		}}
+		settings := flushing()
+		settings.Limits.Journal = 5000
+		s := open(t, hook, settings)
+		var group sync.WaitGroup
+		var confirmed, journals [writerCount]int
+		d.StopAfter(200 + int(seed)*40)
+		for user := range writerCount {
+			group.Go(func() {
+				for number := range writeCount {
+					if _, err := s.Write(fmt.Sprint(user), []byte(fmt.Sprint(number))); err != nil {
+						if !errors.Is(err, simulated.ErrStopped) {
+							t.Error(err)
+						}
+						return
+					}
+					confirmed[user] = number
+					journals[user] = int(flushes.Load())
+				}
+			})
+		}
+		group.Wait()
+		count := 0
+		for _, number := range confirmed {
+			count += number
+		}
+		most = max(most, count/max(1, int(flushes.Load())))
+		d.FailPower()
+		s = open(t, d, plain())
+		for user, wanted := range confirmed {
+			var got int
+			if document, err := s.Read(fmt.Sprint(user)); err != nil {
+				t.Errorf("seed %d: document %d: %v", seed, user, err)
+			} else if _, err := fmt.Sscan(string(document.Data), &got); err != nil || got < wanted {
+				t.Errorf("seed %d: document %d is %s, and %d was confirmed", seed, user, document.Data, wanted)
+			}
+		}
+	}
+	if most < 2 {
+		t.Errorf("there was a flush for each write, want fewer for %d writers", writerCount)
+	}
+}
+
+// A confirmed write in the new journal must never count without the earlier ones, whenever the power fails.
+func TestNewJournalWaitsForTheOldOne(t *testing.T) {
+	t.Parallel()
+	two := 0
+	for seed := range uint64(30) {
+		eachStop(t, seed, true, func(d *simulated.Disk, operation int, want map[string][]string) {
+			if len(files(t, d, ".journal")) == 2 {
+				two++
+			}
+			s, err := shelf.Open(d, folder, plain())
+			if err != nil {
+				t.Fatalf("seed %d, stopped at operation %d: %v", seed, operation, err)
+			}
+			for id, possible := range want {
+				if got := state(t, s, id); !slices.Contains(possible, got) {
+					t.Fatalf("seed %d, stopped at operation %d: document %s is %s, want one of %q", seed, operation, id, got, possible)
+				}
+			}
+		})
+	}
+	if two == 0 {
+		t.Error("there were never two journals")
+	}
+}
+
+// Nobody knows what a data file has on the drive after a failed flush. It can still be read, and another flush succeeds without writing
+// anything, so the earlier journal must stay until recovery has written everything again.
+func TestFailedFlushOfDataFileKeepsJournal(t *testing.T) {
+	for seed := range uint64(20) {
+		d := newDisk(t).Clone(rand.New(rand.NewPCG(seed, 10)))
+		hook := &flushHook{Disk: d}
+		s, want := twoHalves(t, hook)
+		earlier := files(t, d, ".journal")[0]
+		hook.before = func(path string) error {
+			if strings.HasSuffix(path, ".data") {
+				hook.before = nil
+				d.SetFailures(1)
+			}
+			return nil
+		}
+		if err := s.Maintain(); !errors.Is(err, simulated.ErrFailed) || !errors.Is(err, shelf.ErrUnavailable) {
+			t.Fatalf("Maintain returned %v, want the error of the drive and ErrUnavailable", err)
+		}
+		d.SetFailures(0)
+		for name, change := range map[string]func() error{
+			"Write":    func() error { _, err := s.Write("1", []byte("3")); return err },
+			"Maintain": s.Maintain,
+			"Close":    s.Close,
+		} {
+			if err := change(); !errors.Is(err, shelf.ErrUnavailable) && !errors.Is(err, shelf.ErrClosed) {
+				t.Errorf("%s returned %v, want ErrUnavailable", name, err)
+			}
+		}
+		if d.Content(earlier) == nil {
+			t.Fatal("the earlier journal is gone")
+		}
+		d.FailPower()
+		expectStates(t, open(t, d, plain()), want)
+	}
+}
+
+// A data file is damaged, and nobody notices because it only gets writes. If two new journals start, no journal has the first of these
+// writes any more, so another file must follow the damaged one before.
+func TestWritesForDamagedFileOutliveTheirJournal(t *testing.T) {
+	for _, isLoaded := range []bool{false, true} {
+		d := newDisk(t)
+		s := open(t, d, plain())
+		write(t, s, "old", "1")
+		check(t, s.Close())
+		settings, count := calls(renewing())
+		s = open(t, d, settings)
+		if isLoaded { // Then the documents can be found although the file is damaged.
+			expectStates(t, s, map[string]string{"old": "1"})
+		}
+		damageRecord(t, d, folder+"/0000000001.data", 0)
+		write(t, s, "confirmed", "1")
+		check(t, s.Delete("old"))
+		want := map[string]string{"confirmed": "1", "old": "missing", "other": "unreadable"}
+		for range 2 {
+			before := files(t, d, ".journal")
+			maps.Copy(want, fill(t, s, count))
+			check(t, s.Maintain())
+			if after := files(t, d, ".journal"); len(after) != 1 || slices.Equal(after, before) {
+				t.Fatalf("there are the journals %v, want a new one", after)
+			}
+		}
+		for range 2 {
+			expectStates(t, s, want)
+			d.Restart()
+			s = open(t, d, plain())
 		}
 	}
 }

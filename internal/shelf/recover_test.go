@@ -186,9 +186,9 @@ func TestDamageInConfirmedPartIsAnError(t *testing.T) {
 		prepare func(t *testing.T, d *simulated.Disk, s *shelf.Shelf)
 		want    string
 	}{
-		"closed": {func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.Close()) }, "2"}, // The journal has it.
+		"closed": {func(t *testing.T, _ *simulated.Disk, s *shelf.Shelf) { check(t, s.CloseWithJournal()) }, "2"}, // The journal has it.
 		"with new journal": {func(t *testing.T, d *simulated.Disk, s *shelf.Shelf) {
-			check(t, s.Close())
+			check(t, s.CloseWithJournal())
 			startJournal(t, d)
 		}, "unreadable"},
 	} {
@@ -198,7 +198,7 @@ func TestDamageInConfirmedPartIsAnError(t *testing.T) {
 			write(t, s, "apple", "1")
 			write(t, s, "apple", "2")
 			test.prepare(t, d, s)
-			check(t, open(t, d, plain()).Close())
+			check(t, open(t, d, plain()).CloseWithJournal())
 			damageRecord(t, d, files(t, d, ".data")[0], 1)
 			expectStates(t, open(t, d, plain()), map[string]string{"apple": test.want})
 			d.Restart()
@@ -217,7 +217,7 @@ func TestCutJournalIsNoticed(t *testing.T) {
 		want := map[string]string{}
 		for number := range 20 {
 			if isReopened && number == 10 {
-				check(t, s.Close())
+				check(t, s.CloseWithJournal())
 				s = open(t, d, flushing())
 			}
 			id := fmt.Sprint(number % 7)
@@ -264,7 +264,7 @@ func TestOldWriteInDamagedFileStaysAway(t *testing.T) {
 			d := newDisk(t)
 			s := open(t, d, plain())
 			write(t, s, "apple", "first")
-			check(t, s.Close())
+			check(t, s.CloseWithJournal())
 			s = open(t, d, plain())
 			journalPath, dataPath := files(t, d, ".journal")[0], files(t, d, ".data")[0]
 			write(t, s, "pear", "lost")
@@ -299,7 +299,7 @@ func TestOldWriteInDamagedFileStaysAway(t *testing.T) {
 // One of the two is wrong, and nobody can say which.
 func TestTwoWritesWithOneNumber(t *testing.T) {
 	d := newDisk(t)
-	check(t, open(t, d, plain()).Close())
+	check(t, open(t, d, plain()).CloseWithJournal())
 	before := allFiles(t, d)
 	path := files(t, d, ".data")[0]
 	write(t, open(t, d, plain()), "apple", "1")
@@ -368,7 +368,7 @@ func TestMissingFileKeepsItsNumber(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	// The data file gets a higher number than the journal.
 	path := files(t, d, ".data")[0]
 	header, err := record.DecodeHeader(d.Content(path), encryption.Plain{})
@@ -394,7 +394,7 @@ func TestMissingFileKeepsItsNumber(t *testing.T) {
 func TestReplacementThatIsInTheListAlready(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	for _, old := range files(t, d, "") {
 		d.SetContent(old, nil)
 	}
@@ -412,7 +412,7 @@ func TestReplacementThatIsInTheListAlready(t *testing.T) {
 	check(t, created.Close())
 	s = open(t, d, plain())
 	expect(t, s, map[string]string{"apple": "1", "pear": "1"})
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	if list, _ := lastList(t, d); len(list) != 1 || list[0].Records != 2 {
 		t.Errorf("the list is %+v, want one file with 2 records", list)
 	}
@@ -488,7 +488,7 @@ func TestInterruptedRecoveryKeepsFollower(t *testing.T) {
 			d := diskOf(t, seed)
 			s := open(t, d, flushing())
 			write(t, s, "apple", "1")
-			check(t, s.Close())
+			check(t, s.CloseWithJournal())
 			startJournal(t, d)
 			d.SetContent(files(t, d, ".data")[0], nil)
 			d.StopAfter(operation)
@@ -547,7 +547,7 @@ func TestOldWriteBehindTheEndStaysAway(t *testing.T) {
 // The list says that a write is flushed that the journal should have too. The data file still has it.
 func TestMissingWriteIsInTheFlushedPart(t *testing.T) {
 	d := newDisk(t)
-	check(t, open(t, d, plain()).Close())
+	check(t, open(t, d, plain()).CloseWithJournal())
 	for _, old := range files(t, d, "") {
 		d.SetContent(old, nil)
 	}
@@ -575,7 +575,7 @@ func TestMissingWriteIsInTheFlushedPart(t *testing.T) {
 func withJournals(t *testing.T, journals map[uint64][]uint64) *simulated.Disk {
 	t.Helper()
 	d := newDisk(t)
-	check(t, open(t, d, plain()).Close())
+	check(t, open(t, d, plain()).CloseWithJournal())
 	for _, old := range files(t, d, "") {
 		d.SetContent(old, nil)
 	}
@@ -624,7 +624,7 @@ func TestRecoveryKeepsPartsApart(t *testing.T) {
 	first, second := part.Part{}.Halves()
 	for _, isDamaged := range []bool{false, true} {
 		d := newDisk(t)
-		check(t, open(t, d, plain()).Close())
+		check(t, open(t, d, plain()).CloseWithJournal())
 		for _, old := range files(t, d, "") {
 			d.SetContent(old, nil)
 		}
@@ -656,7 +656,7 @@ func TestRecoveryKeepsPartsApart(t *testing.T) {
 		check(t, created.Close())
 		s := open(t, d, plain())
 		expectStates(t, s, want)
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		list, _ := lastList(t, d)
 		if len(list) != 2 {
 			t.Fatalf("damaged %t: the list is %+v, want two files", isDamaged, list)
@@ -707,7 +707,7 @@ func TestJournalAfterClosedOneCounts(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	records := journalRecords(t, d)
 	closed := records[len(records)-1]
 	list, err := journal.Files(records[len(records)-2])
@@ -726,7 +726,7 @@ func TestFirstWriteRemovesClosingRecord(t *testing.T) {
 		d := newDisk(t)
 		s := open(t, d, plain())
 		write(t, s, "apple", "1")
-		check(t, s.Close())
+		check(t, s.CloseWithJournal())
 		if !onlyJournal(t, d).Closed {
 			t.Fatal("after Close, the journal does not say that the collection was closed")
 		}
@@ -762,7 +762,7 @@ func TestOldJournalOfClosedCollection(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	path := files(t, d, ".journal")[0]
 	old := d.Content(path)
 	write(t, open(t, d, plain()), "apple", "2")
@@ -777,7 +777,7 @@ func TestRecoveryLeavesShortFileAlone(t *testing.T) {
 	s := open(t, d, plain())
 	write(t, s, "apple", "1")
 	write(t, s, "pear", "1")
-	check(t, s.Close())
+	check(t, s.CloseWithJournal())
 	s = open(t, d, plain())
 	write(t, s, "plum", "1")
 	d.Restart()
@@ -871,7 +871,7 @@ func manyFiles(t testing.TB, first uint64, records func(number uint64) []record.
 func filesOf(t testing.TB, parts []part.Part, first uint64, records func(number uint64) []record.Record) (*simulated.Disk, *journal.Journal) {
 	t.Helper()
 	d := newDisk(t)
-	check(t, open(t, d, plain()).Close())
+	check(t, open(t, d, plain()).CloseWithJournal())
 	for _, old := range files(t, d, "") {
 		d.SetContent(old, nil)
 	}

@@ -80,7 +80,8 @@ func (r *recovery) find() (isStarted bool, err error) {
 		if !isStarted {
 			return false, r.checkNeverUsed()
 		}
-		if r.past.flushed <= r.state.last {
+		isMissing := r.past.firstMissing(r.state) <= r.state.last
+		if r.past.flushed <= r.state.last && (isWhole || !isMissing) {
 			return true, nil
 		}
 		// A crash can only take away what was not on the drive.
@@ -114,10 +115,10 @@ func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 			continue
 		}
 		position, isListed := flushed[number]
-		// Before a missing write, the journals have everything that the flushed part of the files has.
+		// Of the other writes, the journals have everything that can be missing.
 		neededFrom := uint64(0)
 		if !isListed || isWhole {
-			position, neededFrom = record.HeaderSize, r.state.last+1
+			position, neededFrom = record.HeaderSize, r.past.firstMissing(r.state)
 		}
 		if from, isRead := r.readFrom[number]; isRead && from <= position {
 			continue
@@ -384,6 +385,7 @@ func (r *recovery) goOn() error {
 		return err
 	}
 	s.next, s.proven = list.Number+1, list.Number
+	s.countJournal(changesIn(s.journal, r.past.between(r.state.start.First-1, r.state.last)))
 	return nil
 }
 

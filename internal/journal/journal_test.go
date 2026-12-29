@@ -346,6 +346,24 @@ func TestEmptySize(t *testing.T) {
 	}
 }
 
+// The earlier writes were on the drive when the journal was created. If they are missing later, something is damaged.
+func TestStartSaysWhatIsFlushed(t *testing.T) {
+	d := newDisk(t)
+	_, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 12})
+	check(t, err)
+	whole := d.Content(path)
+	for _, sector := range []int{-1, 0, 4096} { // Each sector has at most one of the two copies.
+		damaged := bytes.Clone(whole)
+		if sector >= 0 {
+			damaged[sector+len(damaged)-4096-1] ^= 1
+		}
+		d.SetContent(path, damaged)
+		if content := read(t, d, encryption.Plain{}); content.Proven != 11 || content.Start == nil || content.Start.First != 12 {
+			t.Errorf("with the sector at %d damaged, write %d is flushed, and the start is %+v, want 11 and 12", sector, content.Proven, content.Start)
+		}
+	}
+}
+
 // Recovery repeats the start behind everything that it copied and flushed. The copies can end with record.Closed, but the journal is
 // not closed then.
 func TestRepeatedStartSaysWhatIsFlushed(t *testing.T) {

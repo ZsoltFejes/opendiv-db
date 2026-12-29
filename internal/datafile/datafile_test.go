@@ -368,26 +368,123 @@ func TestEachOfReadsOnlyWhatIsWanted(t *testing.T) {
 	}
 }
 
-func TestTryCloseWaitsForNobody(t *testing.T) {
+// A replaced file is deleted while somebody reads it. Nobody else may begin to use it, and the last reader closes it.
+func TestRetireWaitsForNobody(t *testing.T) {
 	d := newDisk(t)
 	file := create(t, d, "db")
 	check(t, file.Append(document(1, "apple", "1"), document(2, "pear", "2")))
+	check(t, file.Flush())
 	visits := 0
 	check(t, file.Each(func(_ record.Stored, err error) error {
-		visits++
-		if closed, err := file.TryClose(); closed || err != nil {
-			t.Errorf("while the file was read, TryClose returned %t, %v", closed, err)
+		if visits++; visits == 1 {
+			check(t, file.Retire())
+			check(t, d.Remove("db/"+datafile.Name(7)))
+			if _, _, err := file.Read("apple"); !errors.Is(err, fs.ErrClosed) {
+				t.Errorf("while the file was read, Read returned %v, want ErrClosed", err)
+			}
+			if file.IsClosed() {
+				t.Error("the file was closed while somebody read it")
+			}
 		}
 		return err
 	}))
-	if closed, err := file.TryClose(); visits != 2 || !closed || err != nil {
-		t.Errorf("after %d visits, TryClose returned %t, %v, want that it is closed", visits, closed, err)
+	if visits != 2 || !file.IsClosed() || file.IsOpen() {
+		t.Errorf("after %d visits, the file is closed: %t, want 2 and true", visits, file.IsClosed())
 	}
-	if _, _, err := file.Read("apple"); !errors.Is(err, fs.ErrClosed) || file.IsOpen() {
+	check(t, file.Retire())
+	if _, _, err := file.Read("apple"); !errors.Is(err, fs.ErrClosed) {
 		t.Errorf("Read returned %v, want ErrClosed", err)
 	}
-	if closed, err := file.TryClose(); !closed || err != nil {
-		t.Errorf("the second time, TryClose returned %t, %v", closed, err)
+}
+
+// openHook calls a function before and after a file is opened.
+type openHook struct {
+	disk.Disk
+	before, after func()
+	open          int
+}
+
+type openFile struct {
+	disk.File
+	hook *openHook
+}
+
+func (h *openHook) Open(path string) (disk.File, error) {
+	if h.before != nil {
+		h.before()
+	}
+	file, err := h.Disk.Open(path)
+	if h.after != nil {
+		h.after()
+	}
+	if err != nil {
+		return nil, err
+	}
+	h.open++
+	return openFile{file, h}, nil
+}
+
+func (f openFile) Close() error {
+	f.hook.open--
+	return f.File.Close()
+}
+
+// A reader has found the file and is about to open it when others replace and delete it. That must not look like damage, and the file must
+// not stay open.
+func TestRetireWhileOpening(t *testing.T) {
+	for name, isBefore := range map[string]bool{"before": true, "after": false} {
+		d := newDisk(t)
+		created := create(t, d, "db")
+		check(t, created.Append(document(1, "apple", "1")))
+		hook := &openHook{Disk: d}
+		file, err := datafile.Open(hook, "db", created.Header(), created.Extent(), false, encryption.Plain{})
+		check(t, err)
+		replace := func() {
+			check(t, file.Retire())
+			check(t, d.Remove("db/"+datafile.Name(7)))
+		}
+		if isBefore {
+			hook.before = replace
+		} else {
+			hook.after = replace
+		}
+		if _, _, err := file.Read("apple"); !errors.Is(err, fs.ErrClosed) || errors.Is(err, record.ErrDamaged) {
+			t.Errorf("deleted %s the file was opened, Read returned %v, want ErrClosed", name, err)
+		}
+		if hook.open != 0 {
+			t.Errorf("deleted %s the file was opened, %d files are still open", name, hook.open)
+		}
+	}
+}
+
+// Whoever has the index in memory does not notice that the file was damaged since then.
+func TestVerifyReadsTheFile(t *testing.T) {
+	for _, isLoaded := range []bool{false, true} {
+		d := newDisk(t)
+		file := create(t, d, "db")
+		check(t, file.Append(document(1, "apple", "1"), document(2, "pear", "2")))
+		if !isLoaded {
+			file.Drop()
+		}
+		check(t, file.Verify())
+		if _, loaded := file.Usage(); loaded != isLoaded {
+			t.Errorf("after Verify, the index is in memory: %t, want %t", loaded, isLoaded)
+		}
+		path := "db/" + datafile.Name(7)
+		content := d.Content(path)
+		for _, place := range []int{record.HeaderSize, record.HeaderSize + record.FrameSize, len(content) - 1} {
+			changed := bytes.Clone(content)
+			changed[place] ^= 1
+			d.SetContent(path, changed)
+			isBody := place == len(content)-1
+			if err := file.Verify(); isBody != (err == nil) || !isBody && !errors.Is(err, record.ErrDamaged) {
+				t.Errorf("with byte %d changed, Verify returned %v", place, err)
+			}
+		}
+		d.SetContent(path, content[:len(content)-1])
+		if err := file.Verify(); !errors.Is(err, record.ErrDamaged) {
+			t.Errorf("without the last byte, Verify returned %v, want ErrDamaged", err)
+		}
 	}
 }
 
