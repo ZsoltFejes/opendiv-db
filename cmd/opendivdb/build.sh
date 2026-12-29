@@ -7,9 +7,10 @@
 # others are built from a checkout without changes. To check the files: shasum -a 256 -c checksums.txt, or sha256sum -c checksums.txt
 set -euo pipefail
 export LC_ALL=C
-# The settings of whoever builds must not change the programs. An empty GOFLAGS would not replace one from "go env -w", so it has
-# an option that is used anyway.
-export CGO_ENABLED=0 GOFLAGS=-trimpath GOAMD64=v1 GOARM64=v8.0
+# The settings of whoever builds must not change the programs. GOENV=off ignores those from "go env -w", also a GOPROXY, which has
+# to be in the environment then.
+export GOENV=off CGO_ENABLED=0 GOFLAGS= GOAMD64=v1 GOARM64=v8.0 GOFIPS140=off
+unset GOEXPERIMENT
 
 fail() {
 	echo "build.sh: $1" >&2

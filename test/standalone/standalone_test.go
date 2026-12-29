@@ -40,7 +40,8 @@ const (
 )
 
 var (
-	// run is in the name of everything that these tests create in Docker, and label is on all of it except for the image.
+	// run is in the name of everything that these tests create in Docker, and label is on all of it. The exceptions are the image,
+	// which has no label, and volumes that Docker creates for a container without one, which have neither.
 	run   = "opendivdb-standalone-" + strings.ToLower(rand.Text()[:10])
 	label = "opendivdb-test=" + run
 )
