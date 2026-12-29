@@ -39,7 +39,7 @@ func backup(ctx context.Context, options backupOptions, log *slog.Logger) error 
 	}
 	opened, err := replication.OpenBackup(options.database(), options.mainAddress, options.key())
 	if err != nil {
-		return backupProblem(err)
+		return copyingProblem("the backup", err)
 	}
 
 	ended := make(chan struct{})
@@ -62,14 +62,15 @@ func backup(ctx context.Context, options backupOptions, log *slog.Logger) error 
 	return nil
 }
 
-// backupProblem explains an error of replication.OpenBackup. What does not come from the folder is a problem of the key.
-func backupProblem(err error) error {
+// copyingProblem explains an error of replication.OpenBackup or replication.NewServer. What does not come from the folder is a
+// problem of the key, which part needs.
+func copyingProblem(part string, err error) error {
 	_, isFromDisk := errors.AsType[*fs.PathError](err)
-	for _, ofFolder := range []error{opendivdb.ErrWrongKey, opendivdb.ErrNotReplica, opendivdb.ErrIdentity} {
+	for _, ofFolder := range []error{opendivdb.ErrWrongKey, opendivdb.ErrReplica, opendivdb.ErrNotReplica, opendivdb.ErrIdentity} {
 		isFromDisk = isFromDisk || errors.Is(err, ofFolder)
 	}
 	if isFromDisk {
 		return folderProblem(err)
 	}
-	return fmt.Errorf("the backup, with the key from %s: %w", backupKeySource.origin(), err)
+	return fmt.Errorf("%s, with the key from %s: %w", part, backupKeySource.origin(), err)
 }

@@ -93,14 +93,16 @@ func (q *Query) subscribe(ctx context.Context) (*Subscription, error) {
 // returned last, and skip results that were replaced in the meantime. A result differs if a document was added, removed
 // or written again, or if the same documents are in another order.
 //
-// Next returns the error of ctx when ctx ends, opendivdb.ErrSubscriptionClosed after Unsubscribe, and ErrClosed after
-// Database.Close. If the query fails, Next returns that error, and the next call waits for another change.
+// An error that is opendivdb.ErrSubscriptionClosed means that the subscription is over, and all later calls return the same. That
+// is so after Unsubscribe, after Database.Close, when the error is ErrClosed too, and if trying again cannot help, for example
+// because the password or the certificate is refused. The error is also the reason then, such as ErrWrongPassword.
+//
+// After every other error, the subscription goes on. Next returns the error of ctx when ctx ends. If the query fails, Next
+// returns that error, and the next call waits for another change.
 //
 // While the server cannot be reached, Next waits without a sign. If the server answers but refuses the subscription for about a
 // minute, for example with ErrTooManySubscriptions, Next returns the reason once. The last result can be outdated then. The
 // subscription goes on trying, and the next call returns the current result as soon as there is one, also if it did not change.
-// If trying again cannot help, for example after ErrWrongPassword or because the certificate is not trusted any more, this and
-// all later calls return the reason.
 func (s *Subscription) Next(ctx context.Context) ([]opendivdb.Document, error) {
 	select {
 	case s.turn <- struct{}{}:
@@ -137,9 +139,14 @@ func (s *Subscription) ended(ctx context.Context) error {
 	case s.unsubscribed.Load():
 		return opendivdb.ErrSubscriptionClosed
 	case s.database.opened.Err() != nil:
-		return ErrClosed
+		return isOver(ErrClosed)
 	}
-	return context.Cause(s.active)
+	return isOver(context.Cause(s.active))
+}
+
+// isOver adds to the reason that the subscription is over, so that a program can tell it from errors that can go away.
+func isOver(reason error) error {
+	return fmt.Errorf("%w: %w", reason, opendivdb.ErrSubscriptionClosed)
 }
 
 // Unsubscribe ends the subscription and every waiting call of Next. It can be called more than once. The server learns about it

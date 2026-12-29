@@ -132,6 +132,27 @@ func TestPromoteWrongFolder(t *testing.T) {
 	promote(ordinary, "not the folder of a backup")
 }
 
+// The identity file belongs to the folder, so its error must not lead to the key of the backup.
+func TestDamagedIdentityFile(t *testing.T) {
+	needSignals(t)
+	t.Parallel()
+	main := newSystem(t, mainSettings)
+	serving := main.serve()
+	other := followed(t, serving)
+	copying := other.start("backup")
+	copying.waitFor("up to date for the first time")
+	copying.stop()
+	serving.stop()
+	for command, damaged := range map[string]*system{"serve": main, "backup": other} {
+		writeFile(t, "damaged", damaged.data(), ".opendivdb-identity")
+		started := damaged.start(command)
+		started.expectEnd(1)
+		started.waitFor("opendivdb: ", "database.path", ".opendivdb-identity", opendivdb.ErrIdentity.Error())
+		started.expectNone("backup.key_file")
+		started.expectNone(damaged.data())
+	}
+}
+
 // allFiles returns the paths and the content of all files below a folder.
 func allFiles(t testing.TB, folder string) map[string]string {
 	t.Helper()

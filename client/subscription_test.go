@@ -289,6 +289,76 @@ func TestRefusedCertificateEndsSubscription(t *testing.T) {
 	})
 }
 
+// A program can only end its loop or call Next again if the error says whether the subscription is over.
+func TestErrorsSayWhetherTheSubscriptionIsOver(t *testing.T) {
+	restart := func(t *testing.T, running *setup) {
+		running.stop()
+		running.serve(t, running.database)
+	}
+	unchanged := func(ctx context.Context) context.Context { return ctx }
+	for name, test := range map[string]struct {
+		change  func(t *testing.T, running *setup, database *Database, subscription *Subscription)
+		context func(ctx context.Context) context.Context
+		isOver  bool
+		reason  error // nil if there is no error of its own for it
+		text    string
+	}{
+		"password refused": {func(t *testing.T, running *setup, _ *Database, _ *Subscription) {
+			running.serverConfig.Password = "another password for the server"
+			restart(t, running)
+		}, unchanged, true, ErrWrongPassword, "subscription to Fruits: wrong password: subscription is closed"},
+		"certificate refused": {func(t *testing.T, running *setup, _ *Database, _ *Subscription) {
+			running.certificate, _ = testnetwork.Certificate(t, "db.example")
+			restart(t, running)
+		}, unchanged, true, nil, "subscription to Fruits: tls: failed to verify certificate"},
+		"Close": {func(_ *testing.T, _ *setup, database *Database, _ *Subscription) {
+			database.Close()
+		}, unchanged, true, ErrClosed, "connection to the database is closed"},
+		"Unsubscribe": {func(_ *testing.T, _ *setup, _ *Database, subscription *Subscription) {
+			subscription.Unsubscribe()
+		}, unchanged, true, nil, "subscription is closed"},
+		"query fails": {func(t *testing.T, running *setup, _ *Database, _ *Subscription) {
+			running.write(t, "apple", map[string]string{"N": "text"})
+		}, unchanged, false, opendivdb.ErrInvalidFilter, "subscription to Fruits: invalid filter"},
+		"too many subscriptions": {func(t *testing.T, running *setup, _ *Database, _ *Subscription) {
+			others := running.open(t)
+			running.stop()
+			running.serve(t, running.database)
+			subscribe(t, others.Collection("Fruits"))
+		}, unchanged, false, ErrTooManySubscriptions, "subscription to Fruits: too many subscriptions"},
+		"context has ended": {func(*testing.T, *setup, *Database, *Subscription) {}, func(ctx context.Context) context.Context {
+			ended, cancel := context.WithCancel(ctx)
+			cancel()
+			return ended
+		}, false, context.Canceled, "context canceled"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				running := newSetup(t)
+				running.serverConfig.MaxSubscriptions = 1
+				running.start(t)
+				database := running.connect(t)
+				subscription := subscribe(t, database.Collection("Fruits").Where("N", opendivdb.Greater, 1))
+				expectNext(t, subscription, "")
+				test.change(t, running, database, subscription)
+				_, err := subscription.Next(test.context(t.Context()))
+				if err == nil || !strings.HasPrefix(err.Error(), test.text) || test.reason != nil && !errors.Is(err, test.reason) {
+					t.Fatalf("Next returned %v, want %q", err, test.text)
+				}
+				if errors.Is(err, opendivdb.ErrSubscriptionClosed) != test.isOver {
+					t.Errorf("%v: matches ErrSubscriptionClosed: %t, want %t", err, !test.isOver, test.isOver)
+				}
+				if !test.isOver {
+					return
+				}
+				if _, again := subscription.Next(t.Context()); again == nil || again.Error() != err.Error() {
+					t.Errorf("the next call returned %v, want %v again", again, err)
+				}
+			})
+		})
+	}
+}
+
 func TestTooManySubscriptions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		running := newSetup(t)

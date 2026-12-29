@@ -32,6 +32,7 @@ var (
 	// ErrIdentity reports that the identity file of a folder is missing, damaged or from another database. It says which
 	// database the folder belongs to, for example after a volume was disconnected.
 	ErrIdentity = errors.New("folder cannot be identified")
-	// ErrSubscriptionClosed reports that Subscription.Unsubscribe or Changes.Stop was called.
+	// ErrSubscriptionClosed reports that Subscription.Unsubscribe or Changes.Stop was called. In the package client, it
+	// reports every end of a subscription, together with the reason.
 	ErrSubscriptionClosed = errors.New("subscription is closed")
 )

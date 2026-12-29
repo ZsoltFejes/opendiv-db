@@ -83,6 +83,8 @@ func folderProblem(err error) error {
 		return fmt.Errorf(folder+`belongs to a backup. If this system should take over, stop the backup and use "opendivdb promote" first: %w`, opendivdb.ErrReplica)
 	case errors.Is(err, opendivdb.ErrNotReplica):
 		return fmt.Errorf(folder+"cannot be used for a backup. It must be empty, or have been used for a backup before: %w", opendivdb.ErrNotReplica)
+	case errors.Is(err, opendivdb.ErrIdentity):
+		return fmt.Errorf(folder+"cannot be used, because its file .opendivdb-identity is damaged or from another version of the program: %w", opendivdb.ErrIdentity)
 	}
 	return fmt.Errorf(folder+"cannot be used: %w", withoutPath(err))
 }

@@ -83,7 +83,7 @@ func openServers(ctx context.Context, options serveOptions, log *slog.Logger) (s
 	}
 	if options.backupAddress != "" {
 		if opened.backups, err = replication.NewServer(database, options.backupKey()); err != nil {
-			return opened, fmt.Errorf("the server for backups, with the key from %s: %w", backupKeySource.origin(), err)
+			return opened, copyingProblem("the server for backups", err)
 		}
 	}
 	if opened.clientListener, err = listen(ctx, "address", options.address); err != nil {
