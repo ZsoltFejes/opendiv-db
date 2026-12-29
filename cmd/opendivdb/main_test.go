@@ -1,0 +1,88 @@
+package main
+
+import (
+	"io"
+	"strings"
+	"testing"
+)
+
+func TestVersion(t *testing.T) {
+	var output strings.Builder
+	if err := run([]string{"version"}, &output); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "development\n" {
+		t.Errorf("version printed %q", output.String())
+	}
+}
+
+func TestWrongCommand(t *testing.T) {
+	for _, arguments := range [][]string{nil, {"start"}, {"version", "now"}} {
+		var output strings.Builder
+		err := run(arguments, &output)
+		if err == nil || !strings.Contains(err.Error(), "opendivdb version") {
+			t.Errorf("%q returned %v, which does not say what the commands are", arguments, err)
+		}
+		if output.Len() > 0 {
+			t.Errorf("%q printed %q", arguments, output.String())
+		}
+	}
+}
+
+func TestUsage(t *testing.T) {
+	for _, arguments := range [][]string{{"help"}, {"--help"}, {"-h"}, {"serve", "--help"}, {"backup", "-h"}, {"promote", "--config", "x", "-help"}} {
+		var output strings.Builder
+		if err := run(arguments, &output); err != nil {
+			t.Errorf("%q returned %v", arguments, err)
+		}
+		for _, command := range []string{"serve", "backup", "promote", "version"} {
+			if !strings.Contains(output.String(), "opendivdb "+command) {
+				t.Errorf("%q does not explain %s: %s", arguments, command, output.String())
+			}
+		}
+	}
+}
+
+func TestWrongArguments(t *testing.T) {
+	const secret = "hunter2"
+	for _, wrong := range []struct {
+		arguments []string
+		wanted    string
+	}{
+		{nil, "command"},
+		{[]string{secret}, "command"},
+		{[]string{"serve"}, "--config"},
+		{[]string{"backup"}, "--config"},
+		{[]string{"promote", "--config"}, "--config"},
+		{[]string{"serve", "--config", ""}, "--config"},
+		{[]string{"serve", "--config", "a.yml", secret}, "--config"},
+		{[]string{"serve", secret}, "--config"},
+		{[]string{"serve", "--config", "a.yml", "--password", secret}, "--config"},
+		{[]string{"serve", "--=" + secret}, "--config"},
+		{[]string{"version", "--config", "a.yml"}, "version"},
+	} {
+		var output strings.Builder
+		err := run(wrong.arguments, &output)
+		checkError(t, err, wrong.wanted, "opendivdb serve ")
+		checkNotShown(t, err, secret)
+		if output.Len() > 0 {
+			t.Errorf("%q printed %q", wrong.arguments, output.String())
+		}
+	}
+	for _, command := range []string{"serve", "backup", "promote"} {
+		checkError(t, run([]string{command, "--config", "missing.yml"}, io.Discard), "missing.yml")
+	}
+}
+
+func TestExitCodes(t *testing.T) {
+	t.Parallel()
+	version := start(t, "version")
+	version.expectEnd(0)
+	if version.String() != testVersion+"\n" {
+		t.Errorf("version printed %q", version)
+	}
+	start(t, "serve", "--help").expectEnd(0)
+	wrong := start(t, "serve")
+	wrong.expectEnd(1)
+	wrong.waitFor("opendivdb: ", "--config")
+}

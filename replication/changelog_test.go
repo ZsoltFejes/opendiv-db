@@ -104,3 +104,61 @@ func TestChangeLogStaysSmall(t *testing.T) {
 		t.Errorf("the log has %d changes and %d places, want 100", changes.changes.Len(), len(changes.places))
 	}
 }
+
+// While somebody waits for a backup, a document that changes again must not move away from the numbers that the backup still
+// has to reach, or the backup could reach them without it.
+func TestChangeLogHolds(t *testing.T) {
+	changes := newChangeLog(10)
+	expect := func(when string, want ...string) {
+		t.Helper()
+		found, _, _ := changes.after(0, 10)
+		var got []string
+		for _, change := range found {
+			text := strconv.FormatUint(change.number, 10) + " " + change.ID
+			if change.Deleted {
+				text += " deleted"
+			}
+			got = append(got, text)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s, the log has %q, want %q", when, got, want)
+		}
+	}
+	changes.add(fruits("apple", "pear"))
+	first, releaseFirst := changes.hold()
+	changes.add(fruits("cherry", "apple"))
+	second, releaseSecond := changes.hold()
+	if first != 2 || second != 4 {
+		t.Errorf("hold returned %d and %d, want 2 and 4", first, second)
+	}
+	deletedApple := fruits("apple")
+	deletedApple[0].Deleted = true
+	changes.add(deletedApple)
+	expect("while two wait", "1 apple deleted", "2 pear", "3 cherry", "4 apple deleted", "5 apple deleted")
+	changes.add(fruits("plum"))
+	changes.add(fruits("plum"))
+	expect("after a change that nobody waits for", "1 apple deleted", "2 pear", "3 cherry", "4 apple deleted", "5 apple deleted", "7 plum")
+	releaseFirst()
+	expect("while one waits", "1 apple deleted", "2 pear", "3 cherry", "4 apple deleted", "5 apple deleted", "7 plum")
+	releaseSecond()
+	expect("when nobody waits any more", "2 pear", "3 cherry", "5 apple deleted", "7 plum")
+	changes.add(fruits("pear"))
+	expect("after another change", "3 cherry", "5 apple deleted", "7 plum", "8 pear")
+}
+
+func TestChangeLogForgetsWhatItHolds(t *testing.T) {
+	changes := newChangeLog(3)
+	changes.add(fruits("apple", "pear"))
+	_, release := changes.hold()
+	for range 5 {
+		changes.add(fruits("apple", "pear"))
+	}
+	if changes.changes.Len() != 3 || len(changes.places) != 2 {
+		t.Errorf("the log has %d changes and %d places, want 3 and 2", changes.changes.Len(), len(changes.places))
+	}
+	release()
+	found, _, known := changes.after(10, 10)
+	if !known || len(found) != 2 {
+		t.Errorf("after(10) returned %v, known %t, want both fruits", found, known)
+	}
+}

@@ -36,7 +36,7 @@ func newSubscription(query *Query) (*Subscription, error) {
 
 // Next returns the current result of the query on the first call. Later calls wait until the result differs from the one
 // returned last, and skip results that were replaced in the meantime. A result differs if a document was added, removed
-// or written again.
+// or written again, or if the same documents are in another order.
 //
 // Next returns the error of ctx when ctx ends, and ErrSubscriptionClosed after Unsubscribe. If the query fails, Next
 // returns that error, and the next call waits for another change.
@@ -108,7 +108,7 @@ func (s *Subscription) Unsubscribe() {
 }
 
 func sameVersion(first, second Document) bool {
-	return first.ID == second.ID && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
+	return first.Collection == second.Collection && first.ID == second.ID && first.UpdatedAt.Equal(second.UpdatedAt) && bytes.Equal(first.Data, second.Data)
 }
 
 // cloneDocuments never returns nil.

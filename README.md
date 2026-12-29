@@ -1,14 +1,23 @@
 # opendiv-db
 
-A document database for use inside one Go program. A collection is a folder, and a document is one JSON file in it. Documents can be encrypted.
+A document database in Go. A collection is a folder, and a document is one JSON file in it. Documents can be encrypted.
+
+There are two ways to use it:
+
+- **As a package inside one Go program.** Nothing else has to run. This page describes it.
+- **As a server for several programs**, which can run on other computers. The program `opendivdb` has the database, and Go programs use it with an SDK that has the same methods. See [opendiv-db as a server](docs/server.md).
+
+Start with the package if only one program needs the data. The files are the same, so the server can take over the folder later. Decide before the first document whether they should be encrypted: a key cannot be added later, so a folder without encryption stays like that on the server too.
 
 ```
 go get github.com/ZsoltFejes/opendiv-db/v3
 ```
 
-It needs Go 1.26 or newer.
+It needs Go 1.26 or newer. No release contains the server and the SDK. [First steps](docs/server.md#first-steps) says how to use them from a checkout.
 
 ## Usage
+
+With the package:
 
 ```go
 database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
@@ -29,6 +38,20 @@ all, err := fruits.Documents()
 err = fruits.Delete("apple")
 ```
 
+With the SDK, only the first lines differ, and each method that uses the network takes a context:
+
+```go
+database, err := client.Connect(ctx, client.Config{Address: "db.example:7500", Password: password, CAFile: "server.crt"})
+if err != nil {
+	return err
+}
+defer database.Close()
+fruits := database.Collection("Fruits")
+added, err := fruits.Add(ctx, Fruit{Name: "Pear", Count: 1})
+```
+
+The rest of this page is about the package. What it says about documents, filters, sorting and subscriptions is also true for the SDK.
+
 - Everything can be used from several goroutines at once.
 - Only one `Database` may use a folder at a time, and nothing else should change the files while it is open: documents in memory would not match them.
 - The program needs permission to list the folder and to create files in it. `Open` tries both and returns an error if one is missing.
@@ -36,7 +59,7 @@ err = fruits.Delete("apple")
 - Collection names and document IDs become file names. They cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The document ID `.opendivdb`, the collection name `lost+found` and collection names that start with `.opendivdb-` are reserved. Whether `Apple` and `apple` are the same document depends on the disk; on most Macs they are.
 - `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
 - A program that stops during a write leaves the old document intact. A power failure can damage the documents written last, unless `FlushWrites` is on. With or without it, the last writes and deletes before a power failure can be missing.
-- Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrUnavailable`, `ErrSubscriptionClosed`, and for backups `ErrReplica`, `ErrNotReplica`, `ErrReadOnly` and `ErrIdentity`.
+- Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrChanged`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrUnavailable`, `ErrSubscriptionClosed`, and for backups `ErrReplica`, `ErrNotReplica`, `ErrReadOnly` and `ErrIdentity`.
 
 ## Filters
 
@@ -54,6 +77,62 @@ documents, err := fruits.Where("Count", ">", 2).Documents()
 A filter looks at one field at the top level of the document. Documents without the field, or with `null` in it, never match, not even with `!=`. An integer in the filter is compared exactly, even if it is too large for a `float64`. With a float in the filter, both numbers are compared as `float64`. If a document has another type in the field, the query returns `ErrInvalidFilter`.
 
 Every query reads all documents of the collection.
+
+## Sorting, limit and paging
+
+```go
+latest := messages.OrderBy("SentAt", opendivdb.Descending).Limit(50)
+documents, err := latest.Documents()
+if err != nil {
+	return err
+}
+if len(documents) > 0 {
+	older, err := latest.After(documents[len(documents)-1]).Documents() // the 50 before them
+	if err != nil {
+		return err
+	}
+	documents = append(documents, older...)
+}
+```
+
+- `OrderBy` and `Limit` can also follow a filter: `messages.Where("Author", "==", "Anna").OrderBy("SentAt", opendivdb.Ascending)`. The order of the calls does not matter: documents are filtered, then sorted, then `After` and the limit apply. If a method is called twice, the last call counts.
+- Only fields at the top level can be sorted by. Documents without the field, or with `null` in it, are left out.
+- Numbers are sorted exactly up to about 150 digits. `false` comes before `true`. Texts are sorted by their bytes, so `Z` comes before `a`. If all texts in the field are times in RFC 3339 format, as Go writes a `time.Time`, they are sorted by time.
+- Documents with the same value are sorted by ID, always ascending.
+- If the field has different types, or an object or a list, the query returns `ErrInvalidFilter`. So does a limit below 1.
+- `After` needs `OrderBy`. It continues behind a document of an earlier result, also if that was changed or deleted since. Don't use a filter by time for paging: it skips or repeats messages with the same time.
+- A limit makes the result smaller, but the query still reads the whole collection.
+
+## Saving only if nothing changed
+
+`Write` replaces whatever is there. If several goroutines or programs change the same document, use `WriteIfUnchanged`. It saves only if the document is still the version that you have read, and returns `ErrChanged` otherwise:
+
+```go
+func addMember(groups *opendivdb.Collection, id, name string) error {
+	for {
+		var group Group
+		document, err := groups.Document(id)
+		if err == nil {
+			err = document.DataTo(&group)
+		}
+		if err != nil && !errors.Is(err, opendivdb.ErrNotFound) {
+			return err
+		}
+		group.Members = append(group.Members, name)
+		_, err = groups.WriteIfUnchanged(id, document, group)
+		if !errors.Is(err, opendivdb.ErrChanged) {
+			return err
+		}
+		// Somebody was faster. Read the document again and repeat.
+	}
+}
+```
+
+- An empty `opendivdb.Document{}` means that the document must not exist yet. `Document` returns one together with `ErrNotFound`, so the function above also creates the group. Of two that create the same document at once, only one succeeds.
+- A document that was deleted since is a change too.
+- With the SDK, the collection is a `*client.Collection`, and `Document` and `WriteIfUnchanged` take a context first. The server compares the versions, so this also works between programs.
+- It always compares with the file and not with the memory, so it costs a little more than `Write`.
+- If two names lead to the same file, for example because one collection is a link to another, a change through the other name at the same moment can go unnoticed.
 
 ## Subscriptions
 
@@ -73,6 +152,8 @@ for {
 ```
 
 The first call of `Next` returns the current result. Later calls wait until the result changes. A slow reader gets the latest result, not every one in between.
+
+Each change of a collection runs the query of each of its subscriptions again, so use few subscriptions to large collections.
 
 ## Configuration
 
@@ -115,7 +196,7 @@ Databases written by versions 1 and 2 can be opened with the same key and salt. 
 
 ## Live backup
 
-The package `replication` keeps a copy of a database in a second program, best on another machine. Usually a change arrives there within a fraction of a second. It is a copy of the current documents, not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. To go back in time, make snapshots of the backup's folder as well.
+The package `replication` keeps a copy of a database in a second program, best on another machine. The program `opendivdb` has it built in, see [Live backup](docs/server.md#live-backup) there. Usually a change arrives there within a fraction of a second. It is a copy of the current documents, not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. To go back in time, make snapshots of the backup's folder as well.
 
 The program with the main copy uses its database as before and also runs a `Server`:
 
@@ -126,6 +207,8 @@ if err != nil {
 }
 err = server.ListenAndServe(ctx, ":7400") // until ctx ends
 ```
+
+`Serve` does the same with a `net.Listener` that you have opened yourself.
 
 The other program runs a `Backup`. Its folder must be new, or have been used for a backup before:
 
@@ -160,18 +243,18 @@ If a comparison finds that documents are missing on the main copy, it looks at e
 
 It still copies new and changed documents of this collection, and follows all others. From then on, comparisons delete nothing in this collection, also after a restart, until you decide what happens next:
 
-- **They were lost:** Stop the program with the main copy, copy the files from the collection's folder in the backup to the main copy, and start it again. This works if both use the same `EncryptionKey` and `Salt`.
-- **They were deleted on purpose:** Stop the backup, delete the collection's folder there, and start it again.
+- **They were lost:** Stop both programs, copy the files that are missing from the collection's folder in the backup to the main copy, without replacing any (`cp -Rnp`), and start both again. This works if both use the same `EncryptionKey` and `Salt`.
+- **They were deleted on purpose:** Stop the backup, move the collection's folder out of its folder, and start it again. Delete it when you are sure.
 
-Smaller losses are followed like any deletion.
+**Smaller losses are followed like any deletion.** So if the main copy may have lost something, for example in a power failure, stop the backup and copy its folder before the main copy runs again. [After a power failure](docs/server.md#after-a-power-failure) describes how to go on.
 
-If a single document is damaged on the main copy, the backup reports it and keeps its good version. Read it from `backup.Database()` and write it on the main copy again.
+If a single document is damaged on the main copy, the backup reports it and keeps its good version. Read it from `backup.Database()` and write it on the main copy again. Do not delete the damaged file: the backup would follow that and delete its good version too.
 
 ### When the main copy is another one
 
-`Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. Then either follow the main copy as it is, by starting the backup with an empty folder, or make the backup the main copy.
+`Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. If the main copy has the wrong folder, correct that and start both programs again. If the backup has the better documents, make it the main copy. Only if the main copy is right, move the folder of the backup away and start the backup with an empty one. Keep the old folder until you have checked the documents.
 
-If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. On the main copy, delete the file, which makes it a different database. In both cases, start the backup with an empty folder then.
+If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. On the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then.
 
 ### Making the backup the main copy
 
@@ -183,7 +266,17 @@ if err := opendivdb.Promote("backup"); err != nil {
 }
 ```
 
-After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more.
+After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more. As soon as something was written to the promoted database, the old one is out of date: move its folder away and use it only to look for documents.
+
+If you change over on purpose, nothing has to be lost. In the program with the main copy, stop everything that writes, and call `WaitForBackup` before you end `ListenAndServe` or `Serve`:
+
+```go
+if err := server.WaitForBackup(ctx); err != nil {
+	return err // Nobody confirmed that the backup has everything.
+}
+```
+
+It returns nil when a connected backup has stored every change made so far, and an error at the latest when `ctx` ends. Only a backup that has compared all documents since the server was started counts, so check first that `UpToDate` in its `Status` is recent and that `NotCopiedCount` is 0, because documents that could not be copied do not keep `WaitForBackup` from returning nil. If there are several backups, stop all except the one that takes over before you call `WaitForBackup`. One that has everything is enough, and `WaitForBackup` does not say which one it is. `UpToDate` does not show it either, because it can be later than a change that the backup does not have yet. If a backup did not end by itself but its network was cut, wait two minutes until the server has noticed that.
 
 ### Containers and Kubernetes
 
@@ -194,13 +287,13 @@ After that, `Open` opens it like any database, and it can have a backup itself. 
 
 ### Limits
 
-- The last changes before the main copy breaks can be missing in the backup.
-- Documents that the main copy loses in a power failure are removed from the backup too. With `FlushWrites`, these are at most the very last ones.
+- The last changes before the main copy breaks can be missing in the backup. `WaitForBackup` prevents that only for a planned end.
+- Documents that the main copy loses in a power failure are removed from the backup too. With `FlushWrites`, these are at most the very last ones. To keep them, copy the folder of the backup before the main copy runs again.
 - If a single collection of the main copy is restored to an earlier state, the backup follows it.
 - If the disk of the backup ignores letter case and that of the main copy does not, only one of `Apple` and `apple` can be copied. The other is reported.
 - If the disk of the main copy ignores letter case and a program deletes or replaces `apple` under the name `APPLE`, the backup notices that only with the next comparison.
 - Use IDs that are valid UTF-8. Other bytes are replaced in the document, so the backup notices deletions only with the next comparison, and it can have only one of two IDs that differ in nothing else.
-- The server accepts 100 connections at a time, so that strangers cannot use up the files that the main program may open. They can still keep backups from connecting, so do not offer the port to the internet.
+- Backups can have 100 connections together, and strangers who have not proven that they have the key another 100, so that they cannot use up the files that the main program may open. If more strangers come, the oldest has to leave, so it takes very many at once to keep a backup out. `Server.Refused` returns how many connections were closed because of this or without the key. Do not offer the port to the internet nevertheless.
 - The main copy has a file `.opendivdb-identity` in its folder, by which the backup recognises it. Without the file, it is a different database.
 - The server needs to write a little to the drive before it sends documents, so a full drive can also stop the copying.
 - On Windows, a power failure just after the first backup connected can lead to `ErrSafetyStop` although nothing is wrong.
@@ -213,6 +306,12 @@ go test -race ./...
 go test -run '^$' -bench . -benchmem ./...
 ```
 
+The tests that need Docker are in `test/docker` and `test/standalone`:
+
+```
+go test -tags docker -count 1 -timeout 30m ./test/...
+```
+
 ## TODO
 
 - Document version control
@@ -223,3 +322,10 @@ go test -run '^$' -bench . -benchmem ./...
         - Use tags for access
 - Add REST functions
     - Make sure permissions is enforced
+- Change single fields of a document without replacing the rest
+    - Set or remove a field, for example `Name`
+    - Add values to a list or remove them, for example in `Members`
+    - Two programs that change the same document at the same time must not undo each other's change
+- Change the encryption of an existing database before it is opened
+    - Encrypt a database that is not encrypted
+    - Replace the encryption key by a new one

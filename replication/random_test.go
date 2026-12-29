@@ -1,10 +1,12 @@
 package replication
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
 )
 
 var (
@@ -39,7 +42,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	setLimits := func() {
 		both.server.limits = limits{
 			requestBytes: 16 << 20, rememberedChanges: 5 + random.IntN(100), listNames: 1 + random.IntN(10), listTime: time.Second,
-			answerDocuments: 1 + random.IntN(10), answerBytes: 1 + random.IntN(5000), connections: 100,
+			answerDocuments: 1 + random.IntN(10), answerBytes: 1 + random.IntN(5000), strangers: 100, backups: 100,
 		}
 	}
 	setLimits()
@@ -87,8 +90,8 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 			writeFile(t, both.backupFolder, collection, id, "damaged in the backup")
 		case action < 15:
 			bytes := 1 + random.IntN(20_000)
-			both.connection.changeConnections(func(ordinary net.Conn) net.Conn { return &cutConnection{Conn: ordinary, left: bytes} })
-			both.connection.interrupt()
+			both.connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return testnetwork.Cut(ordinary, bytes) })
+			both.connection.Interrupt()
 		case action < 16:
 			if err := stopServer(); err != nil {
 				t.Fatal(err)
@@ -130,8 +133,8 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	}
 
 	show()
-	both.connection.changeConnections(nil)
-	both.connection.interrupt()
+	both.connection.ChangeConnections(nil)
+	both.connection.Interrupt()
 	// Nothing on the main copy stays damaged, because the backup could not have that.
 	for name, content := range contentsOf(t, both.database) {
 		if content == "unreadable" {
@@ -169,5 +172,144 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	both.expectEqual(t)
 	if kept := both.backup.replica.Kept(); len(kept) != 0 {
 		t.Errorf("%q are still kept", kept)
+	}
+}
+
+// Whenever WaitForBackup says that a backup has everything, it has, whatever happened to the connection, both programs and the
+// documents. It is run like TestRandomInterruptions.
+func TestRandomWaits(t *testing.T) {
+	for seed := *firstSeed; seed < *firstSeed+*seedCount; seed++ {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) { waitAtRandom(t, rand.New(rand.NewPCG(seed, 1))) })
+		})
+	}
+}
+
+// waited is what the backup had at the moment when WaitForBackup returned: the numbers in the documents, by ID.
+type waited struct {
+	err    error
+	copied map[string]int
+}
+
+func waitAtRandom(t *testing.T, random *rand.Rand) {
+	both := newPair(t)
+	setLimits := func() {
+		both.server.limits.rememberedChanges = 5 + random.IntN(100)
+		both.server.limits.answerDocuments = 1 + random.IntN(5)
+		both.server.limits.listNames = 1 + random.IntN(5)
+	}
+	setLimits()
+	both.backup.readTime = -1
+	both.fill(t, 20)
+	stopServer, stopBackup := both.connection.start(t, both.server), run(t, both.backup)
+	synctest.Wait()
+
+	// Each write and each deletion has a number. These are the latest ones of each document.
+	written, deleted := make(map[string]int), make(map[string]int)
+	// ended is nil while nobody waits. Otherwise, wanted has the latest numbers from before the waiting began.
+	var ended chan waited
+	var wanted map[string]int
+	stopWaiting := func() {}
+	defer func() { stopWaiting() }()
+	startWaiting := func(longest time.Duration) {
+		wanted = make(map[string]int)
+		for _, id := range append(slices.Collect(maps.Keys(written)), slices.Collect(maps.Keys(deleted))...) {
+			wanted[id] = max(written[id], deleted[id])
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), longest)
+		stopWaiting = cancel
+		ended = make(chan waited, 1)
+		go func(ended chan<- waited) {
+			result := waited{err: both.server.WaitForBackup(ctx), copied: make(map[string]int)}
+			if result.err != nil {
+				ended <- result
+				return
+			}
+			for document, err := range both.backup.Database().Collection("Herbs").All() {
+				var number int
+				if err := errors.Join(err, document.DataTo(&number)); err != nil {
+					t.Errorf("reading the backup: %v", err)
+				}
+				result.copied[document.ID] = number
+			}
+			ended <- result
+		}(ended)
+	}
+	check := func(result waited) {
+		for id, number := range wanted {
+			if deleted[id] > number {
+				continue // The backup may not have heard of it yet and still have an older version.
+			}
+			if copied, found := result.copied[id]; found && copied < number {
+				t.Errorf("the backup has number %d of document %s, want at least %d", copied, id, number)
+			} else if !found && deleted[id] < number {
+				t.Errorf("the backup does not have document %s, want at least number %d", id, number)
+			}
+		}
+	}
+
+	for step := 1; step <= 300; step++ {
+		id := fmt.Sprint(random.IntN(12))
+		switch action := random.IntN(20); {
+		case action < 9:
+			write(t, both.database, "Herbs", id, step)
+			written[id] = step
+		case action < 11:
+			if written[id] > deleted[id] {
+				remove(t, both.database, "Herbs", id)
+				deleted[id] = step
+			}
+		case action < 13:
+			change := slowly(200 + random.IntN(5000))
+			if bytes := 1 + random.IntN(20_000); random.IntN(2) == 0 {
+				change = func(ordinary net.Conn) net.Conn { return testnetwork.Cut(ordinary, bytes) }
+			}
+			both.connection.ChangeConnections(change)
+			both.connection.Interrupt()
+		case action < 14 && random.IntN(3) == 0:
+			if err := stopServer(); err != nil {
+				t.Fatal(err)
+			}
+			setLimits()
+			stopServer = both.connection.start(t, both.server)
+		case action < 14 && random.IntN(3) == 0:
+			if err := stopBackup(); err != nil {
+				t.Fatal(err)
+			}
+			if random.IntN(2) == 0 {
+				synctest.Wait() // Whoever was told that this backup has everything has looked at it now.
+				both.backup = both.connection.backup(t, opendivdb.Config{}, testKey)
+				both.backup.readTime = -1
+			}
+			stopBackup = run(t, both.backup)
+		case action < 17 && ended == nil:
+			startWaiting(time.Duration(1+random.IntN(300)) * time.Second)
+		default:
+			time.Sleep(time.Duration(random.IntN(5000)) * time.Millisecond)
+		}
+		select {
+		case result := <-ended:
+			if result.err == nil {
+				check(result)
+			}
+			ended = nil
+		default:
+		}
+	}
+
+	// With a connection that works, waiting ends well.
+	stopWaiting()
+	if ended != nil {
+		<-ended
+	}
+	both.connection.ChangeConnections(nil)
+	both.connection.Interrupt()
+	synctest.Wait() // The server may just have been started.
+	startWaiting(time.Hour)
+	if result := <-ended; result.err != nil {
+		t.Errorf("WaitForBackup returned %v", result.err)
+	} else {
+		check(result)
 	}
 }

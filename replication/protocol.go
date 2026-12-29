@@ -37,6 +37,9 @@ type connectAnswer struct {
 	Last    uint64
 }
 
+// changesRequest asks for the changes after the last one that the backup has stored. If there are none and Wait is set, the
+// answer comes when there is one or after a while. A backup sets Wait only while it does not compare, from which the server
+// concludes that it has every document, see arrivals.
 type changesRequest struct {
 	Session string
 	After   uint64
