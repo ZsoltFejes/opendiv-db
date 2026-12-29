@@ -1,5 +1,8 @@
 // Package server offers a database to other programs over HTTPS. Everybody who has the password can read and change everything
-// in it.
+// in it. The other programs use the package client.
+//
+// It is for a Go program that uses its database itself too. The command opendivdb does the same with a settings file, and can
+// also keep a live backup.
 package server
 
 import (

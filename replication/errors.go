@@ -1,5 +1,6 @@
 // Package replication keeps a live backup of an opendiv-db database: a second program, best on another machine, holds a copy
-// that is normally about a second behind. The program with the main copy uses Server, the other one uses Backup.
+// that has each change usually within a fraction of a second. The program with the main copy uses Server, the other one uses
+// Backup.
 package replication
 
 import "errors"
