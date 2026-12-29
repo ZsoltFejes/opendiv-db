@@ -61,10 +61,11 @@ The core starts no goroutines, so there is no `Close`.
 
 ### `replication`
 
-`Server` (`server.go`, `answers.go`, `changelog.go`, `arrivals.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
+`Server` (`server.go`, `admission.go`, `answers.go`, `changelog.go`, `arrivals.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
 
 - A backup follows the numbered changes of a **session**, which is one run of the server. After a new session or too many changes, only a **comparison** finds what it missed.
 - `ListenAndServe` ends everything that it started before it returns. `Run` closes its connection, but the goroutines of Go's HTTP client for it can end a moment later.
+- The server counts connections as those of **strangers** until their first request, which needs the key. If there are too many, the oldest stranger has to leave and not the one that comes, or strangers could keep a backup out. The package prints nothing, so `Refused` returns the number for the log of the program.
 
 ### `server`, `client` and `internal/protocol`
 
@@ -96,17 +97,18 @@ The only part that prints, exits, or knows about settings, signals and environme
 - **The client closes idle connections before the server does**: `longestIdle` is 90 seconds in `client` and 2 minutes in `server`. Otherwise, a change could be sent on a connection that the server is just closing, and nobody knows whether it was saved. `requestsPerConnection` in `server` must not be below 100, because Go's client sends that many before it knows the limit.
 - **The client never repeats a change**, because the server can have saved it. A subscription tries again after everything except what trying cannot change (`staysRefused`).
 - **What a stranger can make the server do has a limit**, in memory and time (`connection.go`, the constants in `server.go`). `net/http` alone has gaps, for example it keeps closed HTTP/2 connections until its `IdleTimeout`, so that is not set.
-- **A query of the server runs in `session.calculate`**, because each needs memory for its whole collection. Nothing in it may wait for a client or a change, or it blocks the places of all others. Later results of a subscription are not limited, because `Subscription.Next` waits and calculates in one step.
+- **A query of the server runs in `session.calculate`**, because each needs memory for its whole collection. Nothing in it may wait for a client or a change, or it blocks the places of all others. A single query is a subscription for its first result, because only `Subscription.Next` ends when nobody waits for the answer any more. Later results of a subscription are not limited, because `Subscription.Next` waits and calculates in one step.
 - **`serve` stops in a fixed order** (`servers.serve`): first the server for clients, then `WaitForBackup`, and the server for backups last. In any other order, a change can be confirmed to a client and never reach the backup. All of it must end within 9 seconds, because whoever stops the program has to give it 10. Docker does by default, but Docker Desktop kills after 3, so the documentation asks for a longer time.
-- **The last lines of `serve` and `backup` are what people decide by in a switch-over** (`docs/server.md`), so changing their text or order changes the instructions. The line of `serve` claims no more than `WaitForBackup`. What could not be copied is only in the log of the backup, so its last line has the number, or `unknown` if nothing was compared since the start.
+- **The last lines of `serve` and `backup` are what people decide by in a switch-over** (`docs/server.md`), so changing their text or order changes the instructions. The line of `serve` claims no more than `WaitForBackup`. What could not be copied is only in the log of the backup, so its last line has the number, or `unknown` if nothing was compared since the start. After a failure, people choose between several backups by the first line of `statuslog.go` or `backup.go` after the latest `up to date` line, so the same is true for these lines, and for when they are written.
 - **No secret in an error or a log**, also not one that somebody wrote in the wrong place. Errors about settings show keys and lines but no values, errors of files go through `withoutPath`, and secrets in options are functions (`hidden`), because `fmt` prints everything else.
 - **A certificate that exists is never changed**, because the clients trust exactly that one.
+- **The program creates files that only its user can read** (`keepFilesPrivate`), because a database may be without encryption. What others may read, such as the certificate and its folder, needs an explicit `Chmod`.
 - **`cmd/opendivdb/Dockerfile.dockerignore` lets only `go.mod`, `go.sum` and `*.go` through**, so that no key or database gets into the image. A file for `go:embed` must be added there.
 - **Numbers in filters** (`number.go`): integers are compared exactly, because `float64` confuses large ones. Floats are compared as `float64`, because the file holds their shortest text and not their exact value.
 
 ## File format
 
-The JSON tags of `Document` are the keys in the files, so renaming one breaks existing databases. Version 1 files have `Id` instead of `ID` (the JSON decoder ignores case) and no `Collection`, which is filled in from the folder.
+The JSON tags of `opendivdb.Document` are the keys in the files, so renaming one breaks existing databases. The messages between server and client have a type of their own, `protocol.Document`. Version 1 files have `Id` instead of `ID` (the JSON decoder ignores case) and no `Collection`, which is filled in from the folder.
 
 Encrypted files start with the header `ODIVDB\x00\x01`. Files without it are read as the format of versions 1 and 2 (`old_format.go`): AES in ECB mode, padded with zero bytes. Those versions also removed zero bytes that belonged to the content, so reading tries to put them back until the result is valid JSON.
 

@@ -97,7 +97,7 @@ if len(documents) > 0 {
 
 - `OrderBy` and `Limit` can also follow a filter: `messages.Where("Author", "==", "Anna").OrderBy("SentAt", opendivdb.Ascending)`. The order of the calls does not matter: documents are filtered, then sorted, then `After` and the limit apply. If a method is called twice, the last call counts.
 - Only fields at the top level can be sorted by. Documents without the field, or with `null` in it, are left out.
-- Numbers are sorted exactly, also large ones. `false` comes before `true`. Texts are sorted by their bytes, so `Z` comes before `a`. If all texts in the field are times in RFC 3339 format, as Go writes a `time.Time`, they are sorted by time.
+- Numbers are sorted exactly up to about 150 digits. `false` comes before `true`. Texts are sorted by their bytes, so `Z` comes before `a`. If all texts in the field are times in RFC 3339 format, as Go writes a `time.Time`, they are sorted by time.
 - Documents with the same value are sorted by ID, always ascending.
 - If the field has different types, or an object or a list, the query returns `ErrInvalidFilter`. So does a limit below 1.
 - `After` needs `OrderBy`. It continues behind a document of an earlier result, also if that was changed or deleted since. Don't use a filter by time for paging: it skips or repeats messages with the same time.
@@ -293,7 +293,7 @@ It returns nil when a connected backup has stored every change made so far, and 
 - If the disk of the backup ignores letter case and that of the main copy does not, only one of `Apple` and `apple` can be copied. The other is reported.
 - If the disk of the main copy ignores letter case and a program deletes or replaces `apple` under the name `APPLE`, the backup notices that only with the next comparison.
 - Use IDs that are valid UTF-8. Other bytes are replaced in the document, so the backup notices deletions only with the next comparison, and it can have only one of two IDs that differ in nothing else.
-- The server accepts 100 connections at a time, so that strangers cannot use up the files that the main program may open. They can still keep backups from connecting, so do not offer the port to the internet.
+- Backups can have 100 connections together, and strangers who have not proven that they have the key another 100, so that they cannot use up the files that the main program may open. If more strangers come, the oldest has to leave, so they cannot keep a backup out. `Server.Refused` returns how many connections were closed because of this or without the key. Do not offer the port to the internet nevertheless.
 - The main copy has a file `.opendivdb-identity` in its folder, by which the backup recognises it. Without the file, it is a different database.
 - The server needs to write a little to the drive before it sends documents, so a full drive can also stop the copying.
 - On Windows, a power failure just after the first backup connected can lead to `ErrSafetyStop` although nothing is wrong.

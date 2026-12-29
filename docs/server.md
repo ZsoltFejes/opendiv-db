@@ -26,9 +26,10 @@ mkdir chat
 (cd opendiv-db && go build -o ../chat/opendivdb ./cmd/opendivdb)
 cd chat
 mkdir secrets
-for name in password encryption_key salt; do openssl rand -hex 32 > secrets/$name; done
-chmod 600 secrets/*
+(umask 077; for name in password encryption_key salt; do openssl rand -hex 32 > secrets/$name; done)
 ```
+
+With `umask 077`, only you can read the files.
 
 **Keep a copy of `encryption_key` and `salt` in a safe place.** Without them, nobody can read the documents any more, and neither can be replaced later.
 
@@ -194,7 +195,7 @@ Type something. Then open a third terminal and start `go run . Ben` there: both 
 | `messages.Add(value)` | `messages.Add(ctx, value)`. Each method that uses the network takes a context first |
 | One program has the folder | Any number of programs can be connected |
 | `ErrNotFound`, `ErrChanged`, `ErrInvalidFilter` and so on | The same errors of the package `opendivdb`, and `client.ErrWrongPassword`, `client.ErrTooLarge`, `client.ErrTooManySubscriptions` and `client.ErrClosed` |
-| `Source`, `Replica`, `WatchChanges`, `All`, `Stored`, `Check` | Not there. They need the files |
+| `Source`, `Replica`, `Promote`, `WatchChanges`, `All`, `AllAfter`, `Stored`, `Check` | Not there. They need the files |
 
 Create one `client.Database` for the whole program and share it. All requests and subscriptions use a few connections together, and everything can be used from several goroutines at once.
 
@@ -243,9 +244,9 @@ The context of `Subscribe` is only for starting. The subscription lasts until `U
 ### Moving from the package to the server
 
 1. Stop the program that uses the folder of the database, for good: [only one program may use it](#settings).
-2. Make a copy of the folder, for example with `cp -Rp data data-copy`.
+2. Make a copy of the folder with `cp -RLp data data-copy`. With `L`, it also has the documents of a collection that is a link to another folder.
 3. Write the encryption key and the salt that the program used into the files of the settings, and set `database.path` to the folder. If the database is not encrypted, write `encrypted: false` below `database:` instead.
-4. Make sure that the user who runs `opendivdb` may write to the folder and everything in it.
+4. Make sure that the user who runs `opendivdb` may write to the folder and everything in it. If nobody else should read it, use `chmod -R go-rwx data`: files that exist already keep their permissions.
 5. Start `serve`, and look for documents that you know before you change any program. **A wrong `database.path` is no error**: `serve` creates the folder and offers an empty database. These lines print what is there:
 
    ```go
@@ -292,10 +293,12 @@ backup:
   key_file: "/etc/opendivdb/secrets/backup_key"
 ```
 
+For the default of a number, leave out its line. 0 is an error.
+
 | Key | Meaning |
 |---|---|
 | `address` | Where clients connect. `":7500"` is every address of this computer, `"localhost:7500"` only programs on it. Needed by `serve`. |
-| `password_file` | File with the password, at least 16 characters. Needed by `serve`. |
+| `password_file` | File with the password, at least 16 characters and at most 1,024 bytes. Needed by `serve`. |
 | `certificate`, `certificate_key` | Your own certificate and its key, see [Certificates](#certificates). |
 | `self_signed_folder` | Folder for a certificate that `serve` creates. Used if the two above are missing. It must not be inside the folder of the database. |
 | `server_names` | More names and IP addresses for that certificate. |
@@ -323,11 +326,13 @@ The settings file never contains a secret. Each one comes from its own file or f
 | Salt | `database.salt_file` | `OPENDIVDB_SALT` |
 | Key of the backup | `backup.key_file` | `OPENDIVDB_BACKUP_KEY` |
 
-Create each with `openssl rand -hex 32`. Do not invent a password: whoever reaches the port can try out as many as they like, and only a long random one helps against that. One line break at the end of a file does not count, everything else does. A program that reads the same file must remove the line break too.
+Create each with `openssl rand -hex 32`, and do not invent one. Whoever reaches the port for clients can try out as many passwords as they like. With the port for backups it is worse: one connection is enough to try out keys on another computer afterwards, which nobody notices, and the right one gives all documents. Only long random secrets help against that. One line break at the end of a file does not count, everything else does. A program that reads the same file must remove the line break too.
 
 There is one password for everything, without users and permissions: whoever has it can read, change and delete everything. Give it to your backends and never to an app or a browser.
 
 **To change it**, change the file, start `serve` again, and give it to the programs. Subscriptions of programs with the old one end. **If you have a backup, change the file on its system too.** This is true for every secret, the certificate and the settings: otherwise, you notice the difference on the day on which the backup takes over. The encryption key and the salt can never be changed.
+
+Only the user of the program can read the files that it creates, except `server.crt`, which is for everybody.
 
 ## Certificates
 
@@ -362,25 +367,26 @@ opendivdb version
 
 `serve` and `backup` run until they get SIGTERM or SIGINT (Ctrl+C). `serve` then accepts nothing more, ends the subscriptions, gives other requests up to 5 seconds, and waits up to 4 seconds until a backup has the last changes. **Give it at least 10 seconds before you kill it.** A second signal ends the program at once, without waiting for the backup. The exit code is 0 after one signal, and 1 after an error or a second signal.
 
-The log goes to standard error. It never contains secrets or the content of documents, but names of collections and documents.
+The log goes to standard error. It never contains secrets or the content of documents, but names of collections and documents. If a program ends with an error, the error follows after all lines of the log and starts with `opendivdb:`.
 
 Lines of `serve`:
 
 | `msg` | Meaning |
 |---|---|
 | `starting the database` | With the `version` |
-| `other users of this computer can read the key of the certificate, …` | Use `chmod 600` for the file that the line names |
+| `other users of this computer can read the password, …` | Use `chmod 600` for the file that the line names, unless it is on purpose, for example in Kubernetes. The same line exists for the other secrets and the key of the certificate |
 | `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](#certificates) |
 | `the encryption key has fewer than 16 characters, so somebody who gets the files can find it by trying` | It cannot be changed for this database. Protect the files and all copies of them well |
 | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
 | `backups can connect` | The port for backups is open |
 | `clients can connect` | Everything is ready |
-| `refused requests without the right password` | With their `count` and the `latest_address`. Like the next four, at most one line a minute |
+| `refused requests without the right password` | With their `count` and the `latest_address`. Like the next five, at most one line a minute |
 | `connections ended before they sent the password` | Clients that refused the certificate, or strangers |
 | `closed connections that did not send the password in time` | Strangers, or a very slow network. The limit is 10 seconds |
 | `closed connections because there were too many` | See `max_connections` |
+| `closed connections to the server for backups, because they did not prove that they have the key, or were too many` | Strangers, or a backup with another key. Backups can have 100 connections together |
 | `could not answer requests because of errors on this side` | `code` and `cause` say why, for example `unreadable` for a damaged file. The error at the client names the document |
-| `stopping` | With the `reason`. It is the last line if `backup.listen` is not set. Otherwise, the program was killed before it was done |
+| `stopping` | With the `reason`. Without `backup.listen`, only lines about refused or cut off requests can follow. With it, one of the last two lines of this table must follow, or the program was killed before it was done |
 | `cut off requests that took too long to stop` | They did not end within 5 seconds |
 | `a request ended with a panic, which is a mistake in the program` | Please report it with the whole line |
 | `a connected backup has every change that could be copied. When it is stopped, the end of its log says what could not` | The last line, if `backup.listen` is set and a backup confirmed everything |
@@ -390,7 +396,7 @@ Lines of `backup`:
 
 | `msg` | Meaning |
 |---|---|
-| `starting the backup` | With the `version` and the address of the main copy. The warning about a short encryption key can follow, as above |
+| `starting the backup` | With the `version` and the address of the main copy. Warnings about the secrets can follow, as above |
 | `connected to the main copy` | The main copy answers. This does not say that everything is copied |
 | `up to date for the first time since the start` | Both copies were compared, and the backup had every change at that moment. `not_copied` is the number of documents that it could not copy |
 | `nothing can be copied at the moment` | `problem` says why. The backup keeps trying |
@@ -398,7 +404,7 @@ Lines of `backup`:
 | `some documents could not be copied` | One line `not copied` follows for each of the first 10, with `collection`, `id` and `reason` |
 | `there are no documents any more that could not be copied` | That is solved |
 | `not up to date for more than an hour` | Repeated every hour. **Raise an alarm** |
-| `stopping` | The last line, unless the program was killed. `not_copied` is a number, or `unknown` if both copies were not compared since the start |
+| `stopping` | The last line of the log, unless the program was killed. `not_copied` is a number, or `unknown` if both copies were not compared since the start |
 
 To check from outside whether the server runs, open a connection to the port and close it. That leaves nothing in the log.
 
@@ -409,8 +415,7 @@ To check from outside whether the server runs, open a connection to the port and
 In this example, the main copy runs on `db.example` and the backup on `db2.example`. Create the key of the backup once, next to the other secrets:
 
 ```sh
-openssl rand -hex 32 > secrets/backup_key
-chmod 600 secrets/backup_key
+(umask 077; openssl rand -hex 32 > secrets/backup_key)
 ```
 
 Write this file, and use it on both systems without a difference. Then each can take the place of the other one. Whatever you change later, in this file, the secrets or the certificate, change it on both:
@@ -454,10 +459,11 @@ Do this when both systems still run, for example to move to another computer. In
 
 **1. Prepare.** Choose a quiet moment. While clients write without a pause, the backup can be behind, and `serve` waits only 4 seconds for it. If there are several backups, stop all except the one that takes over, because the main copy cannot say which one has everything. If one of the others was not stopped but lost its network, wait two minutes until the main copy has noticed that.
 
-Compare the settings, the secrets and the certificate of both systems. This prints the same value on both if all of them are the same:
+Compare the settings, the secrets and the certificate of both systems. This prints the same value on both if all of them are the same, and none if a file cannot be read. If you have your own certificate in another place, name its two files instead of `certificate/*`:
 
 ```sh
-cat opendivdb.yml secrets/* certificate/* | openssl dgst -sha256
+set -- opendivdb.yml secrets/* certificate/*
+cat "$@" > /dev/null && cat "$@" | openssl dgst -sha256
 ```
 
 Do not print a value for each file: that of `encryption_key` alone can be enough to decrypt the documents.
@@ -532,10 +538,15 @@ It must answer `The backup is an ordinary database now.`
 **First make a copy of the folder `data` of the backup**, whatever happened. Stop `backup` before, so that it follows nothing any more. A backup becomes equal to the main copy, so what the main copy has lost can soon be deleted in the backup too:
 
 ```sh
-cp -Rp data data-copy
+cp -RLp data data-copy
 ```
 
-If there already is a `data-copy`, use another name and keep the older one too.
+If there already is a `data-copy`, use another name and keep the older one too. In the [containers](#containers) of the example, `data` is `/data/database`, and the image has no shell, so another one makes the copy:
+
+```sh
+docker stop opendivdb-2
+docker run --rm --volume opendivdb-2:/data ubuntu:24.04 cp -RLp /data/database /data/database-copy
+```
 
 And **never delete a folder of a database** before you have looked for the documents in another one. "Move it away" means to give it another name on the same drive.
 
@@ -545,24 +556,35 @@ And **never delete a folder of a database** before you have looked for the docum
 | The main copy had no power or its system crashed, and it can start again | [After a power failure](#after-a-power-failure) |
 | `document is not readable` | [A damaged document](#a-damaged-document). After a power failure, go to [that section](#after-a-power-failure) first, because documents can be missing too |
 | Documents or a whole collection are missing on the main copy, for example after a line `not copied` without `id` | [Documents that only the copy has](#documents-that-only-the-copy-has) |
+| Somebody deleted or overwrote documents by mistake | The backup did the same, so only an older copy of its folder has them. For deleted ones, go to [Documents that only the copy has](#documents-that-only-the-copy-has), for overwritten ones to [A damaged document](#a-damaged-document), with that copy |
+| Programs wrote to two main copies | Stop both, copy both folders, and decide which one goes on. Then go to [Documents that only the copy has](#documents-that-only-the-copy-has), with the other one as `data-copy`. If a document is in both, only the version of the first one stays. Then make the other system a backup with step 9 of [Switching over to the backup](#switching-over-to-the-backup) |
+| The computer or the drive of the backup is broken | The main copy is not affected. Do steps 2 to 4 of [Live backup](#live-backup) with another one |
 | `the backup stopped to protect its documents` | [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
-| `its file .opendivdb-identity is damaged or from another version of the program` | [A damaged identity file](#a-damaged-identity-file) |
+| `its file .opendivdb-identity is damaged or from another version of the program` | [A damaged identity file](#a-damaged-identity-file). After a power failure, go to [that section](#after-a-power-failure) first too |
 
 ### The main copy is gone
 
 The backup can take over. Some of the last changes can be missing then, and no line of a log says which. If only the program stopped, and not the computer, start `serve` there again: the main copy has everything.
 
 1. Make sure that the old main copy is really off and cannot come back, for example after a restart or when the network works again. If you cannot reach it, that does not mean that nobody else can.
-2. Look at the log of the backup. The time of the first `nothing can be copied at the moment` after the latest `up to date` line is about when the connection ended. If the main copy went silent, for example without power, the backup notices that up to 90 seconds later. Usually, only changes of the last moment are missing. It can be more
-   - if clients wrote without a pause, because the backup can be behind then,
-   - if there was no `up to date` line since the start or since an earlier interruption: the backup had not compared everything yet, and documents of any age can be missing,
-   - if there are lines `not copied`: these documents are missing or older.
-3. If you have several backups, choose the one that was connected longest. Keep the folders of all others as they are until you have checked the documents.
-   - In the log of each backup, find the time from step 2, the first `nothing can be copied at the moment` after the latest `up to date` line. Take the backup where it is the latest, and if there is hardly a difference, one without `not copied`.
-   - The time of the `up to date` line itself does not count. It is only written after a start or an interruption, so it is old in a backup that always worked.
-   - A log that ends without `nothing can be copied at the moment` does not say how long the backup worked. Its system may have failed long before the main copy.
-   - Check your choice by counting the files in each copy: `find data -type f | wc -l`. If another backup has clearly more, find out why before you go on.
-4. Stop `backup`, if it still runs, and make the copy of its folder. Its last line does not tell you whether anything is missing here, not even with `not_copied=0`.
+2. Stop `backup` and copy its folder, as above. If you have several backups, do that with each.
+3. Find out how long the backup worked, for each if you have several. In its whole log, also from before the last start, find the latest `up to date` line, and after it the first of these lines:
+
+   | First line after the latest `up to date` line | The backup worked |
+   |---|---|
+   | `nothing can be copied at the moment` | Until then. It can take up to 3 minutes until this line shows that the main copy is gone |
+   | `stopping` | Until then |
+   | `not up to date for more than an hour` | Until an hour before |
+   | `starting the backup`, or none of these | Until it was killed, and nobody knows when that was |
+   | There is no `up to date` line | Never completely: documents of any age can be missing |
+
+   Nothing after this line counts, not even `stopping` with `not_copied=0`. The time of the `up to date` line does not count either, because it is only written after a start or an interruption.
+
+   If the backup worked until the main copy failed, usually only changes of the last moment are missing. It can be more if clients wrote without a pause, and documents after `not copied` are missing or older.
+4. If you have several backups, take the one that worked longest. Less than 3 minutes are no difference: take one without `not copied` then.
+   - Take one from the last two rows only if no other worked until the main copy failed, and one from the last row only if there is nothing else. The logs cannot say then which one is the best. `ls -lt data/room-42 | head` shows what a backup has stored last in a collection.
+   - Then count the files of each: `find -L data -type f | wc -l`. If another backup has clearly more, find out why before you go on. Equal numbers prove nothing, because they do not show documents that were overwritten.
+   - Keep the folders of all others until you have checked the documents.
 5. Go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
 
 Programs may have shown their users changes that are gone now. If the old drive can still be read, keep it: it has them. Never start `serve` on it for the clients.
@@ -572,7 +594,7 @@ Programs may have shown their users changes that are gone now. If the old drive 
 The main copy can lack its last changes, also those that were confirmed. Without `flush_writes`, it can be many more, and files can be damaged, see [A damaged document](#a-damaged-document). The backup usually has these changes, **but it deletes them as soon as both programs run again**. So before you start `serve` again:
 
 1. Stop `backup` and copy its folder, as above.
-2. Look at its log. If the backup was up to date until the failure and has no `not copied`, it usually has more than the main copy. If the last changes matter to you, let it take over: go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
+2. Find out how long it worked, with step 3 of [The main copy is gone](#the-main-copy-is-gone). If that was until the failure, and there is no `not copied`, it usually has more than the main copy. If the last changes matter to you, let it take over: go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
 3. Otherwise, start `serve` and `backup` again. The copy still has what the main copy lost. [Documents that only the copy has](#documents-that-only-the-copy-has) brings back those that are missing completely. A document that is there in an older state is not found in this way.
 
 If `serve` starts by itself with the computer, nobody can do this in time. So start it by hand after a failure, or copy the folder of the backup regularly.
@@ -583,7 +605,7 @@ This works if both systems have the same encryption key and salt. Stop `backup` 
 
 ```sh
 for folder in data data-copy; do
-  (cd $folder && find . -type f -not -name .opendivdb-identity -not -path '*/.opendivdb/*' | LC_ALL=C sort) > $folder.txt
+  (cd $folder && find -L . -type f -not -name .opendivdb-identity -not -path '*/.opendivdb/*' -not -path '*[[:cntrl:]]*' | LC_ALL=C sort) > $folder.txt
 done
 LC_ALL=C comm -13 data.txt data-copy.txt > missing.txt
 cat missing.txt
@@ -592,10 +614,16 @@ cat missing.txt
 Each line is a collection and a document. Remove the lines of documents that somebody deleted on purpose after the copy was made or just before the failure. Then copy the others, as the user who runs `serve`:
 
 ```sh
-tar -C data-copy -c -f - -T missing.txt | tar -C data -x -p -f -
+tar -C data-copy -c -f - -T missing.txt | tar -C data -x -k -P -p -f -
 ```
 
-This replaces no document that the main copy has. Start `serve` and `backup` again.
+With `-k`, this replaces no document that the main copy has. On Linux, `File exists` can say so, for example if `Apple` and `apple` are the same on its disk. Start `serve` and `backup` again.
+
+Names with a line break or another control character are not in the list. This shows them, and you have to copy their files by hand:
+
+```sh
+find -L data-copy -type f -path '*[[:cntrl:]]*'
+```
 
 ### A damaged document
 
@@ -638,8 +666,7 @@ This example runs the main copy and a backup on one computer to try out everythi
 
 ```sh
 mkdir secrets settings
-for name in password encryption_key salt backup_key; do openssl rand -hex 32 > secrets/$name; done
-chmod 600 secrets/*
+(umask 077; for name in password encryption_key salt backup_key; do openssl rand -hex 32 > secrets/$name; done)
 ```
 
 Only the owner can read the secrets then, but the program runs as user 1000. **On Linux**, make that user the owner:
@@ -788,7 +815,7 @@ These are the values while nothing else ran, and three runs differed by up to 6 
 
 **Each change of a collection runs the query of each subscription to it again.** Subscribe once per conversation in each backend and pass the result on, not once for each chat user.
 
-**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 190 MB while all of them started, which took 4 seconds, and about 1 GB for 2 seconds each time one document changed.
+**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 190 MB while all of them started, which took 4 seconds, and about 1 GB for 2 seconds each time one document changed. Documents that clients save at the same moment have no common limit either: 20 of 10 MB needed 276 MB.
 
 **Backup:** It stores one document after the other, but the main copy can save several at once. With one client that wrote without a pause, the backup kept up. With 8 clients that wrote other documents without a pause for 30 seconds, about 67,000 were saved, and the backup needed 28 seconds more to catch up. With `flush_writes`, it was 3,800 documents in 20 seconds, and 16 seconds more. Both copies were on the same drive. More than 100,000 changes behind, the backup compares both copies instead.
 
@@ -796,12 +823,12 @@ These are the values while nothing else ran, and three runs differed by up to 6 
 
 - A document can have 16 MiB (`max_document_size`). It is counted as it is sent, in JSON.
 - Names of collections and documents must be valid UTF-8 and can have at most 1,024 bytes. Most disks allow fewer, often 255.
-- If a collection has a document with 9,997 or more levels of objects and lists inside each other, it cannot be read with the SDK, only with the package.
+- If a document has 9,997 levels of objects and lists inside each other, the SDK cannot subscribe to its collection, and with more it cannot query it either. The package can do both.
 
 **Security**
 
 - Whoever has the password can do everything, see [Secrets](#secrets).
-- Strangers can try to use up the connections. They cannot get at the documents or use much memory, but about 8 of them a second can make new clients wait for up to 10 seconds, and about 100 a second can lock new clients out (calculated, not measured). Clients that are connected do not notice it. So let a firewall allow only your own computers to reach the ports 7500 and 7400. With containers, check that it works, see [Containers](#containers).
+- Strangers can try to use up the connections. They cannot get at the documents or use much memory, but a few of them a second can make new clients wait for up to 10 seconds, and about 100 a second can lock new clients out (calculated, not measured). Clients that are connected do not notice it. A backup still gets through, because its port lets the oldest stranger go when there are more than 100 (tried with 200 a second). So let a firewall allow only your own computers to reach the ports 7500 and 7400. With containers, check that it works, see [Containers](#containers).
 
 **Other limits**
 
