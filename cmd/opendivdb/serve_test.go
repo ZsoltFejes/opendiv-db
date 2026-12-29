@@ -411,6 +411,7 @@ func TestRefusedConnectionsAreLogged(t *testing.T) {
 				}
 				fmt.Fprint(stranger, "hello")
 				stranger.Close()
+				synctest.Wait() // The server sees those that leave together in any order.
 			}
 		}
 		_, err := running.run(func(cancel context.CancelCauseFunc) {
