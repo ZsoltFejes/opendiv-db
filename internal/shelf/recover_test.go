@@ -173,7 +173,7 @@ func TestNewerVersionIsLeftAlone(t *testing.T) {
 // createDataFile creates a data file that is in no list, with these records.
 func createDataFile(t testing.TB, d *simulated.Disk, number uint64, records ...record.Record) (path string) {
 	t.Helper()
-	file, err := datafile.Create(d, folder, number, false, encryption.Plain{})
+	file, err := datafile.Create(d, folder, newHeader(t, d, record.DataFile, number), false, encryption.Plain{})
 	check(t, err)
 	check(t, file.Append(records...))
 	check(t, file.Close())
@@ -377,7 +377,7 @@ func TestMissingFileKeepsItsNumber(t *testing.T) {
 	for _, old := range files(t, d, "") {
 		d.SetContent(old, nil)
 	}
-	created, err := journal.Create(d, folder, 3, encryption.Plain{}, journal.Start{First: 2, Files: []journal.FileInfo{info}})
+	created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 3), encryption.Plain{}, journal.Start{First: 2, Files: []journal.FileInfo{info}})
 	check(t, err)
 	check(t, created.Close())
 	s = open(t, d, plain())
@@ -403,7 +403,7 @@ func TestReplacementThatIsInTheListAlready(t *testing.T) {
 	header, err := record.DecodeHeader(d.Content(path), encryption.Plain{})
 	check(t, err)
 	info := journal.FileInfo{Number: 8, Salt: header.Salt[:], Length: int64(len(d.Content(path))), Records: 1, Last: 1}
-	created, err := journal.Create(d, folder, 9, encryption.Plain{}, journal.Start{First: 2, Files: []journal.FileInfo{info}})
+	created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 9), encryption.Plain{}, journal.Start{First: 2, Files: []journal.FileInfo{info}})
 	check(t, err)
 	check(t, created.Write(journal.ReplacementRecord(2, journal.Replacement{Old: 5, New: []journal.FileInfo{info}})))
 	created.Commit()
@@ -560,7 +560,7 @@ func TestMissingWriteIsInTheFlushedPart(t *testing.T) {
 	header, err := record.DecodeHeader(d.Content(path), encryption.Plain{})
 	check(t, err)
 	info := journal.FileInfo{Number: 1, Salt: header.Salt[:], Length: int64(len(d.Content(path))), Records: 3, Last: 3}
-	created, err := journal.Create(d, folder, 2, encryption.Plain{}, journal.Start{First: 1, Files: []journal.FileInfo{info}})
+	created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 2), encryption.Plain{}, journal.Start{First: 1, Files: []journal.FileInfo{info}})
 	check(t, err)
 	for _, r := range []record.Record{writes[0], writes[2]} {
 		check(t, created.Write(r))
@@ -588,7 +588,7 @@ func withJournals(t *testing.T, journals map[uint64][]uint64) *simulated.Disk {
 	info := journal.FileInfo{Number: 1, Salt: header.Salt[:], Length: int64(len(d.Content(path))), Records: 1, Last: 1}
 	for first, numbers := range journals {
 		start := journal.Start{First: first, Files: []journal.FileInfo{info}}
-		created, err := journal.Create(d, folder, 10+first, encryption.Plain{}, start)
+		created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 10+first), encryption.Plain{}, start)
 		check(t, err)
 		for _, number := range numbers {
 			check(t, created.Write(numbered(number)))
@@ -639,7 +639,7 @@ func TestRecoveryKeepsPartsApart(t *testing.T) {
 				d.SetContent(path, nil)
 			}
 		}
-		created, err := journal.Create(d, folder, 3, encryption.Plain{}, journal.Start{First: 1, Files: infos})
+		created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 3), encryption.Plain{}, journal.Start{First: 1, Files: infos})
 		check(t, err)
 		want, counts := map[string]string{}, make([]uint64, 2)
 		for number := range uint64(20) {
@@ -712,7 +712,7 @@ func TestJournalAfterClosedOneCounts(t *testing.T) {
 	closed := records[len(records)-1]
 	list, err := journal.Files(records[len(records)-2])
 	check(t, err)
-	created, err := journal.Create(d, folder, 9, encryption.Plain{}, journal.Start{First: closed.Number, Files: list})
+	created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 9), encryption.Plain{}, journal.Start{First: closed.Number, Files: list})
 	check(t, err)
 	check(t, created.Write(record.Record{Kind: record.Document, Number: closed.Number, ID: "pear", Body: []byte("1")}))
 	created.Commit()
@@ -886,7 +886,7 @@ func filesOf(t testing.TB, parts []part.Part, first uint64, records func(number 
 			Number: number, Salt: header.Salt[:], Part: one, Length: int64(len(d.Content(path))), Records: len(written), Last: first - 1,
 		})
 	}
-	created, err := journal.Create(d, folder, 100, encryption.Plain{}, journal.Start{First: first, Files: infos})
+	created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 100), encryption.Plain{}, journal.Start{First: first, Files: infos})
 	check(t, err)
 	return d, created
 }
@@ -935,7 +935,7 @@ func TestWholeFilesAreNotKeptInMemory(t *testing.T) {
 	}
 	check(t, created.Close())
 	d.SetContent(folder+"/"+journal.Name(100), nil)
-	created, err = journal.Create(d, folder, 100, encryption.Plain{}, journal.Start{First: 33, Files: infos})
+	created, err = journal.Create(d, folder, newHeader(t, d, record.Journal, 100), encryption.Plain{}, journal.Start{First: 33, Files: infos})
 	check(t, err)
 	check(t, created.Write(record.Record{Kind: record.Document, Number: 41, Proven: 40, ID: "41", Body: []byte("1")}))
 	created.Commit()

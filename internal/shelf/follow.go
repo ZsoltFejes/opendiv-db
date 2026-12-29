@@ -198,5 +198,5 @@ func (s *Shelf) readPast(size int64) (*past, error) {
 	if err != nil && !errors.Is(err, record.ErrDamaged) {
 		return nil, err
 	}
-	return newPast(append(journals, content))
+	return newPast(s.own(append(journals, content)))
 }

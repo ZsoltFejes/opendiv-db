@@ -577,7 +577,7 @@ func TestBudgetGivesUpAfterAWhile(t *testing.T) {
 	})
 	check(t, d.CreateFolder(folder))
 	for number := range uint64(count) {
-		file, err := datafile.Create(d, folder, number, false, plain().Keys)
+		file, err := datafile.Create(d, folder, newHeader(t, d, record.DataFile, number), false, plain().Keys)
 		check(t, err)
 		calls = 0
 		if limited.Update(file); calls > most {

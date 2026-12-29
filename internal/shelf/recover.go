@@ -40,9 +40,21 @@ type recovery struct {
 // recover is called with the content of each journal in found. It can be interrupted at any time and starts again then, because the
 // files have everything in at least one place at each moment.
 func (s *Shelf) recover(found foundFiles, contents []journal.Content) error {
+	unopened, isConfirmed, err := s.identify(found, contents)
+	if err != nil {
+		return err
+	}
 	known, err := newPast(contents)
 	if err != nil {
 		return err
+	}
+	for number, reason := range unopened {
+		// Nobody knows to which collection the file belongs, so the journals that name it can be those of another one. If they are not, it
+		// does not matter that a file is away in whose place there are others.
+		isNeeded := !known.replaced[number] && !known.damaged[number]
+		if known.isPartOf(number) && (isNeeded || !isConfirmed) {
+			return reason
+		}
 	}
 	r := &recovery{
 		shelf: s, journals: found.journals, data: found.data, past: known,
@@ -192,13 +204,16 @@ func (r *recovery) unlessDamaged(number uint64, err error) error {
 // openDataFile opens a data file only for reading. Its header is needed if no journal has its salt.
 func (r *recovery) openDataFile(number uint64) (*datafile.File, error) {
 	s := r.shelf
-	header := record.Header{Kind: record.DataFile, Number: number}
+	header := record.Header{Kind: record.DataFile, Number: number, Collection: s.id}
 	if salt, isDescribed := r.past.files[number]; isDescribed {
 		copy(header.Salt[:], salt)
 	} else {
 		var err error
 		if header, err = datafile.ReadHeader(s.disk, s.folder, number, s.settings.Keys); err != nil {
 			return nil, err
+		}
+		if header.Collection != s.id {
+			return nil, fmt.Errorf("%s belongs to another collection", datafile.Name(number))
 		}
 	}
 	return datafile.Open(s.dataDisk(), s.folder, header, datafile.Extent{}, false, s.settings.Keys)

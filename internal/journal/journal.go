@@ -42,9 +42,8 @@ type Journal struct {
 	buffer      []byte
 }
 
-// Create creates a journal. Nothing of it is flushed.
-func Create(d disk.Disk, folder string, number uint64, keys record.Keys, start Start) (*Journal, error) {
-	header := record.NewHeader(record.Journal, number)
+// Create creates a journal with this header, which must be new. Nothing of it is flushed.
+func Create(d disk.Disk, folder string, header record.Header, keys record.Keys, start Start) (*Journal, error) {
 	encoded, err := header.Encode(keys)
 	if err != nil {
 		return nil, err
@@ -73,7 +72,7 @@ func Create(d disk.Disk, folder string, number uint64, keys record.Keys, start S
 
 // EmptySize returns the size of a journal that has no records yet.
 func EmptySize(start Start, keys record.Keys) (int64, error) {
-	empty, err := newJournal("", record.NewHeader(record.Journal, 0), keys)
+	empty, err := newJournal("", record.Header{Kind: record.Journal}, keys)
 	if err != nil {
 		return 0, err
 	}
@@ -93,9 +92,9 @@ func newJournal(folder string, header record.Header, keys record.Keys) (*Journal
 // nobody can find out any more, so Discard must remove it before the first Write.
 func Open(d disk.Disk, folder string, content Content, keys record.Keys) (*Journal, error) {
 	if !content.Closed {
-		return nil, fmt.Errorf("opening journal %d: it is not closed", content.header.Number)
+		return nil, fmt.Errorf("opening journal %d: it is not closed", content.Header.Number)
 	}
-	opened, err := newJournal(folder, content.header, keys)
+	opened, err := newJournal(folder, content.Header, keys)
 	if err != nil {
 		return nil, err
 	}

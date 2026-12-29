@@ -84,10 +84,9 @@ type File struct {
 	failure error
 }
 
-// Create creates a data file without documents. Nothing of it is flushed. If the file follows a damaged one, it is not known what
-// the documents are that it does not have.
-func Create(d disk.Disk, folder string, number uint64, follows bool, keys record.Keys) (*File, error) {
-	header := record.NewHeader(record.DataFile, number)
+// Create creates a data file with this header, which must be new, and without documents. Nothing of it is flushed. If the file follows a
+// damaged one, it is not known what the documents are that it does not have.
+func Create(d disk.Disk, folder string, header record.Header, follows bool, keys record.Keys) (*File, error) {
 	encoded, err := header.Encode(keys)
 	if err != nil {
 		return nil, err

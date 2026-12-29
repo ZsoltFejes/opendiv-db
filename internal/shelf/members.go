@@ -93,7 +93,7 @@ func (s *Shelf) list() []journal.FileInfo {
 
 // openMember returns the data file that the journal describes, without reading it.
 func (s *Shelf) openMember(info journal.FileInfo) (*member, error) {
-	header := record.Header{Kind: record.DataFile, Number: info.Number}
+	header := record.Header{Kind: record.DataFile, Number: info.Number, Collection: s.id}
 	copy(header.Salt[:], info.Salt)
 	extent := datafile.Extent{Length: info.Length, Records: info.Records}
 	file, err := datafile.Open(s.dataDisk(), s.folder, header, extent, len(info.Damaged) > 0, s.settings.Keys)

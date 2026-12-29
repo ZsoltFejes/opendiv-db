@@ -66,7 +66,7 @@ func headSize(t testing.TB, encoded []byte) int64 {
 
 func TestRecordComesBack(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
-		codec := newCodec(t, record.NewHeader(record.DataFile, 7), keys)
+		codec := newCodec(t, record.NewHeader(record.DataFile, 7, testCollection), keys)
 		for name, want := range testRecords() {
 			encoded := encode(t, codec, 4711, want)
 			got, err := codec.Decode(append(encoded, "what follows"...), 4711)
@@ -88,7 +88,7 @@ func TestRecordComesBack(t *testing.T) {
 
 func TestEveryChangedByteIsNoticed(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
-		codec := newCodec(t, record.NewHeader(record.DataFile, 7), keys)
+		codec := newCodec(t, record.NewHeader(record.DataFile, 7, testCollection), keys)
 		want := document("apple", `{"Name":"Apple"}`)
 		encoded := encode(t, codec, 100, want)
 		stored, err := codec.DecodeHead(encoded, 100, int64(len(encoded)))
@@ -118,9 +118,10 @@ func TestEveryChangedByteIsNoticed(t *testing.T) {
 
 func TestRecordBelongsToItsPlace(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
-		header := record.NewHeader(record.DataFile, 7)
+		header := record.NewHeader(record.DataFile, 7, testCollection)
 		encoded := encode(t, newCodec(t, header, keys), 100, document("apple", "1"))
-		otherNumber, otherKind := header, header
+		otherNumber, otherKind, otherCollection := header, header, header
+		otherCollection.Collection[15]++
 		otherNumber.Number, otherKind.Kind = 8, record.Journal
 		for name, test := range map[string]struct {
 			header   record.Header
@@ -129,6 +130,7 @@ func TestRecordBelongsToItsPlace(t *testing.T) {
 			"another position":     {header, 101},
 			"another file":         {otherNumber, 100},
 			"another kind of file": {otherKind, 100},
+			"another collection":   {otherCollection, 100},
 		} {
 			if _, err := newCodec(t, test.header, keys).Decode(encoded, test.position); !errors.Is(err, record.ErrDamaged) {
 				t.Errorf("%s: Decode returned %v, want ErrDamaged", name, err)
@@ -143,6 +145,7 @@ func frame(header record.Header, position uint64, head []byte) []byte {
 	lengths = binary.LittleEndian.AppendUint32(lengths, 0)
 	sum := binary.LittleEndian.AppendUint64([]byte{byte(header.Kind)}, header.Number)
 	sum = binary.LittleEndian.AppendUint64(sum, position)
+	sum = append(sum, header.Collection[:]...)
 	sum = append(append(sum, lengths...), head...)
 	content := append([]byte("\xffODR"), lengths...)
 	content = binary.LittleEndian.AppendUint32(content, crc32.Checksum(sum, crc32.MakeTable(crc32.Castagnoli)))
@@ -150,7 +153,7 @@ func frame(header record.Header, position uint64, head []byte) []byte {
 }
 
 func TestHeads(t *testing.T) {
-	header := record.NewHeader(record.DataFile, 7)
+	header := record.NewHeader(record.DataFile, 7, testCollection)
 	codec := newCodec(t, header, encryption.Plain{})
 	for name, test := range map[string]struct {
 		head string
@@ -178,7 +181,7 @@ func TestHeads(t *testing.T) {
 
 // A damaged length must not make the program reserve memory for it.
 func TestLengthsReserveNoMemory(t *testing.T) {
-	header := record.NewHeader(record.DataFile, 7)
+	header := record.NewHeader(record.DataFile, 7, testCollection)
 	codec := newCodec(t, header, encryption.Plain{})
 	content := encode(t, codec, 0, document("apple", "1"))
 	for _, place := range []int{4, 8} {
@@ -195,7 +198,7 @@ func TestLengthsReserveNoMemory(t *testing.T) {
 }
 
 func TestTooLarge(t *testing.T) {
-	codec := newCodec(t, record.NewHeader(record.DataFile, 7), encryption.Plain{})
+	codec := newCodec(t, record.NewHeader(record.DataFile, 7, testCollection), encryption.Plain{})
 	if _, err := codec.Append(nil, 0, document("apple", string(make([]byte, record.LargestBody+1)))); err == nil {
 		t.Error("Append accepted a body that is too large")
 	}
@@ -216,7 +219,7 @@ func search(codec *record.Codec, content []byte, position int64) []found {
 
 func TestSearchGoesOnAfterDamage(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
-		codec := newCodec(t, record.NewHeader(record.DataFile, 7), keys)
+		codec := newCodec(t, record.NewHeader(record.DataFile, 7, testCollection), keys)
 		content := []byte("something else")
 		var starts []int
 		for _, id := range []string{"first", "damaged", "body", "last"} {
@@ -241,7 +244,7 @@ func TestSearchGoesOnAfterDamage(t *testing.T) {
 // The ID and the data of documents contain a complete record as far as they can.
 func TestIDWithBytesOfARecord(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
-		codec := newCodec(t, record.NewHeader(record.DataFile, 7), keys)
+		codec := newCodec(t, record.NewHeader(record.DataFile, 7, testCollection), keys)
 		hidden := encode(t, codec, 0, document("hidden", "1"))
 		disguised := document(strings.ToValidUTF8(string(hidden), ""), strings.ToValidUTF8(string(hidden), ""))
 		first := encode(t, codec, 0, disguised)
@@ -283,7 +286,7 @@ func FuzzDecode(f *testing.F) {
 func BenchmarkAppend(b *testing.B) {
 	for name, keys := range map[string]record.Keys{"plain": encryption.Plain{}, "encrypted": newKeys(b, testKey)} {
 		b.Run(name, func(b *testing.B) {
-			codec := newCodec(b, record.NewHeader(record.DataFile, 7), keys)
+			codec := newCodec(b, record.NewHeader(record.DataFile, 7, testCollection), keys)
 			r := document("0b2f1c2e-1111-4222-8333-444455556666", strings.Repeat("x", 1000))
 			var buffer []byte
 			b.ReportAllocs()

@@ -39,9 +39,13 @@ func newDisk(t testing.TB) *simulated.Disk {
 	return d
 }
 
+func newHeader(number uint64) record.Header {
+	return record.NewHeader(record.DataFile, number, record.CollectionID{1, 2, 3})
+}
+
 func create(t testing.TB, d disk.Disk, folder string) *datafile.File {
 	t.Helper()
-	file, err := datafile.Create(d, folder, 7, false, encryption.Plain{})
+	file, err := datafile.Create(d, folder, newHeader(7), false, encryption.Plain{})
 	check(t, err)
 	return file
 }
@@ -129,7 +133,7 @@ func TestFollowingFileKnowsItsLimits(t *testing.T) {
 			t.Errorf("%s is %v, %v, want %v", id, got, err, state)
 		}
 	}
-	created, err := datafile.Create(d, "db", 8, true, encryption.Plain{})
+	created, err := datafile.Create(d, "db", newHeader(8), true, encryption.Plain{})
 	check(t, err)
 	check(t, created.Append(deletion(2, "pear")))
 	expect(t, created, map[string]string{"pear": "deleted"})
@@ -324,7 +328,7 @@ func TestLargeAndSmallDocuments(t *testing.T) {
 func TestCreateKeepsExistingFile(t *testing.T) {
 	d := newDisk(t)
 	create(t, d, "db")
-	if _, err := datafile.Create(d, "db", 7, false, encryption.Plain{}); !errors.Is(err, fs.ErrExist) {
+	if _, err := datafile.Create(d, "db", newHeader(7), false, encryption.Plain{}); !errors.Is(err, fs.ErrExist) {
 		t.Errorf("Create returned %v, want ErrExist", err)
 	}
 }
@@ -553,7 +557,7 @@ func TestVerifyReadsTheFile(t *testing.T) {
 			t.Errorf("without the last byte, Verify returned %v, want ErrDamaged", err)
 		}
 		// Whoever has the file open does not notice that it was deleted or replaced.
-		other, err := datafile.Create(d, "db", 8, false, encryption.Plain{})
+		other, err := datafile.Create(d, "db", newHeader(8), false, encryption.Plain{})
 		check(t, err)
 		check(t, other.Append(document(1, "apple", "1"), document(2, "pear", "2")))
 		d.SetContent(path, content)
@@ -636,7 +640,7 @@ func TestFileIsExaminedWhenItIsOpenedAgain(t *testing.T) {
 	check(t, file.Append(document(2, "pear", "2")))
 	path := "db/" + datafile.Name(7)
 	content := d.Content(path)
-	other, err := datafile.Create(d, "db", 8, false, encryption.Plain{})
+	other, err := datafile.Create(d, "db", newHeader(8), false, encryption.Plain{})
 	check(t, err)
 	for range 5 {
 		check(t, other.Append(document(1, "apple", "other")))

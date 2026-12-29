@@ -239,11 +239,12 @@ func (r *replacements) countJournal(s *shelf.Shelf, last *uint64) {
 	*last = number
 }
 
-// expectSome fails the test if data files and journals were not replaced often enough to find mistakes. On a busy computer, the simulation
-// with many writers has less than one split per round.
+// expectSome fails the test if data files and journals were not replaced often enough to find mistakes. The numbers differ much from round to
+// round, and a busy computer does only few rounds, so a small number of them proves nothing.
 func (r *replacements) expectSome(t *testing.T, rounds uint64) {
 	t.Helper()
-	if *onlySeed == 0 && (r.splits.Load() <= rounds/10 || r.cleanings.Load() <= rounds/10 || r.journals.Load() <= rounds) {
+	const enoughRounds = 50
+	if rounds >= enoughRounds && (r.splits.Load() <= rounds/10 || r.cleanings.Load() <= rounds/10 || r.journals.Load() <= rounds) {
 		t.Errorf("in %d rounds, %v", rounds, r)
 	}
 }

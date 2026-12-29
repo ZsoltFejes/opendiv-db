@@ -11,7 +11,7 @@ import (
 
 const (
 	// HeaderSize is the size of the header of each file.
-	HeaderSize = 72
+	HeaderSize = 88
 	// formatVersion is part of the header. Later versions must keep the place of the first 8 bytes and of the checksum, so that
 	// this one can tell a newer file from a damaged one.
 	formatVersion = 4
@@ -21,9 +21,10 @@ const (
 	versionPlace     = 7
 	numberPlace      = 8
 	saltPlace        = 16
-	encryptedPlace   = 48
-	keyCheckPlace    = 52
-	headerCheckPlace = 68
+	collectionPlace  = 48
+	encryptedPlace   = 64
+	keyCheckPlace    = 68
+	headerCheckPlace = 84
 )
 
 var (
@@ -52,8 +53,9 @@ type Cipher interface {
 
 // Keys has the encryption of all files of a database.
 type Keys interface {
-	// ForFile returns the cipher of the file with this salt, and a value by which its key can be recognised.
-	ForFile(salt []byte) (cipher Cipher, check [16]byte, err error)
+	// ForFile returns the cipher of a file, and a value by which its key can be recognised. Context has the salt of the file and the ID of
+	// its collection.
+	ForFile(context []byte) (cipher Cipher, check [16]byte, err error)
 }
 
 // FileKind says what a file is for.
@@ -65,25 +67,44 @@ const (
 	Journal  FileKind = 'J'
 )
 
+// CollectionID is random, and all files of a collection have the same. So nobody takes a file of another collection for one of this. If the
+// folder of a collection is copied, the copy has the same ID, so the files of the two are not told apart.
+type CollectionID [16]byte
+
+// NewCollectionID returns the ID of a new collection.
+func NewCollectionID() CollectionID {
+	var id CollectionID
+	// It never returns an error.
+	_, _ = rand.Read(id[:])
+	return id
+}
+
 // Header is the beginning of a file.
 type Header struct {
 	Kind   FileKind
 	Number uint64
 	// Salt is random and makes the encryption key of each file another one.
-	Salt [32]byte
+	Salt       [32]byte
+	Collection CollectionID
 }
 
 // NewHeader returns the header of a new file.
-func NewHeader(kind FileKind, number uint64) Header {
-	header := Header{Kind: kind, Number: number}
+func NewHeader(kind FileKind, number uint64, collection CollectionID) Header {
+	header := Header{Kind: kind, Number: number, Collection: collection}
 	// It never returns an error.
 	_, _ = rand.Read(header.Salt[:])
 	return header
 }
 
+// cipher returns the cipher of the file, and the value by which its key can be recognised. The key depends on the collection too, so nobody
+// can change that in an encrypted file.
+func (h Header) cipher(keys Keys) (cipher Cipher, check [16]byte, err error) {
+	return keys.ForFile(append(h.Salt[:], h.Collection[:]...))
+}
+
 // Encode returns the HeaderSize bytes of the header.
 func (h Header) Encode(keys Keys) ([]byte, error) {
-	cipher, check, err := keys.ForFile(h.Salt[:])
+	cipher, check, err := h.cipher(keys)
 	if err != nil {
 		return nil, fmt.Errorf("creating header of file %d: %w", h.Number, err)
 	}
@@ -92,6 +113,7 @@ func (h Header) Encode(keys Keys) ([]byte, error) {
 	encoded[kindPlace], encoded[versionPlace] = byte(h.Kind), formatVersion
 	binary.LittleEndian.PutUint64(encoded[numberPlace:], h.Number)
 	copy(encoded[saltPlace:], h.Salt[:])
+	copy(encoded[collectionPlace:], h.Collection[:])
 	if cipher.Overhead() > 0 {
 		encoded[encryptedPlace] = 1
 	}
@@ -116,7 +138,8 @@ func DecodeHeader(content []byte, keys Keys) (Header, error) {
 	}
 	header := Header{Kind: FileKind(content[kindPlace]), Number: binary.LittleEndian.Uint64(content[numberPlace:])}
 	copy(header.Salt[:], content[saltPlace:])
-	cipher, check, err := keys.ForFile(header.Salt[:])
+	copy(header.Collection[:], content[collectionPlace:])
+	cipher, check, err := header.cipher(keys)
 	if err != nil {
 		return Header{}, fmt.Errorf("reading header of file %d: %w", header.Number, err)
 	}

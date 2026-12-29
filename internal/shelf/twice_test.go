@@ -334,7 +334,7 @@ func afterRecoveries(t *testing.T, first, second uint64) *simulated.Disk {
 	}
 	for number, more := range map[uint64]uint64{8: first, 9: second} {
 		start := journal.Start{First: 1, Files: list, Copied: last + more}
-		created, err := journal.Create(d, folder, number, encryption.Plain{}, start)
+		created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, number), encryption.Plain{}, start)
 		check(t, err)
 		for _, one := range records {
 			check(t, created.Write(one))
@@ -382,7 +382,7 @@ func TestCopyOfUnconfirmedWriteIsNoDamage(t *testing.T) {
 	last, number, list := s.LastWrite(), s.JournalNumber(), onlyJournal(t, d).Start.Files
 	d.Restart()
 	d.SetContent(folder+"/"+journal.Name(number-1), make([]byte, 100))
-	interrupted, err := journal.Create(d, folder, number+2, encryption.Plain{}, journal.Start{First: 1, Files: list, Copied: last + 1})
+	interrupted, err := journal.Create(d, folder, newHeader(t, d, record.Journal, number+2), encryption.Plain{}, journal.Start{First: 1, Files: list, Copied: last + 1})
 	check(t, err)
 	check(t, interrupted.Close())
 	expect(t, open(t, d, plain()), map[string]string{"apple": "1"})
@@ -449,7 +449,7 @@ func TestListThatNeedsMissingWriteIsNoStart(t *testing.T) {
 		list[index].Last = last
 	}
 	d.SetContent(files(t, d, ".journal")[0], nil)
-	created, err := journal.Create(d, folder, 9, encryption.Plain{}, journal.Start{First: last + 1, Files: list})
+	created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, 9), encryption.Plain{}, journal.Start{First: last + 1, Files: list})
 	check(t, err)
 	check(t, created.Write(journal.ListRecord(last+3, list)))
 	created.Commit()

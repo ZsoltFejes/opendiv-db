@@ -42,11 +42,11 @@ func NewKeys(encryptionKey, salt string) (*Keys, error) {
 	return &Keys{main: main}, nil
 }
 
-// ForFile returns the encryption of the file with this salt, and a value by which its key can be recognised. The value says
-// nothing about the key.
-func (k *Keys) ForFile(salt []byte) (fileCipher record.Cipher, check [checkSize]byte, err error) {
-	key, keyErr := hkdf.Key(sha256.New, k.main, salt, filePurpose, keySize)
-	derivedCheck, checkErr := hkdf.Key(sha256.New, k.main, salt, checkPurpose, checkSize)
+// ForFile returns the encryption of a file, and a value by which its key can be recognised. The value says nothing about the key. Context
+// has the salt of the file and the ID of its collection, so another ID leads to another key.
+func (k *Keys) ForFile(context []byte) (fileCipher record.Cipher, check [checkSize]byte, err error) {
+	key, keyErr := hkdf.Key(sha256.New, k.main, context, filePurpose, keySize)
+	derivedCheck, checkErr := hkdf.Key(sha256.New, k.main, context, checkPurpose, checkSize)
 	if err := errors.Join(keyErr, checkErr); err != nil {
 		return nil, check, fmt.Errorf("deriving the key of a file: %w", err)
 	}

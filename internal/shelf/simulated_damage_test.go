@@ -641,23 +641,48 @@ func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*o
 			return nil, fmt.Errorf("%s was written after the damage, and it is unreadable", id)
 		}
 	}
-	if isLater := func(id string) bool { return known.unreadable[id] }; slices.ContainsFunc(w.journaled, isLater) {
-		// Only a journal can be read that has the document. The document moves to a data file before the journal goes away.
-		if err := s.Close(); err != nil {
-			return nil, fmt.Errorf("closing after the damage: %w", err)
+	return w.restoreJournaled(&opened{shelf: s, known: known})
+}
+
+// restoreJournaled returns the collection when everything can be read that a journal had when a data file was damaged. As long as only a
+// journal has a document, that is unreadable. It moves to a data file before the journal goes away, and Close starts a new journal. If the
+// drive was full when the collection was closed, and nobody has written since then, Close leaves the journal. Then a write must be enough.
+func (w *world) restoreJournaled(o *opened) (*opened, error) {
+	isLost := func(id string) bool { return o.known.unreadable[id] }
+	if !slices.ContainsFunc(w.journaled, isLost) {
+		return o, nil
+	}
+	journal := o.shelf.JournalNumber()
+	if err := w.reopen(o); err != nil {
+		return nil, err
+	}
+	readable := slices.Sorted(maps.Keys(o.known.documents))
+	if slices.ContainsFunc(w.journaled, isLost) && o.shelf.JournalNumber() == journal && len(readable) > 0 {
+		// The same content again changes nothing that anybody knows.
+		if _, err := o.shelf.Write(readable[0], []byte(o.known.documents[readable[0]])); err != nil {
+			return nil, fmt.Errorf("writing after the damage: %w", err)
 		}
-		w.disk.Restart()
-		if s, err = w.start(); err != nil {
-			return nil, fmt.Errorf("does not open after closing: %w", err)
-		}
-		if known, err = readAll(s); err != nil {
+		if err := w.reopen(o); err != nil {
 			return nil, err
 		}
-		if index := slices.IndexFunc(w.journaled, isLater); index >= 0 {
-			return nil, fmt.Errorf("%s was in a journal when a data file was damaged, and it is unreadable", w.journaled[index])
-		}
 	}
-	return &opened{shelf: s, known: known}, nil
+	if index := slices.IndexFunc(w.journaled, isLost); index >= 0 {
+		return nil, fmt.Errorf("%s was in a journal when a data file was damaged, and it is unreadable", w.journaled[index])
+	}
+	return o, nil
+}
+
+// reopen closes the collection, opens it again and reads everything.
+func (w *world) reopen(o *opened) (err error) {
+	if err := o.shelf.Close(); err != nil {
+		return fmt.Errorf("closing after the damage: %w", err)
+	}
+	w.disk.Restart()
+	if o.shelf, err = w.start(); err != nil {
+		return fmt.Errorf("does not open after closing: %w", err)
+	}
+	o.known, err = readAll(o.shelf)
+	return err
 }
 
 // goOn uses the collection with new journals and crashes. What was known must stay known.

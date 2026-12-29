@@ -22,8 +22,8 @@ const (
 	// largestBody is the size of the largest body that a record can have.
 	largestBody = 1 << 30
 
-	// placeSize is the size of the kind and number of the file and the position.
-	placeSize = 1 + 8 + 8
+	// placeSize is the size of the kind and number of the file, the position and the ID of the collection.
+	placeSize = 1 + 8 + 8 + 16
 	// contextSize is the size of what is authenticated with each head: the place and both lengths.
 	contextSize = placeSize + 8
 )
@@ -42,7 +42,7 @@ type Stored struct {
 
 // NewCodec returns the Codec for the file with this header.
 func NewCodec(header Header, keys Keys) (*Codec, error) {
-	cipher, _, err := keys.ForFile(header.Salt[:])
+	cipher, _, err := header.cipher(keys)
 	if err != nil {
 		return nil, fmt.Errorf("preparing file %d: %w", header.Number, err)
 	}
@@ -55,8 +55,9 @@ func (c *Codec) context(position int64, headLength, bodyLength uint32) [contextS
 	context[0] = byte(c.header.Kind)
 	binary.LittleEndian.PutUint64(context[1:], c.header.Number)
 	binary.LittleEndian.PutUint64(context[9:], uint64(position))
-	binary.LittleEndian.PutUint32(context[17:], headLength)
-	binary.LittleEndian.PutUint32(context[21:], bodyLength)
+	copy(context[17:], c.header.Collection[:])
+	binary.LittleEndian.PutUint32(context[placeSize:], headLength)
+	binary.LittleEndian.PutUint32(context[placeSize+4:], bodyLength)
 	return context
 }
 

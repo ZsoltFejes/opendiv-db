@@ -29,7 +29,8 @@ func (s *Shelf) createMember(wanted successor) (*member, error) {
 	if err != nil {
 		return nil, err
 	}
-	file, err := datafile.Create(s.dataDisk(), s.folder, number, len(wanted.damaged) > 0, s.settings.Keys)
+	header := record.NewHeader(record.DataFile, number, s.id)
+	file, err := datafile.Create(s.dataDisk(), s.folder, header, len(wanted.damaged) > 0, s.settings.Keys)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +73,7 @@ func (s *Shelf) journalNumber() (uint64, error) {
 
 // createJournal creates a journal with these records and flushes it, but not its name. It is called with structure held.
 func (s *Shelf) createJournal(number uint64, start journal.Start, records []record.Record) (*journal.Journal, error) {
-	created, err := journal.Create(s.disk, s.folder, number, s.settings.Keys, start)
+	created, err := journal.Create(s.disk, s.folder, record.NewHeader(record.Journal, number, s.id), s.settings.Keys, start)
 	if err != nil {
 		return nil, err
 	}

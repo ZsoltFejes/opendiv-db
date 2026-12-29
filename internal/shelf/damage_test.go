@@ -223,8 +223,8 @@ type countingCipher struct {
 	count *atomic.Uint64
 }
 
-func (countingKeys) ForFile(salt []byte) (record.Cipher, [16]byte, error) {
-	key := sha256.Sum256(salt)
+func (countingKeys) ForFile(context []byte) (record.Cipher, [16]byte, error) {
+	key := sha256.Sum256(context)
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return nil, [16]byte{}, err

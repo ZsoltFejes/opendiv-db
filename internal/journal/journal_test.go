@@ -56,7 +56,7 @@ func write(t testing.TB, j *journal.Journal, r record.Record) {
 // sample has every kind of record that a journal can have.
 func sample(t testing.TB, d disk.Disk, keys record.Keys) []record.Record {
 	t.Helper()
-	created, err := journal.Create(d, "db", 3, keys, journal.Start{First: 10, Files: files()})
+	created, err := journal.Create(d, "db", newHeader(3), keys, journal.Start{First: 10, Files: files()})
 	check(t, err)
 	records := []record.Record{
 		document(10, "1"),
@@ -73,6 +73,10 @@ func sample(t testing.TB, d disk.Disk, keys record.Keys) []record.Record {
 	check(t, created.Flush())
 	check(t, created.Close())
 	return records
+}
+
+func newHeader(number uint64) record.Header {
+	return record.NewHeader(record.Journal, number, record.CollectionID{1, 2, 3})
 }
 
 func read(t testing.TB, d disk.Disk, keys record.Keys) journal.Content {
@@ -99,6 +103,9 @@ func TestJournalComesBack(t *testing.T) {
 		}
 		if !reflect.DeepEqual(content.Records, records) {
 			t.Errorf("%s: the records came back as %v, want %v", name, content.Records, records)
+		}
+		if header := content.Header; header.Kind != record.Journal || header.Number != 3 || header.Collection != newHeader(3).Collection {
+			t.Errorf("%s: the header came back as %v", name, header)
 		}
 		if content.Damaged || !content.Closed {
 			t.Errorf("%s: damaged %t, closed %t, want only closed", name, content.Damaged, content.Closed)
@@ -180,7 +187,7 @@ func TestDamageIsSeen(t *testing.T) {
 // An interrupted write leaves something wrong only behind all other records.
 func TestDamageDiffersFromInterruptedWrite(t *testing.T) {
 	d := newDisk(t)
-	created, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 1})
+	created, err := journal.Create(d, "db", newHeader(3), encryption.Plain{}, journal.Start{First: 1})
 	check(t, err)
 	var ends []int64
 	for number := range uint64(3) {
@@ -239,7 +246,7 @@ func TestJournalThatCannotBeOpened(t *testing.T) {
 
 func TestDiscardedWrite(t *testing.T) {
 	d := newDisk(t)
-	created, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 1})
+	created, err := journal.Create(d, "db", newHeader(3), encryption.Plain{}, journal.Start{First: 1})
 	check(t, err)
 	write(t, created, document(1, "1"))
 	d.SetSpace(created.Size() + 10)
@@ -261,7 +268,7 @@ func TestDiscardedWriteStaysAwayAfterPowerFailure(t *testing.T) {
 		d := simulated.New(rand.New(rand.NewPCG(seed, 1)))
 		check(t, d.CreateFolder("db"))
 		check(t, d.FlushFolder(""))
-		created, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 1})
+		created, err := journal.Create(d, "db", newHeader(3), encryption.Plain{}, journal.Start{First: 1})
 		check(t, err)
 		check(t, d.FlushFolder("db"))
 		check(t, created.Write(document(1, "1")))
@@ -305,7 +312,7 @@ func TestListOfNewerVersion(t *testing.T) {
 
 func BenchmarkJournal(b *testing.B) {
 	folder := b.TempDir()
-	created, err := journal.Create(disk.System{}, folder, 3, encryption.Plain{}, journal.Start{First: 1})
+	created, err := journal.Create(disk.System{}, folder, newHeader(3), encryption.Plain{}, journal.Start{First: 1})
 	check(b, err)
 	r := document(1, strings.Repeat("x", 1000))
 	b.Run("write", func(b *testing.B) {
@@ -320,7 +327,7 @@ func BenchmarkJournal(b *testing.B) {
 		}
 	})
 	b.Run("read 64 MB", func(b *testing.B) {
-		large, err := journal.Create(disk.System{}, folder, 4, encryption.Plain{}, journal.Start{First: 1})
+		large, err := journal.Create(disk.System{}, folder, newHeader(4), encryption.Plain{}, journal.Start{First: 1})
 		check(b, err)
 		for number := uint64(1); large.Size() < 64<<20; number++ {
 			r.Number, r.ID = number, fmt.Sprint(number)
@@ -338,7 +345,7 @@ func TestEmptySize(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			d := newDisk(t)
 			start := journal.Start{First: 1, Files: []journal.FileInfo{{Number: 1, Salt: make([]byte, 32), Length: 64}}}
-			created, err := journal.Create(d, "db", 1, keys, start)
+			created, err := journal.Create(d, "db", newHeader(1), keys, start)
 			check(t, err)
 			if size, err := journal.EmptySize(start, keys); err != nil || size != created.Size() {
 				t.Errorf("EmptySize returned %d, %v, want %d", size, err, created.Size())
@@ -350,7 +357,7 @@ func TestEmptySize(t *testing.T) {
 // The earlier writes were on the drive when the journal was created. If they are missing later, something is damaged.
 func TestStartSaysWhatIsFlushed(t *testing.T) {
 	d := newDisk(t)
-	_, err := journal.Create(d, "db", 3, encryption.Plain{}, journal.Start{First: 12})
+	_, err := journal.Create(d, "db", newHeader(3), encryption.Plain{}, journal.Start{First: 12})
 	check(t, err)
 	whole := d.Content(path)
 	for _, sector := range []int{-1, 0, 4096} { // Each sector has at most one of the two copies.
@@ -370,7 +377,7 @@ func TestStartSaysWhatIsFlushed(t *testing.T) {
 func TestRepeatedStartSaysWhatIsFlushed(t *testing.T) {
 	d := newDisk(t)
 	start := journal.Start{First: 1, Files: []journal.FileInfo{{Number: 1, Salt: []byte("salt"), Length: 64}}}
-	created, err := journal.Create(d, "db", 3, encryption.Plain{}, start)
+	created, err := journal.Create(d, "db", newHeader(3), encryption.Plain{}, start)
 	check(t, err)
 	write(t, created, document(1, "1"))
 	write(t, created, record.Record{Kind: record.Closed, Number: 2, Proven: 1})

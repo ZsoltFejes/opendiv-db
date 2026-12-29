@@ -209,6 +209,17 @@ func (f hookedFile) Size() (int64, error) {
 
 var errTest = errors.New("only for this test")
 
+// newHeader returns the header for a new file of the collection. If there are no other files, any ID is right for it.
+func newHeader(t testing.TB, d *simulated.Disk, kind record.FileKind, number uint64) record.Header {
+	t.Helper()
+	for _, path := range files(t, d, "") {
+		if known, err := record.DecodeHeader(d.Content(path), encryption.Plain{}); err == nil {
+			return record.NewHeader(kind, number, known.Collection)
+		}
+	}
+	return record.NewHeader(kind, number, record.CollectionID{1, 2, 3})
+}
+
 // startJournal puts an empty journal in the place of that of a closed collection. So the data files have the only copy of everything.
 func startJournal(t testing.TB, d *simulated.Disk) {
 	t.Helper()
@@ -225,7 +236,7 @@ func startJournal(t testing.TB, d *simulated.Disk) {
 	for _, old := range files(t, d, ".journal") {
 		d.SetContent(old, nil)
 	}
-	created, err := journal.Create(d, folder, number, encryption.Plain{}, journal.Start{First: last + 1, Files: list})
+	created, err := journal.Create(d, folder, newHeader(t, d, record.Journal, number), encryption.Plain{}, journal.Start{First: last + 1, Files: list})
 	check(t, err)
 	check(t, created.Flush())
 	check(t, created.Close())

@@ -572,3 +572,38 @@ func TestFollowerGetsOnlyItsPart(t *testing.T) {
 		}
 	}
 }
+
+// The drive was full, so closing left a journal with everything. Then a document is damaged in the data file, and a program only reads.
+// It changes nothing, so the journal stays, with the only copy of the document. That copy must last until a program writes again.
+func TestJournalStaysWhileNobodyWrites(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "apple", "1")
+	write(t, s, "pear", "1")
+	check(t, s.CloseWithJournal())
+	d.Restart()
+	left := files(t, d, journal.Suffix)
+	path := files(t, d, datafile.Suffix)[0]
+	content := d.Content(path)
+	content[bytes.LastIndex(content, []byte("\xffODR"))-1] ^= 1 // the end of the first document
+	d.SetContent(path, content)
+	for range 3 {
+		s = open(t, d, plain())
+		if _, err := s.Read("apple"); !errors.Is(err, shelf.ErrUnreadable) {
+			t.Fatalf("Read returned %v, want ErrUnreadable", err)
+		}
+		check(t, s.Close())
+		d.Restart()
+		if now := files(t, d, journal.Suffix); !slices.Equal(now, left) {
+			t.Fatalf("there are the journals %v, want still %v", now, left)
+		}
+	}
+	s = open(t, d, plain())
+	write(t, s, "pear", "2")
+	check(t, s.Close())
+	d.Restart()
+	if now := files(t, d, journal.Suffix); slices.Equal(now, left) {
+		t.Fatalf("there are still the journals %v", now)
+	}
+	expect(t, open(t, d, plain()), map[string]string{"apple": "1", "pear": "2"})
+}

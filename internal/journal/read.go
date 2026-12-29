@@ -14,6 +14,7 @@ import (
 
 // Content is what a journal has.
 type Content struct {
+	Header record.Header
 	// Start is nil if it cannot be read.
 	Start *Start
 	// Proven is the last write that was on the drive when the start was written or repeated.
@@ -26,7 +27,6 @@ type Content struct {
 	// Closed says that the last record is record.Closed and that nothing is wrong.
 	Closed bool
 
-	header record.Header
 	// last is where the last record begins if nothing is wrong.
 	last int64
 }
@@ -62,7 +62,7 @@ func read(d disk.Disk, path string, number uint64, size int64, keys record.Keys)
 		return Content{}, err
 	}
 	reader := &reader{codec: codec, stored: stored, seen: make(map[uint64]bool)}
-	reader.found = Content{header: header, Damaged: !intact || !complete}
+	reader.found = Content{Header: header, Damaged: !intact || !complete}
 	if err := reader.readAll(); err != nil {
 		return Content{}, err
 	}

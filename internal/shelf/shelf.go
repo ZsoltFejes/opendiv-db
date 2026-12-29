@@ -67,6 +67,8 @@ type Shelf struct {
 	folder   string
 	settings Settings
 	lock     disk.Lock
+	// id is in each file of the collection. It never changes after Open.
+	id record.CollectionID
 
 	// structure is held while files are created, replaced or closed.
 	structure sync.Mutex
@@ -155,6 +157,10 @@ func (s *Shelf) open() error {
 		return err
 	}
 	if len(found.journals) == 0 && len(found.data) == 0 {
+		// Files that another program created and removed must not come back after a power failure, because they have another ID.
+		if err := s.flushFolder(); err != nil {
+			return err
+		}
 		return s.create()
 	}
 	journals, err := s.readJournals(found.journals)
@@ -218,6 +224,10 @@ func (s *Shelf) newNumber() (uint64, error) {
 
 // create makes the files of a new collection. Nothing can be confirmed before all of them and their names are on the drive.
 func (s *Shelf) create() error {
+	// If another program has begun to create the collection, there can be files with its ID again after a power failure.
+	if s.id == (record.CollectionID{}) {
+		s.id = record.NewCollectionID()
+	}
 	first, err := s.createMember(successor{part: part.Part{}, fill: func(*datafile.File) error { return nil }})
 	if err != nil {
 		return err
@@ -270,13 +280,14 @@ func (s *Shelf) readJournals(numbers []uint64) ([]journal.Content, error) {
 	return contents, nil
 }
 
-// openEnded opens a collection that was closed. It changes nothing, and reads no data file. It reports false if the files are not as
-// Close left them, or if there are others that nobody needs.
+// openEnded opens a collection that was closed. It changes nothing, and reads only the headers of the data files. It reports false if the
+// files are not as Close left them, or if there are others that nobody needs.
 func (s *Shelf) openEnded(found foundFiles, journals []journal.Content) (isOpen bool, err error) {
 	// Close writes a list, and then that everything was flushed.
 	if len(journals) != 1 || !journals[0].Closed {
 		return false, nil
 	}
+	s.id = journals[0].Header.Collection // If the data files belong to another collection, they are not as this journal says.
 	records := journals[0].Records
 	if len(records) < 2 || records[len(records)-2].Kind != record.List {
 		return false, nil
@@ -288,6 +299,9 @@ func (s *Shelf) openEnded(found foundFiles, journals []journal.Content) (isOpen 
 	replaced, leftover, err := sortOut(found.data, files, records)
 	if err != nil || len(leftover) > 0 {
 		return false, err
+	}
+	if s.hasForeign(found.data) { // It can also be in the place of a file that nobody needs, and must not be deleted as that.
+		return false, nil
 	}
 	opened := make([]*member, 0, len(files))
 	for _, info := range files {

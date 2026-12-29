@@ -13,6 +13,8 @@ import (
 
 const testKey = "only for tests, 26 characters"
 
+var testCollection = record.CollectionID{1, 2, 3, 15: 16}
+
 func newKeys(t testing.TB, key string) *encryption.Keys {
 	t.Helper()
 	keys, err := encryption.NewKeys(key, "salt")
@@ -39,7 +41,7 @@ func encodeHeader(t testing.TB, header record.Header, keys record.Keys) []byte {
 
 func TestHeaderComesBack(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
-		for _, header := range []record.Header{record.NewHeader(record.DataFile, 7), record.NewHeader(record.Journal, 1<<40)} {
+		for _, header := range []record.Header{record.NewHeader(record.DataFile, 7, testCollection), record.NewHeader(record.Journal, 1<<40, testCollection)} {
 			encoded := encodeHeader(t, header, keys)
 			if len(encoded) != record.HeaderSize {
 				t.Errorf("the header has %d bytes, want %d", len(encoded), record.HeaderSize)
@@ -52,7 +54,7 @@ func TestHeaderComesBack(t *testing.T) {
 }
 
 func TestSaltsDiffer(t *testing.T) {
-	if one, other := record.NewHeader(record.DataFile, 1), record.NewHeader(record.DataFile, 1); one.Salt == other.Salt {
+	if one, other := record.NewHeader(record.DataFile, 1, testCollection), record.NewHeader(record.DataFile, 1, testCollection); one.Salt == other.Salt {
 		t.Error("two files have the same salt")
 	}
 }
@@ -60,7 +62,7 @@ func TestSaltsDiffer(t *testing.T) {
 // Damage must not look like a wrong key.
 func TestDamagedHeaderIsNoWrongKey(t *testing.T) {
 	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
-		encoded := encodeHeader(t, record.NewHeader(record.DataFile, 7), keys)
+		encoded := encodeHeader(t, record.NewHeader(record.DataFile, 7, testCollection), keys)
 		for place := range encoded {
 			damaged := bytes.Clone(encoded)
 			damaged[place] ^= 0x10
@@ -76,10 +78,40 @@ func TestDamagedHeaderIsNoWrongKey(t *testing.T) {
 	})
 }
 
+func TestCollectionIDsDiffer(t *testing.T) {
+	if one, other := record.NewCollectionID(), record.NewCollectionID(); one == other || one == (record.CollectionID{}) {
+		t.Errorf("two collections have the IDs %x and %x", one, other)
+	}
+}
+
+// Somebody changes the ID and the checksum. Without encryption, nobody can notice that.
+func TestCollectionIDIsAuthenticated(t *testing.T) {
+	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
+		header := record.NewHeader(record.DataFile, 7, testCollection)
+		encoded := encodeHeader(t, header, keys)
+		header.Collection[5]++
+		place := bytes.Index(encoded, testCollection[:])
+		if place < 0 {
+			t.Fatal("the header does not have the ID")
+		}
+		encoded[place+5]++
+		sum := crc32.Checksum(encoded[:record.HeaderSize-4], crc32.MakeTable(crc32.Castagnoli))
+		binary.LittleEndian.PutUint32(encoded[record.HeaderSize-4:], sum)
+		decoded, err := record.DecodeHeader(encoded, keys)
+		if _, isPlain := keys.(encryption.Plain); isPlain {
+			if err != nil || decoded != header {
+				t.Errorf("DecodeHeader returned %v, %v, want the header with the other ID", decoded, err)
+			}
+		} else if !errors.Is(err, record.ErrWrongKey) {
+			t.Errorf("DecodeHeader returned %v, want ErrWrongKey", err)
+		}
+	})
+}
+
 func TestWrongKey(t *testing.T) {
 	right, wrong := newKeys(t, testKey), newKeys(t, testKey+"!")
-	encrypted := encodeHeader(t, record.NewHeader(record.Journal, 7), right)
-	plain := encodeHeader(t, record.NewHeader(record.Journal, 7), encryption.Plain{})
+	encrypted := encodeHeader(t, record.NewHeader(record.Journal, 7, testCollection), right)
+	plain := encodeHeader(t, record.NewHeader(record.Journal, 7, testCollection), encryption.Plain{})
 	for name, test := range map[string]struct {
 		content []byte
 		keys    record.Keys
@@ -95,10 +127,10 @@ func TestWrongKey(t *testing.T) {
 }
 
 func TestHeaderOfNewerVersion(t *testing.T) {
-	encoded := encodeHeader(t, record.NewHeader(record.Journal, 7), encryption.Plain{})
+	encoded := encodeHeader(t, record.NewHeader(record.Journal, 7, testCollection), encryption.Plain{})
 	encoded[7]++
-	sum := crc32.Checksum(encoded[:68], crc32.MakeTable(crc32.Castagnoli))
-	binary.LittleEndian.PutUint32(encoded[68:], sum)
+	sum := crc32.Checksum(encoded[:record.HeaderSize-4], crc32.MakeTable(crc32.Castagnoli))
+	binary.LittleEndian.PutUint32(encoded[record.HeaderSize-4:], sum)
 	if _, err := record.DecodeHeader(encoded, encryption.Plain{}); !errors.Is(err, record.ErrNewerVersion) || errors.Is(err, record.ErrDamaged) {
 		t.Errorf("DecodeHeader returned %v, want only ErrNewerVersion", err)
 	}
