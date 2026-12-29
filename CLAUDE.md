@@ -104,7 +104,7 @@ The only part that prints, exits, or knows about settings, signals and environme
 - **A certificate that exists is never changed**, because the clients trust exactly that one.
 - **The program creates files that only its user can read** (`keepFilesPrivate`), because a database may be without encryption. What others may read, such as the certificate and its folder, needs an explicit `Chmod`.
 - **`cmd/opendivdb/Dockerfile.dockerignore` lets only `go.mod`, `go.sum`, `*.go` and `LICENSES.txt` through**, so that no key or database gets into the image. A file for `go:embed` must be added there.
-- **`cmd/opendivdb/LICENSES.txt` has the unchanged licenses of everything in the program.** After a module was added or updated, or a newer Go has other texts, `TestLicences` says what is missing.
+- **`cmd/opendivdb/LICENSES.txt` has the unchanged licenses of everything in the program.** After a module was added or updated, or a newer Go has other texts, `TestLicences` says which text is wrong. It does not find new files of Go or of a module that have a notice of their own only in their source, so look for those after such an update, and add those of Go to `goNotices`.
 - **Numbers in filters** (`number.go`): integers are compared exactly, because `float64` confuses large ones. Floats are compared as `float64`, because the file holds their shortest text and not their exact value.
 
 ## File format
