@@ -2,6 +2,7 @@ package main
 
 import (
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,37 +15,61 @@ const (
 	statusInterval = 500 * time.Millisecond
 	// longestBehind is how long the backup may not be up to date without a warning, and the time between two warnings.
 	longestBehind = time.Hour
-	// notCopiedPause is the shortest time between two reports of documents that could not be copied. During a comparison, their
-	// number can grow with each look.
-	notCopiedPause = time.Minute
-	// mostListed is how many of them a report names.
+	// reportPause is for what can change with each look: a connection that comes and goes, and documents that could not be copied
+	// while both copies are compared. After a report, the next one about the same waits so long.
+	reportPause = time.Minute
+	// mostListed is how many documents a report names. The one at the end names all that the status has.
 	mostListed = 10
 )
 
 // statusLog writes what changes in the status of a backup. One goroutine at a time can use it.
 type statusLog struct {
 	log *slog.Logger
-	// works says that the last line about the connection was a good one. If it was not, problem is what it said.
-	works   bool
-	problem string
-	// wasUpToDate says that the backup was up to date since the start, and isUpToDate that this is the last that the log says.
-	wasUpToDate, isUpToDate bool
+	// ending says that this is the last look, so nothing can wait.
+	ending bool
+
+	// connection is the present one, and loggedConnection what the log says.
+	connection, loggedConnection connection
+	connectionReported           time.Time
+	// interruptions is how often the connection was lost since the last line about it.
+	interruptions int
+
+	// wasUpToDate says that the log has the line for the first time, and saysUpToDate that no later line says something else. The
+	// backup can have fallen behind since. Only the last line of the main copy says that it has every change.
+	wasUpToDate, saysUpToDate bool
 	// Only a later time than notUpToDate shows that the backup is up to date again.
 	notUpToDate time.Time
 	// upToDate is when the backup was up to date the last time, or the time of the start.
 	upToDate time.Time
 	warned   time.Time
 
-	notCopied         int
+	loggedNotCopied   notCopiedReport
 	notCopiedReported time.Time
+	// hasCompared says that notCopied is about all documents. Before the first comparison, the backup does not know them.
+	hasCompared bool
+	notCopied   int
 }
+
+// connection is whether copying works, or the problem if there was one.
+type connection struct {
+	works   bool
+	problem string
+}
+
+// notCopiedReport is what the status says about documents that could not be copied. It names only the first ones.
+type notCopiedReport struct {
+	count int
+	named []namedDocument
+}
+
+type namedDocument struct{ collection, id, reason string }
 
 func newStatusLog(log *slog.Logger, started time.Time) *statusLog {
 	return &statusLog{log: log, upToDate: started}
 }
 
-// follow looks at the status again and again until ended is closed. The package replication does not tell when it changes. In the
-// end, it writes at once which documents could not be copied, because the backup may be promoted next.
+// follow looks at the status again and again until ended is closed, and then once more. The package replication does not tell when
+// the status changes.
 func (l *statusLog) follow(status func() replication.Status, ended <-chan struct{}) {
 	ticker := time.NewTicker(statusInterval)
 	defer ticker.Stop()
@@ -53,54 +78,106 @@ func (l *statusLog) follow(status func() replication.Status, ended <-chan struct
 		case <-ticker.C:
 			l.add(status(), time.Now())
 		case <-ended:
-			l.notCopiedReported = time.Time{}
-			l.addNotCopied(status(), time.Now())
+			l.ending = true
+			l.add(status(), time.Now())
 			return
 		}
 	}
 }
 
+// notCopiedAtEnd returns how many documents could not be copied, or "unknown". Both copies must have been compared for the number,
+// which a backup cannot do if it is started again after the main copy has ended.
+func (l *statusLog) notCopiedAtEnd() any {
+	if !l.hasCompared {
+		return "unknown"
+	}
+	return l.notCopied
+}
+
 // add writes what is different in a status, which is the current one at the time now.
 func (l *statusLog) add(status replication.Status, now time.Time) {
-	l.addProblem(status, now)
+	l.addConnection(status, now)
 	l.addNotCopied(status, now)
 	l.addUpToDate(status, now)
 }
 
-// addProblem does not write anything when the connection is lost without a problem: the problem follows at once, unless the
-// program stops.
-func (l *statusLog) addProblem(status replication.Status, now time.Time) {
-	switch {
-	case status.Problem != nil:
-		if problem := status.Problem.Error(); l.works || problem != l.problem {
-			l.log.Warn("nothing can be copied at the moment", "problem", problem)
-			l.works, l.problem = false, problem
-			l.isUpToDate, l.notUpToDate = false, now
-		}
-	case status.Connected && !l.works:
-		l.log.Info("connected to the main copy")
-		l.works = true
-	}
+// mustWait returns whether a report comes too early after the last one.
+func (l *statusLog) mustWait(reported, now time.Time) bool {
+	return !l.ending && !reported.IsZero() && now.Sub(reported) < reportPause
 }
 
-func (l *statusLog) addNotCopied(status replication.Status, now time.Time) {
-	count := status.NotCopiedCount
-	if count == l.notCopied || !l.notCopiedReported.IsZero() && now.Sub(l.notCopiedReported) < notCopiedPause {
-		return
-	}
-	l.notCopied, l.notCopiedReported = count, now
-	if count == 0 {
-		l.log.Info("there are no documents any more that could not be copied", "count", count)
-		return
-	}
-	listed := status.NotCopied[:min(len(status.NotCopied), mostListed)]
-	l.log.Warn("some documents could not be copied", "count", count, "listed", len(listed))
-	for _, document := range listed {
-		attributes := []any{"collection", document.Collection}
-		if document.ID != "" { // Otherwise it is the whole collection.
-			attributes = append(attributes, "id", document.ID)
+// addConnection writes an interruption and its end at once. Others that follow within the pause are only counted, and after it, one
+// line says how the connection is then.
+//
+// It does not write anything when the connection is lost without a problem: the problem follows at once, unless the program stops.
+func (l *statusLog) addConnection(status replication.Status, now time.Time) {
+	switch {
+	case status.Problem != nil:
+		if l.connection.works {
+			l.interruptions++
+			l.notUpToDate = now
 		}
-		l.log.Warn("not copied", append(attributes, "reason", reasonFor(document))...)
+		l.connection = connection{problem: status.Problem.Error()}
+	case status.Connected:
+		l.connection = connection{works: true}
+	}
+	if l.connection == l.loggedConnection && l.interruptions == 0 {
+		return
+	}
+	isEnd := l.connection.works && l.interruptions == 0
+	if !isEnd {
+		if l.mustWait(l.connectionReported, now) {
+			return
+		}
+		l.connectionReported = now
+	}
+	var attributes []any
+	if !l.connection.works {
+		attributes = append(attributes, "problem", l.connection.problem)
+	}
+	if l.interruptions > 1 || l.connection.works && l.interruptions > 0 {
+		attributes = append(attributes, "interruptions", l.interruptions)
+	}
+	if l.connection.works {
+		l.log.Info("connected to the main copy", attributes...)
+	} else {
+		l.log.Warn("nothing can be copied at the moment", attributes...)
+	}
+	l.loggedConnection, l.interruptions, l.saysUpToDate = l.connection, 0, false
+}
+
+// addNotCopied compares the documents and not only their number. The end of the log always names them, because the main copy refers
+// to it, and because a change beyond the documents that the status names cannot be seen.
+func (l *statusLog) addNotCopied(status replication.Status, now time.Time) {
+	l.hasCompared, l.notCopied = !status.UpToDate.IsZero(), status.NotCopiedCount
+	report := notCopiedReport{count: status.NotCopiedCount}
+	for _, document := range status.NotCopied {
+		report.named = append(report.named, namedDocument{document.Collection, document.ID, reasonFor(document)})
+	}
+	isSame := report.count == l.loggedNotCopied.count && slices.Equal(report.named, l.loggedNotCopied.named)
+	if isSame && (!l.ending || report.count == 0) || l.mustWait(l.notCopiedReported, now) {
+		return
+	}
+	l.loggedNotCopied, l.notCopiedReported = report, now
+	if report.count == 0 {
+		l.log.Info("there are no documents any more that could not be copied", "count", 0)
+		return
+	}
+	listed := report.named
+	if !l.ending {
+		listed = listed[:min(len(listed), mostListed)]
+	}
+	message := "some documents could not be copied"
+	if report.count > len(listed) {
+		message += ", more than are named here"
+	}
+	l.log.Warn(message, "count", report.count, "listed", len(listed))
+	for _, document := range listed {
+		attributes := []any{"collection", document.collection}
+		if document.id != "" { // Otherwise it is the whole collection.
+			attributes = append(attributes, "id", document.id)
+		}
+		l.log.Warn("not copied", append(attributes, "reason", document.reason)...)
 	}
 }
 
@@ -114,18 +191,20 @@ func reasonFor(document replication.NotCopied) string {
 	return reason
 }
 
+// addUpToDate never delays the line for the first time, because somebody can wait for it before a switch-over. Later ones follow
+// the lines about the connection.
 func (l *statusLog) addUpToDate(status replication.Status, now time.Time) {
 	if status.UpToDate.After(l.upToDate) {
 		l.upToDate = status.UpToDate
 	}
-	switch {
-	case !l.works || l.isUpToDate || !status.UpToDate.After(l.notUpToDate):
-	case l.wasUpToDate:
-		l.log.Info("up to date again", "not_copied", status.NotCopiedCount)
-		l.isUpToDate = true
-	default:
+	switch isLogged := l.connection == l.loggedConnection && l.interruptions == 0; {
+	case !l.connection.works || !status.UpToDate.After(l.notUpToDate):
+	case !l.wasUpToDate:
 		l.log.Info("up to date for the first time since the start", "not_copied", status.NotCopiedCount)
-		l.isUpToDate, l.wasUpToDate = true, true
+		l.wasUpToDate, l.saysUpToDate = true, true
+	case isLogged && !l.saysUpToDate:
+		l.log.Info("up to date again", "not_copied", status.NotCopiedCount)
+		l.saysUpToDate = true
 	}
 	if now.Sub(l.upToDate) <= longestBehind || now.Sub(l.warned) <= longestBehind {
 		return
@@ -135,6 +214,5 @@ func (l *statusLog) addUpToDate(status replication.Status, now time.Time) {
 		attributes = append(attributes, "problem", status.Problem)
 	}
 	l.log.Warn("not up to date for more than an hour", attributes...)
-	l.warned = now
-	l.isUpToDate, l.notUpToDate = false, now
+	l.warned, l.notUpToDate, l.saysUpToDate = now, now, false
 }

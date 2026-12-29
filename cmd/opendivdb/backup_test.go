@@ -56,7 +56,13 @@ func TestBackup(t *testing.T) {
 		t.Errorf("the backup reported %d connections, want 2", len(connected))
 	}
 	copying.stop()
-	copying.waitFor("stopping", "terminated")
+	// The damaged document is named again at the end, and nothing comes after this line.
+	if lines := copying.lines(); !strings.Contains(lines[len(lines)-1], "msg=stopping") || !strings.Contains(lines[len(lines)-1], "terminated") || !strings.Contains(lines[len(lines)-1], "not_copied=1") {
+		t.Errorf("the last line of the backup is %q", lines[len(lines)-1])
+	}
+	if named := copying.lines("not copied", "id=damaged"); len(named) != 2 {
+		t.Errorf("the damaged document is named %d times, want 2", len(named))
+	}
 	if found := copying.lines("up to date for the first time"); len(found) != 1 {
 		t.Errorf("the backup was up to date for the first time %d times", len(found))
 	}
@@ -200,6 +206,68 @@ func TestLastRequestReachesTheBackup(t *testing.T) {
 	if _, err := other.open().Collection("Fruits").Document("apple"); err != nil {
 		t.Errorf("the last document is not in the backup: %v", err)
 	}
+}
+
+// Two documents cannot be copied one after the other within a minute. serve then says that the end of the log of the backup names
+// what is missing, so the second one must be there.
+func TestEndOfTheLogNamesWhatIsMissing(t *testing.T) {
+	needSignals(t)
+	t.Parallel()
+	main := newSystem(t, mainSettings)
+	folder := caseSensitiveFolder(t)
+	main.file = writeFile(t, strings.Replace(mainSettings, `path: "data"`, fmt.Sprintf("path: %q", folder), 1), main.folder, "opendivdb.yml")
+	serving := main.serve()
+	database := main.connect(serving)
+	other := followed(t, serving)
+	if isCaseSensitive(t, other.folder) {
+		t.Skip("both disks tell letter case apart")
+	}
+	copying := other.start("backup")
+	copying.waitFor("up to date for the first time")
+	main.write(database, "Fruits", "Apple")
+	main.write(database, "Fruits", "apple")
+	copying.waitFor("not copied", "id=apple")
+	if err := database.Collection("Fruits").Delete(t.Context(), "apple"); err != nil {
+		t.Fatal(err)
+	}
+	main.write(database, "Fruits", "Pear")
+	main.write(database, "Fruits", "pear")
+	serving.stop()
+	serving.waitFor("a connected backup has every change that could be copied")
+	copying.stop()
+	copying.waitFor("not copied", "id=pear")
+	copying.waitFor("msg=stopping", "not_copied=1")
+	// Started again, it cannot know this without the main copy, so it must not say that nothing is missing.
+	again := other.start("backup")
+	again.waitFor("nothing can be copied at the moment")
+	again.stop()
+	again.waitFor("msg=stopping", "not_copied=unknown")
+}
+
+// caseSensitiveFolder returns a folder on a disk that tells letter case apart.
+func caseSensitiveFolder(t *testing.T) string {
+	t.Helper()
+	disk := os.Getenv("OPENDIVDB_TEST_DISK")
+	if disk == "" {
+		t.Skip("OPENDIVDB_TEST_DISK is not set")
+	}
+	folder, err := os.MkdirTemp(disk, "opendivdb-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(folder) })
+	if !isCaseSensitive(t, folder) {
+		t.Skip("the disk of OPENDIVDB_TEST_DISK does not tell letter case apart")
+	}
+	return folder
+}
+
+func isCaseSensitive(t *testing.T, folder string) bool {
+	t.Helper()
+	file := writeFile(t, "", folder, "letter-case")
+	defer os.Remove(file)
+	_, err := os.Stat(filepath.Join(folder, "LETTER-CASE"))
+	return err != nil
 }
 
 // possible has the values that a document can have after everything that a writer did. "" means that there is none.

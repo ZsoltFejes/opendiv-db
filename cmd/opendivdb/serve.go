@@ -159,7 +159,8 @@ func (s servers) serve(ctx context.Context) error {
 }
 
 // waitForBackup writes into the log whether a backup has everything. It claims no more than the server knows: without an answer,
-// the backup can have everything nevertheless, and with one, documents can be missing that could not be read or stored.
+// the backup can have everything nevertheless, and with one, documents can be missing that could not be read or stored. Only the
+// backup knows those, and only when it has ended in the right way, its log certainly names them.
 func (s servers) waitForBackup(limit time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
@@ -168,5 +169,5 @@ func (s servers) waitForBackup(limit time.Duration) {
 		s.log.Warn("could not confirm that a backup has every change", "waited", time.Since(started).Round(time.Millisecond), "reason", err)
 		return
 	}
-	s.log.Info("a connected backup has every change, except for documents that its log reports as not copied")
+	s.log.Info("a connected backup has every change that could be copied. When it is stopped, the end of its log says what could not")
 }

@@ -97,10 +97,11 @@ func newLog() *slog.Logger {
 }
 
 // logStop writes why the program stops, which is an error unless somebody sent a signal.
-func logStop(log *slog.Logger, reason error) {
+func logStop(log *slog.Logger, reason error, attributes ...any) {
+	attributes = append([]any{"reason", reason}, attributes...)
 	if errors.Is(reason, errSignal) {
-		log.Info("stopping", "reason", reason)
+		log.Info("stopping", attributes...)
 	} else {
-		log.Error("stopping", "reason", reason)
+		log.Error("stopping", attributes...)
 	}
 }

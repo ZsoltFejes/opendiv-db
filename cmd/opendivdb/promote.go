@@ -12,6 +12,7 @@ import (
 const afterPromoting = `The backup is an ordinary database now.
 
 If "opendivdb backup" still runs here, it ends with an error by itself, and changes that it did not have yet are missing.
+Documents that its log names as "not copied" at the end are missing too, or older than on the main copy.
 
 What to do next:
 1. Make sure that the old main copy does not start again. Otherwise there are two databases that differ.

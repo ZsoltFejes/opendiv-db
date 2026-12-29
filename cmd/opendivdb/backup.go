@@ -29,7 +29,9 @@ func backupCommand(file string, _ io.Writer) error {
 	return backup(ctx, options, newLog())
 }
 
-// backup follows the main copy until ctx ends.
+// backup follows the main copy until ctx ends. Its last line has the number of documents that could not be copied, and the lines
+// before name them, or the first 100 if there are more. If the program is killed, that line is missing, and nobody knows whether
+// the log names all.
 func backup(ctx context.Context, options backupOptions, log *slog.Logger) error {
 	log.Info("starting the backup", "version", version, "main", options.mainAddress)
 	for _, warning := range options.warnings {
@@ -42,7 +44,8 @@ func backup(ctx context.Context, options backupOptions, log *slog.Logger) error 
 
 	ended := make(chan struct{})
 	var watching sync.WaitGroup
-	watching.Go(func() { newStatusLog(log, time.Now()).follow(opened.Status, ended) })
+	written := newStatusLog(log, time.Now())
+	watching.Go(func() { written.follow(opened.Status, ended) })
 	err = opened.Run(ctx)
 	close(ended)
 	watching.Wait()
@@ -52,10 +55,10 @@ func backup(ctx context.Context, options backupOptions, log *slog.Logger) error 
 	}
 	if err != nil {
 		err = fmt.Errorf("the backup gave up: %w", err)
-		logStop(log, err)
+		logStop(log, err, "not_copied", written.notCopiedAtEnd())
 		return err
 	}
-	logStop(log, context.Cause(ctx))
+	logStop(log, context.Cause(ctx), "not_copied", written.notCopiedAtEnd())
 	return nil
 }
 
