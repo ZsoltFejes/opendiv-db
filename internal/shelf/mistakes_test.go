@@ -1130,3 +1130,31 @@ func TestWritesForDamagedFileOutliveTheirJournal(t *testing.T) {
 		}
 	}
 }
+
+// A program ends while it creates a collection, and the next one while it recovers that. Then the power fails. Nothing was ever written, so
+// the collection must open, whatever is left of the journals of both.
+func TestInterruptedCreationIsNoLoss(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(20) {
+		for first, isCreated := 0, false; !isCreated; first++ {
+			for second, isOpened := 0, false; !isOpened; second++ {
+				d := newDisk(t).Clone(rand.New(rand.NewPCG(seed, uint64(1000*first+second))))
+				d.StopAfter(first)
+				_, err := shelf.Open(d, folder, plain())
+				isCreated = err == nil
+				d.Restart()
+				d.StopAfter(second)
+				_, err = shelf.Open(d, folder, plain())
+				isOpened = err == nil
+				d.FailPower()
+				s, err := shelf.Open(d, folder, plain())
+				if err != nil {
+					t.Fatalf("seed %d, stopped at operation %d and then at %d: %v", seed, first, second, err)
+				}
+				write(t, s, "apple", "1")
+				d.Restart()
+				expect(t, open(t, d, plain()), map[string]string{"apple": "1"})
+			}
+		}
+	}
+}

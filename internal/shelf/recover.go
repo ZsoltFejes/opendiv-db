@@ -208,14 +208,16 @@ func (r *recovery) checkNeverUsed() error {
 	if err != nil {
 		return err
 	}
+	// The journal that is created together with the collection comes directly after its data file. It is only removed when a later journal is
+	// complete and on the drive, so if it is there, nothing that is missing in the others was ever used.
+	isFirst := func(number uint64) bool { return slices.Contains(r.data, number-1) }
+	hasContent = hasContent || len(r.journals) > 0 && !slices.ContainsFunc(r.journals, isFirst)
 	for _, number := range r.journals {
 		size, err := r.sizeOf(journal.Name(number))
 		if err != nil {
 			return err
 		}
-		// When it was created, that data file was on the drive already.
-		isFirst := slices.Contains(r.data, number-1)
-		hasContent = hasContent || size > empty || !isFirst
+		hasContent = hasContent || size > empty
 	}
 	if hasContent {
 		return fmt.Errorf("%w: no journal has a list of the data files", record.ErrDamaged)
@@ -298,6 +300,11 @@ func (r *recovery) keepWrites() error {
 			r.state.start.Copied = one.Number
 		}
 	}
+	// The last program can have ended before it flushed the folder. After a power failure, there must not be only an incomplete new journal,
+	// because that looks as if the collection had lost its documents.
+	if err := s.flushFolders(); err != nil {
+		return err
+	}
 	created, err := s.createJournal(s.journalNumber(), r.state.start, records)
 	if err != nil {
 		return err
@@ -318,8 +325,7 @@ func (r *recovery) keepWrites() error {
 // because a power failure would look like damage then. The record has no number, because behind a gap, the old journals and the ends of
 // the data files can still have writes with the next numbers.
 func (r *recovery) vouch() error {
-	// The last program can have ended before it flushed the folder above.
-	if err := r.shelf.flushFolders(); err != nil {
+	if err := r.shelf.flushFolder(); err != nil {
 		return err
 	}
 	return r.write(journal.RepeatedStart(r.state.start, r.state.last))
