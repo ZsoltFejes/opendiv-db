@@ -101,6 +101,73 @@ func TestLargeFileIsSplit(t *testing.T) {
 	}
 }
 
+func TestMaintainStops(t *testing.T) {
+	d := newDisk(t)
+	stopped := make(chan struct{})
+	var stopNow bool
+	hook := &flushHook{Disk: d, before: func(path string) error {
+		if stopNow && strings.HasSuffix(path, ".data") {
+			stopNow = false
+			close(stopped)
+		}
+		return nil
+	}}
+	settings := splitting()
+	settings.Stopped = stopped
+	s := open(t, hook, settings)
+	halves := [2]part.Part{}
+	halves[0], halves[1] = part.Part{}.Halves()
+	want := map[string]string{}
+	add := func(s *shelf.Shelf, half part.Part, count int) {
+		for _, id := range idsIn(half, count) {
+			want[id] = id
+			write(t, s, id, id)
+		}
+	}
+	add(s, halves[0], 4)
+	add(s, halves[1], 4)
+	maintain(t, s)
+	add(s, halves[0], 20)
+	add(s, halves[1], 20)
+	if len(s.Parts()) != 2 {
+		t.Fatalf("there are the files %v, want 2", s.Parts())
+	}
+
+	stopNow = true
+	check(t, s.Maintain())
+	if len(s.Parts()) != 3 {
+		t.Errorf("Maintain stopped with the files %v, want only one of the two split", s.Parts())
+	}
+	if gone := maintain(t, s); len(gone) > 0 {
+		t.Errorf("after the stop, Maintain replaced the files %v", gone)
+	}
+	expect(t, s, want)
+	check(t, s.Close())
+
+	// The first change of a file that is too large asks for the work again, also for the other files.
+	isAsked := false
+	settings.Stopped, settings.NeedsWork = nil, func() { isAsked = true }
+	s = open(t, d, settings)
+	if isAsked {
+		t.Error("opening the collection asked for work, so the comment of Maintain is wrong")
+	}
+	expect(t, s, want)
+	add(s, halves[0], 1)
+	add(s, halves[1], 1)
+	if !isAsked {
+		t.Error("nobody asked for the work that was left")
+	}
+	for range 3 {
+		maintain(t, s)
+	}
+	for number := range s.Parts() {
+		if records := dataRecords(t, d, number); len(records) > 5 {
+			t.Errorf("file %d still has %d records", number, len(records))
+		}
+	}
+	expect(t, s, want)
+}
+
 func TestLargeContentIsSplit(t *testing.T) {
 	settings := splitting()
 	settings.Limits = shelf.Limits{Documents: 100, Bytes: 1000, OldBytes: 1 << 20}

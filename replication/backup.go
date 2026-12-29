@@ -35,7 +35,7 @@ type Backup struct {
 
 // OpenBackup returns a Backup that follows the Server at a TCP address such as "main.example:7400". Both need the same key.
 // The folder in config must be new or have been used for a backup before. Its encryption key can differ from that of the main
-// copy. Nothing is copied until Run is called.
+// copy. Nothing is copied until Run is called. Close must be called when the Backup is no longer needed.
 func OpenBackup(config opendivdb.Config, address, key string) (*Backup, error) {
 	encryption, err := clientTLS(key)
 	if err != nil {
@@ -54,13 +54,19 @@ func OpenBackup(config opendivdb.Config, address, key string) (*Backup, error) {
 		tls:      encryption,
 		dial:     (&net.Dialer{Timeout: longestDial}).DialContext,
 		readTime: longestReading,
-		board:    statusBoard{notCopied: make(map[opendivdb.DocumentName]report)},
+		board:    statusBoard{notCopied: make(map[subject]report)},
 	}, nil
 }
 
 // Database returns the copy for reading. Its methods that change documents return opendivdb.ErrReadOnly.
 func (b *Backup) Database() *opendivdb.Database {
 	return b.replica.Database()
+}
+
+// Close closes the copy, so that others can use its folder. End Run before. Otherwise, Run notices it within about a minute and
+// returns opendivdb.ErrClosed.
+func (b *Backup) Close() error {
+	return b.replica.Close()
 }
 
 // Status returns the current status. It can be called at any time.
@@ -71,7 +77,8 @@ func (b *Backup) Status() Status {
 // Run follows the main copy until ctx ends, and returns nil then. While something does not work, for example because the main
 // copy cannot be reached, it reports that in Status and keeps trying. It gives up and returns an error only if trying again
 // cannot help: ErrSafetyStop if the main copy is another database than before or was restored to an earlier state, and
-// opendivdb.ErrIdentity if the folder is no longer that of this backup. Nothing in the backup is changed then.
+// opendivdb.ErrIdentity if the folder is no longer that of this backup. Nothing in the backup is changed then. After Close, it
+// returns opendivdb.ErrClosed.
 func (b *Backup) Run(ctx context.Context) error {
 	if !b.running.CompareAndSwap(false, true) {
 		return errRunning
@@ -84,7 +91,7 @@ func (b *Backup) Run(ctx context.Context) error {
 	for {
 		err := follower.follow(ctx)
 		b.board.setConnected(false)
-		if errors.Is(err, ErrSafetyStop) || errors.Is(err, opendivdb.ErrIdentity) {
+		if errors.Is(err, ErrSafetyStop) || errors.Is(err, opendivdb.ErrIdentity) || errors.Is(err, opendivdb.ErrClosed) {
 			b.board.setProblem(err)
 			return fmt.Errorf("following the main copy: %w", err)
 		}

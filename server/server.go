@@ -53,8 +53,8 @@ const (
 	pingAnswerTime = 15 * time.Second
 	// stoppingTime is how long requests in progress can go on when the server stops.
 	stoppingTime = 5 * time.Second
-	// largestHeader has room for the longest names that any disk accepts, also if each of their bytes is escaped, together with
-	// largestPassword.
+	// largestHeader has room for the longest ID and the longest name of a collection that any disk accepts, also if each of their bytes is
+	// escaped, together with largestPassword.
 	largestHeader = 8 << 10
 	// requestsPerConnection is for HTTP/2. A client that has more at the same time opens another connection. It must not be less
 	// than 100, because Go's client sends that many before it knows the limit, and some of the requests above it would fail.

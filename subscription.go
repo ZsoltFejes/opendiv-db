@@ -38,13 +38,15 @@ func newSubscription(query *Query) (*Subscription, error) {
 // returned last, and skip results that were replaced in the meantime. A result differs if a document was added, removed
 // or written again, or if the same documents are in another order.
 //
-// Next returns the error of ctx when ctx ends, and ErrSubscriptionClosed after Unsubscribe. If the query fails, Next
-// returns that error, and the next call waits for another change.
+// Next returns the error of ctx when ctx ends, ErrSubscriptionClosed after Unsubscribe, and ErrClosed after the database was
+// closed. If the query fails, Next returns that error, and the next call waits for another change.
 func (s *Subscription) Next(ctx context.Context) ([]Document, error) {
 	select {
 	case s.turn <- struct{}{}:
 		defer func() { <-s.turn }()
 	case <-s.closed:
+		return nil, s.ended(ctx)
+	case <-s.query.repository.lifetime.ended:
 		return nil, s.ended(ctx)
 	case <-ctx.Done():
 		return nil, s.ended(ctx)
@@ -76,8 +78,11 @@ func (s *Subscription) ended(ctx context.Context) error {
 	case <-s.closed:
 		return ErrSubscriptionClosed
 	default:
-		return ctx.Err()
 	}
+	if err := s.query.repository.lifetime.check(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // waitForChange asks ended first, because a select with several ready cases picks one at random.
@@ -89,6 +94,7 @@ func (s *Subscription) waitForChange(ctx context.Context) error {
 	case <-s.changed:
 		return nil
 	case <-s.closed:
+	case <-s.query.repository.lifetime.ended:
 	case <-ctx.Done():
 	}
 	return s.ended(ctx)

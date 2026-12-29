@@ -327,7 +327,7 @@ func (n *node) settle(count int) {
 func (d *Disk) find(targetPath string) (*node, error) {
 	current := d.top
 	for part := range strings.SplitSeq(path.Clean(targetPath), "/") {
-		if part == "." {
+		if part == "." || part == "" { // Paths with and without a slash in front lead to the same.
 			continue
 		}
 		if !current.isFolder || current.names[part] == nil {

@@ -1,0 +1,105 @@
+// Package testdamage damages the files of a database on the drive, like a bad sector would. Only tests use it.
+package testdamage
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+)
+
+// Collection is the folder of a collection, and what its files are encrypted with.
+type Collection struct {
+	Folder string
+	// EncryptionKey is empty if nothing is encrypted.
+	EncryptionKey, Salt string
+}
+
+// Document changes a byte in the content of a document, in every copy that the data files and the journals have. The database can be open or
+// not.
+func (c Collection) Document(t testing.TB, id string) {
+	t.Helper()
+	count := 0
+	for _, path := range append(c.files(t, datafile.Suffix), c.files(t, journal.Suffix)...) {
+		content := read(t, path)
+		header, err := record.DecodeHeader(content, c.keys(t))
+		if err != nil {
+			t.Fatalf("reading %s: %v", path, err)
+		}
+		codec, err := record.NewCodec(header, c.keys(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for found := range codec.Search(content[record.HeaderSize:], record.HeaderSize) {
+			if found.Kind == record.Document && found.ID == id {
+				last := found.Position + found.Length - 1
+				overwrite(t, path, []byte{content[last] ^ 1}, last)
+				count++
+			}
+		}
+	}
+	if count == 0 {
+		t.Fatalf("%s has no document %q that could be damaged", c.Folder, id)
+	}
+}
+
+// DataFiles overwrites the content of all data files. If the database was closed before, so that the journal has no copy of the last writes,
+// nothing can be read any more.
+func (c Collection) DataFiles(t testing.TB) {
+	t.Helper()
+	paths := c.files(t, datafile.Suffix)
+	if len(paths) == 0 {
+		t.Fatalf("%s has no data file", c.Folder)
+	}
+	for _, path := range paths {
+		overwrite(t, path, make([]byte, len(read(t, path))-record.HeaderSize), record.HeaderSize)
+	}
+}
+
+func (c Collection) keys(t testing.TB) record.Keys {
+	t.Helper()
+	if c.EncryptionKey == "" {
+		return encryption.Plain{}
+	}
+	keys, err := encryption.NewKeys(c.EncryptionKey, c.Salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
+}
+
+func (c Collection) files(t testing.TB, suffix string) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(c.Folder, "*"+suffix))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
+func read(t testing.TB, path string) []byte {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return content
+}
+
+func overwrite(t testing.TB, path string, content []byte, position int64) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt(content, position); err != nil {
+		t.Error(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Error(err)
+	}
+}

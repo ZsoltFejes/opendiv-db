@@ -13,7 +13,7 @@ import (
 var allErrors = []error{
 	opendivdb.ErrNotFound, opendivdb.ErrChanged, opendivdb.ErrInvalidName, opendivdb.ErrUnreadable, opendivdb.ErrWrongKey,
 	opendivdb.ErrInvalidFilter, opendivdb.ErrReplica, opendivdb.ErrNotReplica, opendivdb.ErrReadOnly, opendivdb.ErrUnavailable,
-	opendivdb.ErrIdentity, opendivdb.ErrSubscriptionClosed,
+	opendivdb.ErrIdentity, opendivdb.ErrSubscriptionClosed, opendivdb.ErrInUse, opendivdb.ErrClosed,
 	protocol.ErrTooLarge, protocol.ErrTooManySubscriptions, protocol.ErrWrongPassword, protocol.ErrInvalidMessage,
 	protocol.ErrIncompleteMessage,
 }
@@ -34,7 +34,6 @@ func TestProblemKeepsError(t *testing.T) {
 		opendivdb.ErrInvalidName:         http.StatusBadRequest,
 		opendivdb.ErrUnreadable:          http.StatusInternalServerError,
 		opendivdb.ErrInvalidFilter:       http.StatusBadRequest,
-		opendivdb.ErrReplica:             http.StatusForbidden,
 		opendivdb.ErrReadOnly:            http.StatusForbidden,
 		opendivdb.ErrUnavailable:         http.StatusServiceUnavailable,
 		protocol.ErrTooLarge:             http.StatusRequestEntityTooLarge,
@@ -59,6 +58,14 @@ func TestProblemKeepsError(t *testing.T) {
 		if statusAgain, receivedAgain := transfer(t, received); statusAgain != status || !errors.Is(receivedAgain, want) {
 			t.Errorf("%v: sending it on gave %d and %v", want, statusAgain, receivedAgain)
 		}
+	}
+}
+
+// For the client, ErrClosed would mean that it was closed itself.
+func TestClosedDatabaseIsUnavailable(t *testing.T) {
+	status, received := transfer(t, fmt.Errorf("reading: %w", opendivdb.ErrClosed))
+	if status != http.StatusServiceUnavailable || !errors.Is(received, opendivdb.ErrUnavailable) || errors.Is(received, opendivdb.ErrClosed) {
+		t.Errorf("the client gets %v with status %d, want ErrUnavailable", received, status)
 	}
 }
 

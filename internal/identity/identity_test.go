@@ -423,57 +423,6 @@ func TestCountOfAnotherProgram(t *testing.T) {
 	}
 }
 
-func TestReload(t *testing.T) {
-	folder := t.TempDir()
-	path := filepath.Join(folder, FileName)
-	create(t, folder, mainState)
-	older := readContent(t, path)
-	first, err := Load(folder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := Load(folder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	setCount(t, first, 9)
-	if err := first.Change(func(state *State) {
-		state.Runs = append(state.Runs, Run{ID: "third", Count: 1})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := second.Reload(); err != nil {
-		t.Fatalf("Reload: %v", err)
-	}
-	if got, want := second.State(), first.State(); !reflect.DeepEqual(got, want) {
-		t.Errorf("after Reload the state is %+v, want %+v", got, want)
-	}
-	setCount(t, second, 2)
-
-	current := readContent(t, path)
-	for name, change := range map[string]func(state *State){
-		"another ID":    func(state *State) { state.ID = "another" },
-		"another role":  func(state *State) { state.Role = Backup },
-		"a missing run": func(state *State) { state.Runs = state.Runs[:2] },
-		"a lower count": func(state *State) { state.Runs[2].Count = 1 },
-	} {
-		state := second.State()
-		change(&state)
-		writeContent(t, path, encodeWithVersion(t, state, formatVersion))
-		if err := second.Reload(); !errors.Is(err, ErrReplaced) {
-			t.Errorf("Reload with %s returned %v, want ErrReplaced", name, err)
-		}
-	}
-	writeContent(t, path, older)
-	if err := second.Reload(); !errors.Is(err, ErrReplaced) {
-		t.Errorf("Reload of an older version returned %v, want ErrReplaced", err)
-	}
-	writeContent(t, path, current)
-	if err := second.Check(); err != nil {
-		t.Errorf("a failed Reload changed the state: %v", err)
-	}
-}
-
 // The program before may have ended between writing and flushing.
 func TestLoadedFileIsFlushedFirst(t *testing.T) {
 	folder := t.TempDir()

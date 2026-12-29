@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"unicode/utf8"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/server"
@@ -65,7 +64,7 @@ func (s settings) serveOptions(environment func(string) (string, bool)) (serveOp
 	if err != nil {
 		return serveOptions{}, err
 	}
-	warnings := append(s.databaseWarnings(database.EncryptionKey), passwordSource.fileWarnings(s.passwordFile)...)
+	warnings := append(s.databaseWarnings(), passwordSource.fileWarnings(s.passwordFile)...)
 	backupKey := ""
 	if s.backup.listen != "" {
 		warnings = append(warnings, backupKeySource.fileWarnings(s.backup.keyFile)...)
@@ -119,7 +118,7 @@ func (s settings) backupOptions(environment func(string) (string, bool)) (backup
 		database:    hide(database),
 		mainAddress: s.backup.main,
 		key:         hide(key),
-		warnings:    append(s.databaseWarnings(database.EncryptionKey), backupKeySource.fileWarnings(s.backup.keyFile)...),
+		warnings:    append(s.databaseWarnings(), backupKeySource.fileWarnings(s.backup.keyFile)...),
 	}, nil
 }
 
@@ -167,13 +166,15 @@ func (s settings) databaseConfig(environment func(string) (string, bool)) (opend
 	case key != "" && !s.database.encrypted:
 		return opendivdb.Config{}, fmt.Errorf("database.encrypted is false, but there is an encryption key (%s or %s)",
 			encryptionKeySource.setting, encryptionKeySource.variable)
+	case key != "" && len(key) < shortestEncryptionKey:
+		return opendivdb.Config{}, fmt.Errorf("the encryption key from %s has %d characters and needs at least %d, because somebody who gets the files could find a shorter one by trying",
+			encryptionKeySource.origin(), len(key), shortestEncryptionKey)
 	}
 	return opendivdb.Config{
 		Path:          path,
 		EncryptionKey: key,
 		Salt:          salt,
-		CacheTimeout:  s.database.cacheTimeout,
-		CacheLimit:    s.database.cacheLimit,
+		MemoryLimit:   s.database.memoryLimit,
 		FlushWrites:   s.database.flushWrites,
 	}, nil
 }
@@ -186,15 +187,9 @@ func (s settings) backupKey(environment func(string) (string, bool)) (string, er
 	return key, err
 }
 
-// recommendedKeyLength is the number of characters below which there is a warning about the encryption key. Existing databases can
-// have a shorter one.
-const recommendedKeyLength = 16
+// shortestEncryptionKey is what the package opendivdb asks for. The check here can say where the key comes from.
+const shortestEncryptionKey = 26
 
-func (s settings) databaseWarnings(encryptionKey string) []string {
-	var warnings []string
-	if encryptionKey != "" && utf8.RuneCountInString(encryptionKey) < recommendedKeyLength {
-		warnings = append(warnings, fmt.Sprintf("the encryption key has fewer than %d characters, so somebody who gets the files can find it by trying", recommendedKeyLength))
-	}
-	warnings = append(warnings, encryptionKeySource.fileWarnings(s.database.encryptionKeyFile)...)
-	return append(warnings, saltSource.fileWarnings(s.database.saltFile)...)
+func (s settings) databaseWarnings() []string {
+	return append(encryptionKeySource.fileWarnings(s.database.encryptionKeyFile), saltSource.fileWarnings(s.database.saltFile)...)
 }

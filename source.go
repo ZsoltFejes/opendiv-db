@@ -23,6 +23,8 @@ type Position struct {
 // Source is what a program needs to know about a database to copy it to a replica. It is safe for concurrent use.
 type Source struct {
 	identity *identity.File
+	// repository is that of the database. After its end, another program can change the identity file.
+	repository *repository
 
 	// mutex is held while the position changes.
 	mutex sync.Mutex
@@ -31,24 +33,32 @@ type Source struct {
 }
 
 // Source returns the Source of the database. The first call for a folder creates its identity file. Source returns ErrReplica
-// for the database of a replica, and ErrIdentity if the file is damaged.
+// for the database of a replica, and ErrIdentity if the file is damaged or the folder is no longer the one that was opened.
 func (d *Database) Source() (*Source, error) {
+	end, err := d.repository.lifetime.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer end()
 	d.sourceMutex.Lock()
 	defer d.sourceMutex.Unlock()
 	if d.source != nil {
 		return d.source, nil
 	}
-	file, err := identity.Load(d.folder)
-	if errors.Is(err, identity.ErrMissing) {
-		file, err = identity.Create(d.folder, identity.State{ID: rand.Text(), Role: identity.Main})
-	}
+	file, err := d.repository.identityInPlace(func() (*identity.File, error) {
+		file, err := identity.Load(d.path)
+		if errors.Is(err, identity.ErrMissing) {
+			return identity.Create(d.path, identity.State{ID: rand.Text(), Role: identity.Main})
+		}
+		return file, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("copying database: %w", identityError(err))
 	}
 	if file.State().Role != identity.Main {
-		return nil, fmt.Errorf("copying database: %w: %s", ErrReplica, d.folder)
+		return nil, fmt.Errorf("copying database: %w: %s", ErrReplica, d.path)
 	}
-	d.source = &Source{identity: file}
+	d.source = &Source{identity: file, repository: d.repository}
 	return d.source, nil
 }
 
@@ -60,39 +70,47 @@ func (s *Source) ID() string {
 // Check returns ErrIdentity if the folder is no longer the one that was opened, for example because its volume was
 // disconnected.
 func (s *Source) Check() error {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	return s.check()
+	end, err := s.repository.beginInPlace()
+	if err != nil {
+		return err
+	}
+	defer end()
+	return identityError(s.identity.Check())
 }
 
-// check is called with the mutex held. Two programs should not use a folder at once, but they can overlap for a moment while
-// the next version of a program starts. So it takes over what another program added to the identity file.
-func (s *Source) check() error {
-	err := s.identity.Check()
-	if errors.Is(err, identity.ErrReplaced) {
-		err = s.identity.Reload()
+// LookForCollections tries to open all collections that cannot be used, for example because a volume was not there. Changes.Next returns those
+// that can be used now. When LookForCollections returns, it has all that could be used when it was called. Otherwise, a collection is only
+// tried again when somebody asks for it, and at most once a second. It returns ErrClosed after the end of the database.
+func (s *Source) LookForCollections() error {
+	end, err := s.repository.lifetime.begin()
+	if err != nil {
+		return err
 	}
-	return identityError(err)
+	defer end()
+	s.repository.folder.LookNow()
+	return nil
 }
 
 // Advance returns a new position, which is on the drive before Advance returns. Whoever sends documents to a replica must read
 // them first, then call Advance, and send the position with them. Then a folder that was restored to an earlier state has
 // never reached the position of a document that it does not have.
 func (s *Source) Advance() (Position, error) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	if err := s.check(); err != nil {
+	end, err := s.repository.beginInPlace()
+	if err != nil {
 		return Position{}, err
 	}
+	defer end()
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 	if last := s.identity.LastRun(); s.run != "" && last.ID == s.run {
 		if err := s.identity.SetCount(last.Count + 1); err != nil {
 			return Position{}, identityError(err)
 		}
 		return Position{Run: s.run, Count: last.Count + 1}, nil
 	}
-	// Only the counter of the last run can be raised, so this Source needs a new run if another one added its own.
+	// This is known even if Change returns an error, because the run can be in the file then and must not be added again.
 	s.run = rand.Text()
-	err := s.identity.Change(func(state *identity.State) {
+	err = s.identity.Change(func(state *identity.State) {
 		state.Runs = append(state.Runs, identity.Run{ID: s.run, Count: 1})
 		if surplus := len(state.Runs) - runLimit; surplus > 0 {
 			state.Runs = state.Runs[surplus:]

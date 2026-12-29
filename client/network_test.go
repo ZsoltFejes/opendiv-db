@@ -79,7 +79,18 @@ func (s *setup) start(t testing.TB) {
 	if s.database, err = opendivdb.Open(opendivdb.Config{Path: s.folder}); err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, s.database)
 	s.serve(t, s.database)
+}
+
+// closeAtEnd closes a database or a replica at the end of a test, after everything that is started later has ended.
+func closeAtEnd(t testing.TB, database io.Closer) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("closing the database: %v", err)
+		}
+	})
 }
 
 // serve starts a server for the database. It runs until stop is called or the test ends.
@@ -215,7 +226,7 @@ func (s *setup) connect(t testing.TB) *Database {
 // expectData checks what is in a document of the server.
 func (s *setup) expectData(t testing.TB, collection, id, want string) {
 	t.Helper()
-	document, err := s.database.Collection(collection).Stored(id)
+	document, err := s.database.Collection(collection).Document(id)
 	if err != nil || string(document.Data) != want {
 		t.Errorf("%s/%s has %.100s, %v, want %.100s", collection, id, document.Data, err, want)
 	}

@@ -2,9 +2,6 @@ package replication
 
 import (
 	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +9,7 @@ import (
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
+// openDatabase closes the database when the test ends.
 func openDatabase(t testing.TB, config opendivdb.Config) *opendivdb.Database {
 	t.Helper()
 	if config.Path == "" {
@@ -21,48 +19,29 @@ func openDatabase(t testing.TB, config opendivdb.Config) *opendivdb.Database {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Logf("closing the database: %v", err) // Some tests make this impossible.
+		}
+	})
 	return database
 }
 
-// sampleDatabases returns a copy of each database in testdata, by version and kind.
-func sampleDatabases(t testing.TB) map[string]*opendivdb.Database {
+func openReplica(t testing.TB, config opendivdb.Config) *opendivdb.Replica {
 	t.Helper()
-	databases := make(map[string]*opendivdb.Database)
-	for _, version := range []string{"v1", "v2", "v3"} {
-		folder := filepath.Join("..", "testdata", version)
-		content, err := os.ReadFile(filepath.Join(folder, "manifest.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var manifest struct{ EncryptionKey, Salt string }
-		if err := json.Unmarshal(content, &manifest); err != nil {
-			t.Fatal(err)
-		}
-		for kind, config := range map[string]opendivdb.Config{
-			"plain": {}, "encrypted": {EncryptionKey: manifest.EncryptionKey, Salt: manifest.Salt},
-		} {
-			config.Path = filepath.Join(t.TempDir(), "database")
-			if err := os.CopyFS(config.Path, os.DirFS(filepath.Join(folder, kind))); err != nil {
-				t.Fatal(err)
-			}
-			databases[version+" "+kind] = openDatabase(t, config)
-		}
+	if config.Path == "" {
+		config.Path = t.TempDir()
 	}
-	return databases
-}
-
-// writeFile puts a file into a database folder without the library.
-func writeFile(t testing.TB, folder, collection, id, content string) {
-	t.Helper()
-	path := filepath.Join(folder, collection, id)
-	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(content), 0o644)); err != nil {
+	replica, err := opendivdb.OpenReplica(config)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = replica.Close() })
+	return replica
 }
 
 func TestFingerprintSurvivesStoring(t *testing.T) {
-	databases := sampleDatabases(t)
-	folder := t.TempDir()
+	first, second := openReplica(t, opendivdb.Config{}), openReplica(t, opendivdb.Config{EncryptionKey: "another key with 26 letters"})
 	for id, data := range map[string]string{
 		"html":          `"<a href='x'>&</a>"`,
 		"separator":     "\"\u2028 and \u2029\"",
@@ -74,42 +53,24 @@ func TestFingerprintSurvivesStoring(t *testing.T) {
 		"invalid UTF-8": "\"a\xffb\"",
 		"null":          `null`,
 	} {
-		writeFile(t, folder, "Unusual", id, `{"ID": "`+id+`", "Collection": "Unusual", "UpdatedAt": "2024-05-01T12:00:00.123456789+02:00", "Data": `+data+`}`)
-	}
-	writeFile(t, folder, "Unusual", "no data", `{"ID": "no data", "Collection": "Unusual"}`)
-	databases["unusual"] = openDatabase(t, opendivdb.Config{Path: folder})
-
-	for name, database := range databases {
-		replica, err := opendivdb.OpenReplica(opendivdb.Config{Path: t.TempDir(), EncryptionKey: "another key"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		collections, err := database.Collections()
-		if err != nil {
-			t.Fatal(err)
-		}
-		compared := 0
-		for _, collection := range collections {
-			for document, err := range database.Collection(collection.Name).All() {
+		for _, updated := range []time.Time{
+			time.Date(2024, 5, 1, 12, 0, 0, 123_456_789, time.FixedZone("somewhere", 7200)), {}, time.Date(10_000, 1, 1, 0, 59, 59, 0, time.UTC),
+		} {
+			document := opendivdb.Document{Collection: "Unusual", ID: id, UpdatedAt: updated, Data: json.RawMessage(data)}
+			want := fingerprint(document)
+			for number, replica := range []*opendivdb.Replica{first, second} {
+				if err := replica.Store(document); err != nil {
+					t.Fatalf("%s: Store: %v", id, err)
+				}
+				stored, err := replica.Database().Collection("Unusual").Document(id)
 				if err != nil {
-					t.Logf("%s: %v", name, err)
-					continue
+					t.Fatalf("%s: Document: %v", id, err)
 				}
-				if err := replica.Store(document.Document); err != nil {
-					t.Errorf("%s: Store: %v", name, err)
+				if fingerprint(stored) != want {
+					t.Errorf("%s of %v has another fingerprint in copy %d: %s, %v", id, updated, number+1, stored.Data, stored.UpdatedAt)
 				}
-				stored, err := replica.Database().Collection(collection.Name).Stored(document.ID)
-				if err != nil {
-					t.Errorf("%s: Stored: %v", name, err)
-				}
-				if fingerprint(stored) != fingerprint(document.Document) {
-					t.Errorf("%s: %s/%s has another fingerprint after storing:\n%s\n%s", name, collection.Name, document.ID, document.Data, stored.Data)
-				}
-				compared++
+				document = stored
 			}
-		}
-		if compared < 3 {
-			t.Errorf("%s: only %d documents were compared", name, compared)
 		}
 	}
 }
@@ -123,6 +84,7 @@ func TestFingerprintDiffers(t *testing.T) {
 		"nanoseconds":              func(document *opendivdb.Document) { document.UpdatedAt = document.UpdatedAt.Add(1) },
 		"data":                     func(document *opendivdb.Document) { document.Data = json.RawMessage(`12`) },
 		"a digit moved to the ID":  func(document *opendivdb.Document) { document.ID, document.Data = "apple1", json.RawMessage(`1`) },
+		"space behind the data":    func(document *opendivdb.Document) { document.Data = json.RawMessage(`11 `) },
 		"the same number as text":  func(document *opendivdb.Document) { document.Data = json.RawMessage(`"11"`) },
 		"other data without a sum": func(document *opendivdb.Document) { document.Data = json.RawMessage(strings.Repeat("1", 200)) },
 	} {

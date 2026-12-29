@@ -1,3 +1,4 @@
+// Package encryption encrypts the records of files, with a key of its own for each file.
 package encryption
 
 import (

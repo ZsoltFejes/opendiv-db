@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
 
@@ -71,6 +73,11 @@ func prepare(t testing.TB, change func(config *Config)) *setup {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := prepared.database.Close(); err != nil {
+			t.Errorf("closing the database: %v", err)
+		}
+	})
 	config := Config{Password: testPassword, Log: slog.New(slog.NewJSONHandler(&prepared.log, nil))}
 	config.Certificate, prepared.authorities = testnetwork.Certificate(t, "db.example")
 	if change != nil {
@@ -276,10 +283,17 @@ func (s *setup) write(t testing.TB, collection, id string, value any) opendivdb.
 	return document
 }
 
+// damage writes a document whose content cannot be read then.
+func (s *setup) damage(t testing.TB, collection, id string, value any) {
+	t.Helper()
+	s.write(t, collection, id, value)
+	testdamage.Collection{Folder: filepath.Join(s.folder, collection)}.Document(t, id)
+}
+
 // expectData checks what is in a document of the database.
 func (s *setup) expectData(t testing.TB, collection, id, want string) {
 	t.Helper()
-	document, err := s.database.Collection(collection).Stored(id)
+	document, err := s.database.Collection(collection).Document(id)
 	if err != nil || string(document.Data) != want {
 		t.Errorf("%s/%s has %.100s, %v, want %s", collection, id, document.Data, err, want)
 	}

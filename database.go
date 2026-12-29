@@ -1,9 +1,10 @@
-// Package opendivdb stores JSON documents in files, for use inside one Go program. A collection is a folder and a
-// document is one file in it.
+// Package opendivdb stores JSON documents in files, for use inside one Go program. A collection is a folder whose files have many
+// documents each.
 //
 // Open returns a Database, whose collections can be read, changed, queried and subscribed to:
 //
 //	database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
+//	defer database.Close()
 //	fruits := database.Collection("Fruits")
 //	written, err := fruits.Write("apple", Fruit{Name: "Apple", Count: 3})
 //	documents, err := fruits.Where("Count", ">", 2).OrderBy("Name", opendivdb.Ascending).Documents()
@@ -14,18 +15,22 @@
 package opendivdb
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
 
-// Database gives access to the collections in one folder. It is safe for concurrent use. Only one Database may use a
-// folder at a time.
+// Database gives access to the collections in one folder. It is safe for concurrent use. Nobody else can use the folder until Close is
+// called or the program ends.
 type Database struct {
-	folder     string
+	path       string
 	repository *repository
 
 	sourceMutex sync.Mutex
@@ -33,62 +38,93 @@ type Database struct {
 	source *Source
 }
 
-// Open returns the database described by config and creates its folder if it does not exist. It returns ErrWrongKey if
-// the database has documents but config has the wrong key for them, and ErrReplica if the folder belongs to a replica. It
-// also returns an error if the program has no permission to list the folder or to create files in it.
+// Open returns the database described by config and creates its folder if it does not exist. It returns ErrInUse if somebody else uses the
+// folder, ErrWrongKey if the database has documents but config has the wrong key for them, and ErrReplica if the folder belongs to a replica.
+// It also returns an error if the program has no permission to list the folder or to create files in it.
+//
+// A collection that cannot be used does not keep Open from returning the others: Database.Collections says which ones these are.
 func Open(config Config) (*Database, error) {
-	if err := config.validate(); err != nil {
-		return nil, fmt.Errorf("opening database: %w", err)
-	}
-	config, err := withAbsolutePath(config)
-	if err != nil {
-		return nil, fmt.Errorf("opening database: %w", err)
-	}
-	if belongsToReplica(config.Path) {
-		return nil, fmt.Errorf("opening database: %w: %s", ErrReplica, config.Path)
-	}
-	guard := &folderGuard{folder: config.Path}
-	database, err := newDatabase(config, guard.mayChange)
+	database, err := openDatabase(disk.System{}, config, false, isUsable)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
 	return database, nil
 }
 
-// withAbsolutePath is needed because a relative path leads to another folder after the program changes its working directory.
-func withAbsolutePath(config Config) (Config, error) {
-	folder, err := filepath.Abs(config.Path)
-	if err != nil {
-		return Config{}, fmt.Errorf("finding database folder: %w", err)
+// isUsable returns ErrReplica if a folder belongs to a replica. It returns nil for a folder without an identity file or with a damaged one.
+// The documents do not depend on the file, so it must not keep a program from using them.
+func isUsable(path string) error {
+	if file, err := identity.Load(path); err == nil && file.State().Role == identity.Backup {
+		return fmt.Errorf("%w: %s", ErrReplica, path)
 	}
-	config.Path = folder
-	return config, nil
+	return nil
 }
 
-// newDatabase opens a folder whatever it belongs to. mayChange is asked before a document of a collection is changed.
-func newDatabase(config Config, mayChange func(collection string) error) (*Database, error) {
-	config = config.withDefaults()
-	cipher, err := newCipher(config)
+// openDatabase opens a folder for which check returns nil.
+func openDatabase(d disk.Disk, config Config, isReadOnly bool, check func(path string) error) (*Database, error) {
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
+	keys, err := newKeys(config)
 	if err != nil {
 		return nil, err
 	}
-	store, err := storage.New(config.Path, cipher, config.FlushWrites)
+	// A relative path would lead to another folder after the program changes its working directory.
+	path, err := filepath.Abs(config.Path)
+	if err != nil {
+		return nil, fmt.Errorf("finding database folder: %w", err)
+	}
+	locked, err := lockFolder(d, path, check)
 	if err != nil {
 		return nil, err
 	}
-	documents := newRepository(store, config.CacheLimit, config.CacheTimeout, mayChange)
-	if err := documents.checkKey(); err != nil {
-		return nil, err
+	documents, err := newRepository(locked, keys, config, isReadOnly)
+	if err != nil {
+		return nil, errors.Join(err, locked.Close())
 	}
-	return &Database{folder: config.Path, repository: documents}, nil
+	return &Database{path: path, repository: documents}, nil
 }
 
-func newCipher(config Config) (storage.Cipher, error) {
-	secret := config.EncryptionKey + config.Salt
-	if secret == "" {
-		return encryption.None{}, nil
+// lockFolder calls check before it locks the folder, so that nothing changes in a folder that must not be used, and again with the lock,
+// because somebody else can have changed the answer in between.
+func lockFolder(d disk.Disk, path string, check func(path string) error) (*folder.Folder, error) {
+	if err := check(path); err != nil {
+		return nil, err
 	}
-	return encryption.NewAESGCM(secret)
+	locked, err := folder.Lock(d, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := check(path); err != nil {
+		return nil, errors.Join(err, locked.Close())
+	}
+	return locked, nil
+}
+
+func newKeys(config Config) (record.Keys, error) {
+	if config.EncryptionKey == "" {
+		return encryption.Plain{}, nil
+	}
+	return encryption.NewKeys(config.EncryptionKey, config.Salt)
+}
+
+// Close ends every call of Subscription.Next and Changes.Next, waits for all other calls, brings every write to the drive and lets others use
+// the folder. All later calls return ErrClosed, except Close itself, which does nothing then.
+//
+// If Close returns an error, some of the latest writes may not be on the drive, but the folder is no longer in use. The database of a replica
+// is closed with Replica.Close, so Close returns ErrReplica for it and changes nothing.
+func (d *Database) Close() error {
+	if d.repository.isReadOnly {
+		return fmt.Errorf("closing database: %w", ErrReplica)
+	}
+	return d.close()
+}
+
+func (d *Database) close() error {
+	if err := d.repository.close(); err != nil {
+		return fmt.Errorf("closing database: %w", err)
+	}
+	return nil
 }
 
 // Collection returns the collection called name. It does not have to exist: writing its first document creates it.

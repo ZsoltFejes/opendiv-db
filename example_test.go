@@ -16,10 +16,11 @@ func Example() {
 	}
 	defer os.RemoveAll(directory)
 
-	database, err := opendivdb.Open(opendivdb.Config{Path: directory, EncryptionKey: "key", Salt: "salt"})
+	database, err := opendivdb.Open(opendivdb.Config{Path: directory, EncryptionKey: "the output of openssl rand -hex 32", Salt: "salt"})
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer database.Close()
 	type Fruit struct {
 		Name  string
 		Count int
@@ -51,6 +52,7 @@ func ExampleQuery_Subscribe() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer database.Close()
 	fruits := database.Collection("Fruits")
 	subscription, err := fruits.Where("Count", opendivdb.Greater, 2).Subscribe()
 	if err != nil {

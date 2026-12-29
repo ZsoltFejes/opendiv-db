@@ -4,54 +4,14 @@ import (
 	"errors"
 	"os"
 	"testing"
-)
 
-// Two programs can overlap for a moment, for example while the next version of a program starts.
-func TestSourceAcceptsOverlap(t *testing.T) {
-	config := Config{Path: t.TempDir()}
-	var sources []*Source
-	for range 2 {
-		database, err := Open(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		source, err := database.Source()
-		if err != nil {
-			t.Fatal(err)
-		}
-		sources = append(sources, source)
-	}
-	var positions []Position
-	for _, source := range []*Source{sources[0], sources[0], sources[1], sources[0], sources[1], sources[1]} {
-		position, err := source.Advance()
-		if err != nil {
-			t.Fatalf("Advance: %v", err)
-		}
-		if err := source.Check(); err != nil {
-			t.Errorf("Check: %v", err)
-		}
-		positions = append(positions, position)
-	}
-	for _, source := range sources {
-		if err := source.Check(); err != nil {
-			t.Errorf("Check: %v", err)
-		}
-		for _, position := range positions {
-			if !source.Reached(position) {
-				t.Errorf("%v is not known any more", position)
-			}
-		}
-	}
-}
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+)
 
 // Many runs for one program would push out the runs that backups have to find again.
 func TestFailedAdvanceDoesNotAddRuns(t *testing.T) {
 	folder := t.TempDir()
-	database, err := Open(Config{Path: folder})
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := database.Source()
+	source, err := openInside(t, disk.System{}, Config{Path: folder}).Source()
 	if err != nil {
 		t.Fatal(err)
 	}

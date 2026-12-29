@@ -18,9 +18,12 @@ const (
 	// reportPause is for what can change with each look: a connection that comes and goes, and documents that could not be copied
 	// while both copies are compared. After a report, the next one about the same waits so long.
 	reportPause = time.Minute
-	// mostListed is how many documents a report names. The one at the end names all that the status has.
+	// mostListed is how many documents a report names, or collections and damaged parts of them. The one at the end names all that the status has.
 	mostListed = 10
 )
+
+// unknownNumber is in the last line of a backup that cannot say how many documents could not be copied.
+const unknownNumber = "unknown"
 
 // statusLog writes what changes in the status of a backup. One goroutine at a time can use it.
 type statusLog struct {
@@ -85,11 +88,11 @@ func (l *statusLog) follow(status func() replication.Status, ended <-chan struct
 	}
 }
 
-// notCopiedAtEnd returns how many documents could not be copied, or "unknown". Both copies must have been compared for the number,
+// notCopiedAtEnd returns how many documents could not be copied, or unknownNumber. Both copies must have been compared for the number,
 // which a backup cannot do if it is started again after the main copy has ended.
 func (l *statusLog) notCopiedAtEnd() any {
 	if !l.hasCompared {
-		return "unknown"
+		return unknownNumber
 	}
 	return l.notCopied
 }
@@ -174,21 +177,34 @@ func (l *statusLog) addNotCopied(status replication.Status, now time.Time) {
 	l.log.Warn(message, "count", report.count, "listed", len(listed))
 	for _, document := range listed {
 		attributes := []any{"collection", document.collection}
-		if document.id != "" { // Otherwise it is the whole collection.
+		if document.id != "" { // Otherwise it is the whole collection or a damaged part of it.
 			attributes = append(attributes, "id", document.id)
 		}
 		l.log.Warn("not copied", append(attributes, "reason", document.reason)...)
 	}
 }
 
-// reasonFor leaves out why a document is not readable, because that can have a part of its content in it. Whoever reads the document
-// on the main copy gets the whole error. The reasons come from there as text.
+const (
+	// inTheBackup is how the package replication begins the reasons that are about the backup and not about the main copy.
+	inTheBackup = "in the backup: "
+	// damagedPart is for a reason without the ID of a document. Every other reason without one is about the whole collection.
+	damagedPart = ": a part of the collection, and nobody knows which documents were in it"
+)
+
+// reasonFor leaves out why something is not readable, because that can have a part of the content in it. Whoever reads the documents
+// there gets the whole error. The reasons come from the main copy as text.
 func reasonFor(document replication.NotCopied) string {
 	reason, unreadable := document.Reason.Error(), opendivdb.ErrUnreadable.Error()
-	if strings.Contains(reason, unreadable) {
-		return unreadable
+	if !strings.Contains(reason, unreadable) {
+		return reason
 	}
-	return reason
+	if document.ID == "" {
+		unreadable += damagedPart
+	}
+	if strings.HasPrefix(reason, inTheBackup) {
+		return inTheBackup + unreadable
+	}
+	return unreadable
 }
 
 // addUpToDate never delays the line for the first time, because somebody can wait for it before a switch-over. Later ones follow

@@ -377,6 +377,11 @@ func TestClientAcceptsSelfSignedCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	offered, err := server.New(database, server.Config{Password: testPassword, Certificate: certificate})
 	if err != nil {
 		t.Fatal(err)

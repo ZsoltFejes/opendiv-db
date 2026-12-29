@@ -16,6 +16,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 	"github.com/google/uuid"
 )
 
@@ -157,8 +158,10 @@ func (q remoteQuery) Documents() ([]opendivdb.Document, error) {
 type place struct {
 	anyDatabase
 	folder string
-	t      *testing.T
-	notes  []note
+	// replica is nil if the database can be changed.
+	replica *opendivdb.Replica
+	t       *testing.T
+	notes   []note
 }
 
 type note struct {
@@ -174,7 +177,6 @@ var comparedErrors = map[string]error{
 	"invalid name":   opendivdb.ErrInvalidName,
 	"unreadable":     opendivdb.ErrUnreadable,
 	"invalid filter": opendivdb.ErrInvalidFilter,
-	"replica":        opendivdb.ErrReplica,
 	"read-only":      opendivdb.ErrReadOnly,
 	"unavailable":    opendivdb.ErrUnavailable,
 	"unsubscribed":   opendivdb.ErrSubscriptionClosed,
@@ -230,11 +232,10 @@ func (p *place) writeJSON(collection string, values ...string) (documents []open
 	return documents
 }
 
+// damage damages a document that is there.
 func (p *place) damage(collection, id string) {
 	p.t.Helper()
-	if err := os.WriteFile(filepath.Join(p.folder, collection, id), []byte("damaged"), 0o600); err != nil {
-		p.t.Fatal(err)
-	}
+	testdamage.Collection{Folder: filepath.Join(p.folder, collection)}.Document(p.t, id)
 }
 
 // subscribe returns a subscription that ends with the case.
@@ -423,12 +424,9 @@ var sameBehaviour = []struct {
 			p.note("read "+name, read, err)
 			documents, err := fruits.Documents()
 			p.noteList("documents "+name, documents, err)
-			// The files show that both use the same names on the disk.
-			folder, err := os.ReadDir(filepath.Join(p.folder, name))
-			for _, file := range folder {
-				if !file.IsDir() {
-					p.noteError("file "+file.Name(), err)
-				}
+			// The folder shows that the collection has the same name on the disk. That of a document is only in the content of the files.
+			if _, err := os.Stat(filepath.Join(p.folder, name)); err != nil {
+				p.t.Errorf("the folder of collection %q: %v", name, err)
 			}
 			p.noteError("delete "+name, fruits.Delete(name))
 			_, err = fruits.Document(name)
@@ -436,8 +434,30 @@ var sameBehaviour = []struct {
 		}
 		p.noteCollections()
 	}},
+	{name: "names that only documents can have", run: func(p *place) {
+		fruits := p.Collection("Fruits")
+		names := []string{".", "..", "a/b", "/", "/a", "a//b", "../a", `a\b`, "a\x00b", ".opendivdb-identity", "lost+found", strings.Repeat("x", 1024), strings.Repeat("ä", 512)}
+		for _, name := range names {
+			written, err := fruits.Write(name, 1)
+			p.note("write "+name, written, err)
+			changed, err := fruits.WriteIfUnchanged(name, written, 2)
+			p.note("write if unchanged "+name, changed, err)
+			read, err := fruits.Document(name)
+			p.note("read "+name, read, err)
+		}
+		documents, err := fruits.Documents()
+		p.noteList("documents", documents, err)
+		if len(documents) != len(names) {
+			p.t.Errorf("there are %d documents, want %d", len(documents), len(names))
+		}
+		for _, name := range names {
+			p.noteError("delete "+name, fruits.Delete(name))
+			_, err = fruits.Document(name)
+			p.noteError("read again "+name, err)
+		}
+	}},
 	{name: "names that are not possible", run: func(p *place) {
-		for _, name := range []string{"", ".", "..", "a/b", "/", `a\b`, "a\x00b", ".opendivdb", ".OpenDivDB", strings.Repeat("x", 300), strings.Repeat("x", 5000)} {
+		for _, name := range []string{"", "a\xffb", strings.Repeat("x", 1025), strings.Repeat("ä", 513), strings.Repeat("x", 5000)} {
 			_, err := p.Collection("Fruits").Write(name, 1)
 			p.noteError("write "+name, err)
 			_, err = p.Collection("Fruits").WriteIfUnchanged(name, opendivdb.Document{}, 1)
@@ -446,7 +466,7 @@ var sameBehaviour = []struct {
 			p.noteError("read "+name, err)
 			p.noteError("delete "+name, p.Collection("Fruits").Delete(name))
 		}
-		for _, name := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", ".opendivdb-identity", ".opendivdb-", "lost+found", strings.Repeat("x", 300), strings.Repeat("x", 5000)} {
+		for _, name := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", ".opendivdb-identity", ".OpenDivDB-", "lost+found", "a\xffb"} {
 			_, err := p.Collection(name).Add(1)
 			p.noteError("add to "+name, err)
 			_, err = p.Collection(name).Document("apple")
@@ -456,7 +476,21 @@ var sameBehaviour = []struct {
 			documents, err = p.Collection(name).Limit(1).Documents()
 			p.noteList("query of "+name, documents, err)
 		}
-	}, want: strings.Repeat("error invalid name\n", 11*4+11*4)},
+	}, want: strings.Repeat("error invalid name\n", 5*4+10*4)},
+	{name: "collection whose name is too long for the disk", run: func(p *place) {
+		tooLong := p.Collection(strings.Repeat("x", 300))
+		_, err := tooLong.Add(1)
+		p.noteError("add", err)
+		// Nothing can be there, but only creating it asks the disk.
+		_, err = tooLong.Document("apple")
+		p.noteError("read", err)
+		documents, err := tooLong.Documents()
+		p.noteList("documents", documents, err)
+		p.next("subscription", p.subscribe(tooLong))
+	}, want: `error invalid name
+		error not found
+
+		`},
 	{name: "similar names", run: func(p *place) {
 		for _, names := range [][2]string{{"Anna", "anna"}, {"\u00e9", "e\u0301"}} {
 			names1 := p.Collection("Names")
@@ -469,7 +503,12 @@ var sameBehaviour = []struct {
 			p.note("write", second, err)
 			documents, err := names1.Documents()
 			p.noteList("documents", documents, err)
+			// Whether these are two collections depends on the disk.
+			p.write(names[0], "first", 1)
+			second, err = p.Collection(names[1]).Write("second", 1)
+			p.note("write to a similar collection", second, err)
 		}
+		p.noteCollections()
 	}},
 	{name: "collections", run: func(p *place) {
 		p.noteCollections()
@@ -478,8 +517,11 @@ var sameBehaviour = []struct {
 		if err := os.Symlink(filepath.Join(p.folder, "nowhere"), filepath.Join(p.folder, "Lost")); err != nil {
 			p.t.Fatal(err)
 		}
+		_, err := p.Collection("Lost").Write("a", 1)
+		p.noteError("write through a link that leads nowhere", err)
 		p.noteCollections()
 	}, want: `
+		error unavailable
 
 		Fruits=
 		Größen=
@@ -487,6 +529,7 @@ var sameBehaviour = []struct {
 		error unavailable`},
 	{name: "damaged document", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
+		p.write("Fruits", "pear", 1)
 		p.damage("Fruits", "pear")
 		fruits := p.Collection("Fruits")
 		_, err := fruits.Document("pear")
@@ -518,7 +561,7 @@ var sameBehaviour = []struct {
 		_, err = fruits.WriteIfUnchanged("apple", opendivdb.Document{ID: "apple"}, 1)
 		p.noteError("write if unchanged", err)
 		p.noteError("delete", fruits.Delete("apple"))
-		if err := os.Mkdir(filepath.Join(p.folder, "Vegetables"), 0o700); err != nil {
+		if err := p.replica.Store(opendivdb.Document{Collection: "Vegetables", ID: "carrot", Data: json.RawMessage("1")}); err != nil {
 			p.t.Fatal(err)
 		}
 		p.damage("Vegetables", "carrot")
@@ -533,15 +576,6 @@ var sameBehaviour = []struct {
 		error read-only
 		error read-only
 		`},
-	{name: "folder that became a replica", run: func(p *place) {
-		if _, err := opendivdb.OpenReplica(opendivdb.Config{Path: p.folder}); err != nil {
-			p.t.Fatal(err)
-		}
-		_, err := p.Collection("Fruits").Write("apple", 1)
-		p.noteError("write", err)
-		p.noteError("delete", p.Collection("Fruits").Delete("apple"))
-	}, want: `error replica
-		error replica`},
 	{name: "order of filter, sorting, start and limit", run: func(p *place) {
 		documents := p.writeJSON("Numbers", `{"N":5}`, `{"N":3}`, `{"N":4}`, `{"N":1}`, `{"N":3}`, `{"M":3}`)
 		found, err := p.Collection("Numbers").Where("N", opendivdb.Greater, 1).OrderBy("N", opendivdb.Descending).After(documents[2]).Limit(2).Documents()
@@ -718,6 +752,7 @@ var sameBehaviour = []struct {
 		error canceled`},
 	{name: "subscription to a query that fails at first", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
+		p.write("Fruits", "pear", 1)
 		p.damage("Fruits", "pear")
 		subscription := p.subscribe(p.Collection("Fruits"))
 		p.next("failed", subscription)
@@ -732,13 +767,12 @@ var sameBehaviour = []struct {
 			_, err = p.Collection(name).Limit(1).Subscribe()
 			p.noteError("query "+name, err)
 		}
-		p.next("name that is too long", p.subscribe(p.Collection(strings.Repeat("x", 300)))) // Only the disk knows that.
 		fruits := p.Collection("Fruits")
 		for _, query := range []anyQuery{fruits.Limit(0), fruits.Where("N", "~", 1), fruits.Where("N", opendivdb.Equal, []int{1}), fruits.OrderBy("N", "up"), fruits.Limit(1).After(opendivdb.Document{ID: "a"})} {
 			_, err := query.Subscribe()
 			p.noteError("invalid query", err)
 		}
-	}, want: strings.Repeat("error invalid name\n", 7) + strings.Repeat("error invalid filter\n", 5)},
+	}, want: strings.Repeat("error invalid name\n", 6) + strings.Repeat("error invalid filter\n", 5)},
 	{name: "unsubscribing", run: func(p *place) {
 		fruits := p.Collection("Fruits")
 		subscription, other := p.subscribe(fruits), p.subscribe(fruits)
@@ -954,16 +988,19 @@ func TestSameBehaviour(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var databases [2]*opendivdb.Database
 				var folders [2]string
+				var replicas [2]*opendivdb.Replica
 				for index := range databases {
 					folders[index] = t.TempDir()
 					var err error
 					if same.replica {
-						var replica *opendivdb.Replica
-						if replica, err = opendivdb.OpenReplica(opendivdb.Config{Path: folders[index]}); err == nil {
-							databases[index] = replica.Database()
+						if replicas[index], err = opendivdb.OpenReplica(opendivdb.Config{Path: folders[index]}); err == nil {
+							databases[index] = replicas[index].Database()
+							closeAtEnd(t, replicas[index])
 						}
 					} else {
-						databases[index], err = opendivdb.Open(opendivdb.Config{Path: folders[index]})
+						if databases[index], err = opendivdb.Open(opendivdb.Config{Path: folders[index]}); err == nil {
+							closeAtEnd(t, databases[index])
+						}
 					}
 					if err != nil {
 						t.Fatal(err)
@@ -971,8 +1008,8 @@ func TestSameBehaviour(t *testing.T) {
 				}
 				running := newSetup(t)
 				running.serve(t, databases[1])
-				embedded := &place{anyDatabase: embeddedDatabase{databases[0]}, folder: folders[0], t: t}
-				remote := &place{anyDatabase: remoteDatabase{running.connect(t), t.Context()}, folder: folders[1], t: t}
+				embedded := &place{anyDatabase: embeddedDatabase{databases[0]}, folder: folders[0], replica: replicas[0], t: t}
+				remote := &place{anyDatabase: remoteDatabase{running.connect(t), t.Context()}, folder: folders[1], replica: replicas[1], t: t}
 				// No time passes in between, so both use the same times.
 				same.run(embedded)
 				same.run(remote)

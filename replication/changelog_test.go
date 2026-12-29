@@ -8,23 +8,23 @@ import (
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
-func fruits(ids ...string) []opendivdb.Change {
-	var changes []opendivdb.Change
+func fruits(ids ...string) []opendivdb.DocumentName {
+	var names []opendivdb.DocumentName
 	for _, id := range ids {
-		changes = append(changes, opendivdb.Change{DocumentName: opendivdb.DocumentName{Collection: "Fruits", ID: id}})
+		names = append(names, opendivdb.DocumentName{Collection: "Fruits", ID: id})
 	}
-	return changes
+	return names
 }
 
 func TestChangeLog(t *testing.T) {
 	changes := newChangeLog(3)
-	expect := func(number uint64, limit int, want []opendivdb.Change, wantNumbers []uint64, wantMore bool) {
+	expect := func(number uint64, limit int, want []opendivdb.DocumentName, wantNumbers []uint64, wantMore bool) {
 		t.Helper()
 		found, more, known := changes.after(number, limit)
-		var got []opendivdb.Change
+		var got []opendivdb.DocumentName
 		var numbers []uint64
 		for _, change := range found {
-			got, numbers = append(got, change.Change), append(numbers, change.number)
+			got, numbers = append(got, change.DocumentName), append(numbers, change.number)
 		}
 		if !known || !slices.Equal(got, want) || !slices.Equal(numbers, wantNumbers) || more != wantMore {
 			t.Errorf("after(%d, %d) returned %v, more %t, known %t; want %v with %v, %t", number, limit, found, more, known, want, wantNumbers, wantMore)
@@ -56,16 +56,37 @@ func TestChangeLog(t *testing.T) {
 	expectUnknown(1)
 	expect(2, 10, fruits("apple", "cherry", "plum"), []uint64{3, 4, 5}, false)
 	expect(2, 2, fruits("apple", "cherry"), []uint64{3, 4}, true)
-	plumInHerbs := []opendivdb.Change{{DocumentName: opendivdb.DocumentName{Collection: "Herbs", ID: "plum"}, Deleted: true}}
+	plumInHerbs := []opendivdb.DocumentName{{Collection: "Herbs", ID: "plum"}}
 	changes.add(plumInHerbs)
 	expect(5, 10, plumInHerbs, []uint64{6}, false)
 	expect(3, 10, append(fruits("cherry", "plum"), plumInHerbs...), []uint64{4, 5, 6}, false)
 	if latest := changes.latest(); latest != 6 {
 		t.Errorf("latest returned %d, want 6", latest)
 	}
-	plumInHerbs[0].Deleted = false // It was written again.
 	changes.add(plumInHerbs)
 	expect(5, 10, plumInHerbs, []uint64{7}, false)
+}
+
+// Nobody knows what is in a collection that arrived, so no number from before says what a backup has.
+func TestChangeLogForgetsWhenCollectionArrives(t *testing.T) {
+	changes := newChangeLog(10)
+	changes.add(fruits("apple", "pear"))
+	_, release := changes.hold()
+	changes.add(append(fruits("plum"), opendivdb.DocumentName{Collection: "Herbs"}))
+	release()
+	for number := range changes.latest() {
+		if found, _, known := changes.after(number, 10); known {
+			t.Errorf("after(%d) is known and returned %v", number, found)
+		}
+	}
+	arrived := changes.latest()
+	if found, more, known := changes.after(arrived, 10); !known || more || len(found) != 0 {
+		t.Errorf("after the arrival, there is %v, more %t, known %t", found, more, known)
+	}
+	changes.add(fruits("apple"))
+	if found, _, known := changes.after(arrived, 10); !known || len(found) != 1 || found[0].ID != "apple" {
+		t.Errorf("after a later change, there is %v, known %t", found, known)
+	}
 }
 
 func TestChangeLogTellsAboutChanges(t *testing.T) {
@@ -114,11 +135,7 @@ func TestChangeLogHolds(t *testing.T) {
 		found, _, _ := changes.after(0, 10)
 		var got []string
 		for _, change := range found {
-			text := strconv.FormatUint(change.number, 10) + " " + change.ID
-			if change.Deleted {
-				text += " deleted"
-			}
-			got = append(got, text)
+			got = append(got, strconv.FormatUint(change.number, 10)+" "+change.ID)
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("%s, the log has %q, want %q", when, got, want)
@@ -131,19 +148,17 @@ func TestChangeLogHolds(t *testing.T) {
 	if first != 2 || second != 4 {
 		t.Errorf("hold returned %d and %d, want 2 and 4", first, second)
 	}
-	deletedApple := fruits("apple")
-	deletedApple[0].Deleted = true
-	changes.add(deletedApple)
-	expect("while two wait", "1 apple deleted", "2 pear", "3 cherry", "4 apple deleted", "5 apple deleted")
+	changes.add(fruits("apple"))
+	expect("while two wait", "1 apple", "2 pear", "3 cherry", "4 apple", "5 apple")
 	changes.add(fruits("plum"))
 	changes.add(fruits("plum"))
-	expect("after a change that nobody waits for", "1 apple deleted", "2 pear", "3 cherry", "4 apple deleted", "5 apple deleted", "7 plum")
+	expect("after a change that nobody waits for", "1 apple", "2 pear", "3 cherry", "4 apple", "5 apple", "7 plum")
 	releaseFirst()
-	expect("while one waits", "1 apple deleted", "2 pear", "3 cherry", "4 apple deleted", "5 apple deleted", "7 plum")
+	expect("while one waits", "1 apple", "2 pear", "3 cherry", "4 apple", "5 apple", "7 plum")
 	releaseSecond()
-	expect("when nobody waits any more", "2 pear", "3 cherry", "5 apple deleted", "7 plum")
+	expect("when nobody waits any more", "2 pear", "3 cherry", "5 apple", "7 plum")
 	changes.add(fruits("pear"))
-	expect("after another change", "3 cherry", "5 apple deleted", "7 plum", "8 pear")
+	expect("after another change", "3 cherry", "5 apple", "7 plum", "8 pear")
 }
 
 func TestChangeLogForgetsWhatItHolds(t *testing.T) {

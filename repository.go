@@ -4,381 +4,335 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"slices"
+	"strings"
 	"sync"
-	"time"
+	"unicode/utf8"
 
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/cache"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/storage"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
 const (
-	// lockCount is the number of locks shared by all documents. More locks let more documents be written at once.
-	lockCount = 256
-	// keyCheckLimit is the number of documents read in each collection to find out whether the key is right.
-	keyCheckLimit = 10
+	// longestID is the most bytes of an ID.
+	longestID = 1024
+	// largestDocument is the most bytes of the JSON of a document.
+	largestDocument = 1 << 30
 )
 
-// repository coordinates the files, the documents in memory and the change notices, so that they always agree.
+// repository gives access to the documents of a database until it is closed, and tells listeners about changes.
 type repository struct {
-	store     *storage.Store
-	documents *cache.Cache[Document]
-	changes   *changeNotices
-	locks     [lockCount]sync.Mutex
-	lockSeed  maphash.Seed
-	// mayChange returns an error if write and delete must not touch a collection.
-	mayChange func(collection string) error
+	folder   *folder.Folder
+	changes  *changeNotices
+	lifetime *lifetime
+	// isReadOnly keeps everybody except a Replica from changing documents.
+	isReadOnly bool
+
+	// flusher brings the writes of the last second to the drive, and maintainer splits and cleans data files.
+	flusher, maintainer *worker
+	workers             sync.WaitGroup
+	// released is closed when close has done everything.
+	released chan struct{}
 }
 
-func newRepository(store *storage.Store, cacheLimit int, cacheTimeout time.Duration, mayChange func(collection string) error) *repository {
-	return &repository{
-		store:     store,
-		documents: cache.New[Document](cacheLimit, cacheTimeout),
-		changes:   newChangeNotices(),
-		lockSeed:  maphash.MakeSeed(),
-		mayChange: mayChange,
+// newRepository opens the collections of a locked folder. After an error, the folder must still be closed.
+func newRepository(locked *folder.Folder, keys record.Keys, config Config, isReadOnly bool) (*repository, error) {
+	r := &repository{
+		folder:     locked,
+		changes:    newChangeNotices(),
+		lifetime:   newLifetime(),
+		isReadOnly: isReadOnly,
+		released:   make(chan struct{}),
 	}
-}
-
-// checkKey returns ErrWrongKey if there are documents but none of the first few in each collection can be read. Files that
-// may not be documents cannot show that the key is wrong, but one that is a readable document shows that it is right.
-func (r *repository) checkKey() error {
-	collections, err := r.store.Collections()
-	if err != nil {
-		return err
-	}
-	readable, unreadable := r.tryDocuments(collections, false)
-	if readable || unreadable == nil {
-		return nil
-	}
-	if readable, _ := r.tryDocuments(collections, true); readable {
-		return nil
-	}
-	return fmt.Errorf("%w: %w", ErrWrongKey, unreadable)
-}
-
-// tryDocuments reports whether one of the first documents of any collection is readable. If not, it returns the error of
-// one whose content could not be read, if there is any. It looks only at names that may belong to other files, or only
-// at the rest. Folders and files without permission to read them are ignored, because they say nothing about the key.
-func (r *repository) tryDocuments(collections []string, otherFiles bool) (readable bool, unreadable error) {
-	for _, collection := range collections {
-		ids, err := r.store.IDs(collection)
-		if err != nil {
-			continue
+	// Whoever changes a collection after a failed flush gets the error, so the flusher does not have to try again.
+	r.flusher = newWorker(r.inCollection((*shelf.Shelf).Flush), flushDelay, 0)
+	r.maintainer = newWorker(r.inCollection((*shelf.Shelf).Maintain), 0, maintenanceRetry)
+	budget := shelf.NewBudget(config.MemoryLimit, 0)
+	locked.NotifyArrivals(func(collection string) { r.changes.announce(DocumentName{Collection: collection}) })
+	err := locked.OpenCollections(func(collection string) shelf.Settings {
+		return shelf.Settings{
+			Keys:        keys,
+			FlushWrites: config.FlushWrites,
+			Budget:      budget,
+			Changed:     func(id string) { r.changes.announce(DocumentName{Collection: collection, ID: id}) },
+			NeedsFlush:  func() { r.flusher.request(collection) },
+			NeedsWork:   func() { r.maintainer.request(collection) },
+			Stopped:     r.lifetime.ended,
 		}
-		ids = slices.DeleteFunc(ids, func(id string) bool {
-			return (mayBeOtherFile(collection) || mayBeOtherFile(id)) != otherFiles
-		})
-		for _, id := range ids[:min(len(ids), keyCheckLimit)] {
-			_, err := r.read(collection, id)
-			if err == nil {
-				return true, nil
-			}
-			// A power failure can leave empty files behind, whatever the key is.
-			if errors.Is(err, ErrUnreadable) && !errors.Is(err, storage.ErrEmpty) {
-				unreadable = err
-			}
-		}
-	}
-	return false, unreadable
-}
-
-func (r *repository) read(collection, id string) (Document, error) {
-	key := documentKey(collection, id)
-	if document, found := r.cached(key, collection, id); found {
-		return document, nil
-	}
-	// Reading the file and caching it must not overlap with a write, or the old version could replace the new one in
-	// the cache.
-	lock := r.lockFor(key)
-	lock.Lock()
-	defer lock.Unlock()
-	if document, found := r.cached(key, collection, id); found {
-		return document, nil
-	}
-	document, err := r.load(collection, id)
-	if err != nil {
-		return Document{}, err
-	}
-	r.documents.Put(key, document.clone())
-	return document, nil
-}
-
-// loadUncached reads a document from its file, whatever the cache has. It holds the lock while it does so, so that nothing
-// replaces the document in between.
-func (r *repository) loadUncached(collection, id string) (Document, error) {
-	lock := r.lockFor(documentKey(collection, id))
-	lock.Lock()
-	defer lock.Unlock()
-	return r.load(collection, id)
-}
-
-// load reads a document from its file and leaves the cache alone. It is called with the lock of the document held.
-func (r *repository) load(collection, id string) (Document, error) {
-	content, err := r.store.Read(collection, id)
-	if err != nil {
-		return Document{}, err
-	}
-	document, err := decodeDocument(collection, id, content)
-	if err != nil {
-		return Document{}, fmt.Errorf("%w: %s/%s: %w", ErrUnreadable, collection, id, err)
-	}
-	return document, nil
-}
-
-func (r *repository) write(collection, id string, data json.RawMessage) (Document, error) {
-	return r.writeIf(collection, id, data, func() error { return nil })
-}
-
-// writeIfUnchanged returns ErrChanged if the document is not the version previous any more. Both are empty if the document
-// does not exist.
-func (r *repository) writeIfUnchanged(collection, id string, previous Document, data json.RawMessage) (Document, error) {
-	return r.writeIf(collection, id, data, func() error {
-		current, err := r.current(collection, id)
-		if err != nil {
-			return err
-		}
-		if !sameVersion(current, previous) {
-			return fmt.Errorf("%w: %s/%s", ErrChanged, collection, id)
-		}
-		return nil
 	})
-}
-
-// current returns the document in the file, or an empty one if it does not exist. The version in the cache can be outdated if
-// the file has another name with a cache entry of its own, for example because two collections are the same folder. So
-// current brings the entry up to date, or whoever reads again after ErrChanged would get the old version again. It is called
-// with the lock of the document held.
-func (r *repository) current(collection, id string) (Document, error) {
-	key := documentKey(collection, id)
-	document, err := r.load(collection, id)
-	if err == nil {
-		r.documents.Put(key, document)
-		return document, nil
-	}
-	r.documents.Remove(key)
-	if errors.Is(err, ErrNotFound) {
-		return Document{}, r.store.CheckFree(collection, id)
-	}
-	return Document{}, err
-}
-
-// writeIf writes nothing if check returns an error. It calls check with the lock of the document held, so that nothing can
-// change between the check and the write.
-func (r *repository) writeIf(collection, id string, data json.RawMessage, check func() error) (Document, error) {
-	if err := r.mayChange(collection); err != nil {
-		return Document{}, fmt.Errorf("writing document %s/%s: %w", collection, id, err)
-	}
-	document, err := r.replace(collection, id, data, check)
-	if err != nil {
-		return Document{}, err
-	}
-	r.changes.announce(Change{DocumentName: DocumentName{Collection: collection, ID: id}})
-	return document, nil
-}
-
-func (r *repository) replace(collection, id string, data json.RawMessage, check func() error) (Document, error) {
-	key := documentKey(collection, id)
-	lock := r.lockFor(key)
-	lock.Lock()
-	defer lock.Unlock()
-	if err := check(); err != nil {
-		return Document{}, err
-	}
-	// The time is taken while holding the lock, so that a later write never has an earlier time.
-	document := Document{ID: id, Collection: collection, UpdatedAt: time.Now().UTC(), Data: data}
-	content, err := encodeDocument(document)
-	if err != nil {
-		return Document{}, err
-	}
-	if err := r.store.Write(collection, id, content); err != nil {
-		return Document{}, err
-	}
-	r.documents.Put(key, document.clone())
-	return document, nil
-}
-
-func (r *repository) delete(collection, id string) error {
-	if err := r.mayChange(collection); err != nil {
-		return fmt.Errorf("deleting document %s/%s: %w", collection, id, err)
-	}
-	if err := r.remove(collection, id); err != nil {
-		return err
-	}
-	r.changes.announce(Change{DocumentName: DocumentName{Collection: collection, ID: id}, Deleted: true})
-	return nil
-}
-
-func (r *repository) remove(collection, id string) error {
-	key := documentKey(collection, id)
-	lock := r.lockFor(key)
-	lock.Lock()
-	defer lock.Unlock()
-	if err := r.store.Delete(collection, id); err != nil {
-		return err
-	}
-	r.documents.Remove(key)
-	return nil
-}
-
-// storeCopy takes over a document of another database as it is. It returns an OccupiedError if the file belongs to a document with
-// another ID.
-func (r *repository) storeCopy(document Document) error {
-	changed, err := r.replaceByCopy(document)
-	if changed {
-		r.changes.announce(Change{DocumentName: DocumentName{Collection: document.Collection, ID: document.ID}})
-	}
-	return err
-}
-
-func (r *repository) replaceByCopy(document Document) (changed bool, err error) {
-	key := documentKey(document.Collection, document.ID)
-	lock := r.lockFor(key)
-	lock.Lock()
-	defer lock.Unlock()
-	current, loadErr := r.load(document.Collection, document.ID)
-	if errors.Is(loadErr, ErrInvalidName) {
-		return false, loadErr
-	}
-	if id, found := r.occupant(document, current, loadErr); found {
-		return false, &OccupiedError{Collection: document.Collection, ID: id}
-	}
-	id := document.ID
-	content, err := encodeDocument(document)
-	if err != nil {
-		return false, err
-	}
-	// Encoding can write the same data in another way, for example "<" as "\u003c". This is how it will be read.
-	document, err = decodeDocument(document.Collection, document.ID, content)
-	if err != nil {
-		return false, fmt.Errorf("storing document %s/%s: %w", document.Collection, id, err)
-	}
-	if document.ID != id {
-		return false, fmt.Errorf("%w: document ID %q is not valid UTF-8", ErrInvalidName, id)
-	}
-	// A file that cannot be read for any reason is replaced. If the reason is the whole disk, writing fails too.
-	changed = loadErr != nil || !sameVersion(current, document)
-	if changed {
-		if err := r.store.Write(document.Collection, document.ID, content); err != nil {
-			return false, r.explainFailedWrite(document, err)
-		}
-	}
-	r.documents.Put(key, document)
-	return changed, nil
-}
-
-// occupant returns the ID of the other document that is in the file for a document. The arguments are what loading the
-// document returned.
-func (r *repository) occupant(document, current Document, loadErr error) (id string, found bool) {
-	if loadErr == nil {
-		return current.ID, current.ID != document.ID
-	}
-	// The names are not similar, but both can lead to the same file, for example through a link. Otherwise the file is a copy
-	// of another one and does not belong here.
-	var misnamed *misnamedError
-	if errors.As(loadErr, &misnamed) && r.store.SameFile(document.Collection, misnamed.id, document.ID) {
-		return misnamed.id, true
-	}
-	return "", false
-}
-
-// explainFailedWrite returns an OccupiedError if something that is not a document is in the way, and err otherwise.
-func (r *repository) explainFailedWrite(document Document, err error) error {
-	switch {
-	case r.store.HasNoFolder(document.Collection):
-		return &OccupiedError{Collection: document.Collection}
-	case r.store.HasNoFile(document.Collection, document.ID):
-		return &OccupiedError{Collection: document.Collection, ID: document.ID}
-	}
-	return err
-}
-
-// removeCopy removes the file only if it certainly belongs to this document: because it holds the document, or because it is
-// unreadable and has exactly this name.
-func (r *repository) removeCopy(collection, id string) error {
-	changed, err := r.removeExactly(collection, id)
-	if changed {
-		r.changes.announce(Change{DocumentName: DocumentName{Collection: collection, ID: id}, Deleted: true})
-	}
-	return err
-}
-
-func (r *repository) removeExactly(collection, id string) (changed bool, err error) {
-	key := documentKey(collection, id)
-	lock := r.lockFor(key)
-	lock.Lock()
-	defer lock.Unlock()
-	current, err := r.load(collection, id)
-	switch {
-	case errors.Is(err, ErrInvalidName):
-		return false, err
-	case errors.Is(err, ErrNotFound):
-		r.documents.Remove(key)
-		return false, nil
-	case err == nil && current.ID != id:
-		return false, nil
-	case err != nil:
-		names, err := r.store.IDs(collection)
-		if err != nil || !slices.Contains(names, id) {
-			return false, err
-		}
-	}
-	if err := r.store.Delete(collection, id); err != nil {
-		return false, err
-	}
-	r.documents.Remove(key)
-	return true, nil
-}
-
-// list returns all documents of a collection in the order of their file names. It asks ended before each document, and
-// returns its error if there is one.
-func (r *repository) list(collection string, ended func() error) ([]Document, error) {
-	ids, err := r.store.IDs(collection)
 	if err != nil {
 		return nil, err
 	}
-	documents := make([]Document, 0, len(ids))
-	for _, id := range ids {
-		if err := ended(); err != nil {
-			return nil, err
-		}
-		document, err := r.read(collection, id)
-		if isNoDocument(id, err) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		documents = append(documents, document)
+	for _, background := range []*worker{r.flusher, r.maintainer} {
+		r.workers.Go(func() { background.run(r.lifetime.ended) })
 	}
-	return documents, nil
+	return r, nil
 }
 
-// isNoDocument reports whether an error from reading a file that was in the listing of its folder means that there is no
-// document: it was deleted since, or the file belongs to somebody else.
-func isNoDocument(fileName string, err error) bool {
-	return errors.Is(err, ErrNotFound) || mayBeOtherFile(fileName) && errors.Is(err, ErrUnreadable)
+// checkPlace returns ErrIdentity if the folder of the database is no longer the one that was opened. A copy has the same identity file.
+func (r *repository) checkPlace() error { return identityError(r.folder.CheckPlace()) }
+
+// beginInPlace returns ErrClosed after Close, the error of checkPlace, or a function that must be called when the call ends.
+func (r *repository) beginInPlace() (end func(), err error) {
+	end, err = r.lifetime.begin()
+	if err != nil {
+		return nil, err
+	}
+	if err := r.checkPlace(); err != nil {
+		end()
+		return nil, err
+	}
+	return end, nil
+}
+
+// identityInPlace returns what load does. It returns ErrIdentity if the identity file can be that of another folder, because this one was
+// replaced.
+func (r *repository) identityInPlace(load func() (*identity.File, error)) (*identity.File, error) {
+	if err := r.checkPlace(); err != nil {
+		return nil, err
+	}
+	file, err := load()
+	if replaced := r.checkPlace(); replaced != nil {
+		return nil, replaced
+	}
+	return file, err
+}
+
+func (r *repository) inCollection(do func(opened *shelf.Shelf) error) func(collection string) error {
+	return func(collection string) error {
+		opened, err := r.folder.Collection(collection)
+		if err != nil {
+			return err
+		}
+		return do(opened)
+	}
+}
+
+// close returns when nothing uses the folder any more. Only the first call returns an error.
+func (r *repository) close() error {
+	if !r.lifetime.close() {
+		<-r.released
+		return nil
+	}
+	defer close(r.released)
+	r.workers.Wait()
+	r.lifetime.wait()
+	return r.folder.Close()
+}
+
+// checkID returns ErrInvalidName if no document can have this ID.
+func checkID(id string) error {
+	switch {
+	case id == "":
+		return fmt.Errorf("%w: the ID of the document is empty", ErrInvalidName)
+	case len(id) > longestID:
+		return fmt.Errorf("%w: the ID of the document has %d bytes, and the most is %d", ErrInvalidName, len(id), longestID)
+	case !utf8.ValidString(id):
+		return fmt.Errorf("%w: the document ID %q is not valid UTF-8", ErrInvalidName, id)
+	}
+	return nil
+}
+
+func checkSize(length int) error {
+	if length > largestDocument {
+		return fmt.Errorf("the document has %d bytes, and the most is %d", length, largestDocument)
+	}
+	return nil
+}
+
+func (r *repository) checkWritable() error {
+	if r.isReadOnly {
+		return ErrReadOnly
+	}
+	return nil
+}
+
+func (r *repository) read(collection, id string) (Document, error) {
+	end, err := r.lifetime.begin()
+	if err != nil {
+		return Document{}, err
+	}
+	defer end()
+	if err := checkID(id); err != nil {
+		return Document{}, err
+	}
+	opened, err := r.folder.Collection(collection)
+	if err != nil {
+		return Document{}, explain(collection, err)
+	}
+	stored, err := opened.Read(id)
+	if err != nil {
+		return Document{}, explain(collection, err)
+	}
+	return documentFrom(collection, stored), nil
+}
+
+func documentFrom(collection string, stored shelf.Document) Document {
+	return Document{ID: stored.ID, Collection: collection, UpdatedAt: stored.Time, Data: stored.Data}
+}
+
+func (r *repository) write(collection, id string, data json.RawMessage) (Document, error) {
+	return r.change(collection, id, data, r.folder.CreateCollection, func(opened *shelf.Shelf) (Document, error) {
+		written, err := opened.Write(id, data)
+		return Document{ID: id, Collection: collection, UpdatedAt: written, Data: data}, err
+	})
+}
+
+// writeIfUnchanged returns ErrChanged if the document is not the version previous any more. That is empty if the document must not exist.
+func (r *repository) writeIfUnchanged(collection, id string, previous Document, data json.RawMessage) (Document, error) {
+	find := r.folder.CreateCollection
+	if !sameVersion(previous, Document{}) {
+		// Without the collection, the document was deleted, and nothing will be written.
+		find = func(name string) (*shelf.Shelf, error) {
+			opened, err := r.folder.Collection(name)
+			if errors.Is(err, ErrNotFound) {
+				return nil, ErrChanged
+			}
+			return opened, err
+		}
+	}
+	return r.change(collection, id, data, find, func(opened *shelf.Shelf) (Document, error) {
+		written, err := opened.WriteIf(id, data, func(stored shelf.Document) error {
+			current := Document{}
+			if stored.ID != "" {
+				current = documentFrom(collection, stored)
+			}
+			if !sameVersion(current, previous) {
+				return ErrChanged
+			}
+			return nil
+		})
+		return Document{ID: id, Collection: collection, UpdatedAt: written, Data: data}, err
+	})
+}
+
+// change calls write with the collection that find returns, if the document can be stored at all.
+func (r *repository) change(
+	collection, id string, data json.RawMessage, find func(name string) (*shelf.Shelf, error), write func(opened *shelf.Shelf) (Document, error),
+) (Document, error) {
+	end, err := r.lifetime.begin()
+	if err != nil {
+		return Document{}, err
+	}
+	defer end()
+	if err := errors.Join(r.checkWritable(), checkID(id), checkSize(len(data))); err != nil {
+		return Document{}, fmt.Errorf("writing to collection %q: %w", collection, err)
+	}
+	opened, err := find(collection)
+	if err != nil {
+		return Document{}, explain(collection, err)
+	}
+	document, err := write(opened)
+	if err != nil {
+		return Document{}, explain(collection, err)
+	}
+	return document, nil
+}
+
+// delete tells the listeners even if the document does not exist, because another call can be deleting it at this moment, and whoever gets
+// no error from Delete can rely on the notice.
+func (r *repository) delete(collection, id string) error {
+	end, err := r.lifetime.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	if err := errors.Join(r.checkWritable(), checkID(id)); err != nil {
+		return fmt.Errorf("deleting from collection %q: %w", collection, err)
+	}
+	isDeleted, err := r.remove(collection, id)
+	if err == nil && !isDeleted {
+		r.changes.announce(DocumentName{Collection: collection, ID: id})
+	}
+	return err
+}
+
+// remove reports whether there was such a document.
+func (r *repository) remove(collection, id string) (isDeleted bool, err error) {
+	opened, err := r.folder.Collection(collection)
+	if err == nil {
+		err = opened.Delete(id)
+	}
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, explain(collection, err)
+}
+
+// storeCopy takes over a document of another database as it is. It is called while a call of the lifetime is running.
+func (r *repository) storeCopy(document Document) error {
+	if err := errors.Join(checkID(document.ID), checkSize(len(document.Data))); err != nil {
+		return fmt.Errorf("storing in collection %q: %w", document.Collection, err)
+	}
+	if !json.Valid(document.Data) {
+		return fmt.Errorf("storing document %s/%s: its data is not JSON", document.Collection, document.ID)
+	}
+	opened, err := r.folder.CreateCollection(document.Collection)
+	if err != nil {
+		return explain(document.Collection, err)
+	}
+	_, err = opened.Store(shelf.Document{ID: document.ID, Time: document.UpdatedAt, Data: document.Data})
+	return explain(document.Collection, err)
+}
+
+// removeCopy is called while a call of the lifetime is running.
+func (r *repository) removeCopy(collection, id string) error {
+	if err := checkID(id); err != nil {
+		return fmt.Errorf("removing from collection %q: %w", collection, err)
+	}
+	_, err := r.remove(collection, id)
+	return err
+}
+
+// list returns all documents of a collection in the order of their IDs. It asks ended before each document, and returns its error if there
+// is one.
+func (r *repository) list(collection string, ended func() error) ([]Document, error) {
+	end, err := r.lifetime.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	opened, err := r.folder.Collection(collection)
+	if errors.Is(err, ErrNotFound) {
+		return []Document{}, nil
+	}
+	if err != nil {
+		return nil, explain(collection, err)
+	}
+	documents := []Document{}
+	var stopReason error
+	err = opened.Scan(func() error {
+		// Whoever closes the database does not have to wait for a large collection.
+		if stopReason = r.lifetime.check(); stopReason == nil {
+			stopReason = ended()
+		}
+		return stopReason
+	}, func(stored shelf.Document) error {
+		documents = append(documents, documentFrom(collection, stored))
+		return nil
+	})
+	if stopReason != nil {
+		return nil, stopReason
+	}
+	if err != nil {
+		return nil, explain(collection, err)
+	}
+	slices.SortFunc(documents, func(one, other Document) int { return strings.Compare(one.ID, other.ID) })
+	return documents, nil
 }
 
 // listen returns ErrInvalidName if no collection can have this name. See changeNotices for the results.
 func (r *repository) listen(collection string) (changed chan struct{}, stop func(), err error) {
-	if err := storage.CheckCollection(collection); err != nil {
+	end, err := r.lifetime.begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer end()
+	if err := folder.CheckCollection(collection); err != nil {
 		return nil, nil, err
 	}
 	changed, stop = r.changes.listen(collection)
 	return changed, stop, nil
-}
-
-// cached compares the names, because similar names share a key but can be different documents.
-func (r *repository) cached(key, collection, id string) (Document, bool) {
-	document, found := r.documents.Get(key)
-	if !found || document.Collection != collection || document.ID != id {
-		return Document{}, false
-	}
-	return document.clone(), true
-}
-
-func (r *repository) lockFor(key string) *sync.Mutex {
-	return &r.locks[maphash.String(r.lockSeed, key)%lockCount]
 }

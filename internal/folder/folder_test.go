@@ -375,6 +375,129 @@ func TestVolumeArrives(t *testing.T) {
 	})
 }
 
+func TestLookAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		top := t.TempDir()
+		original, path := filepath.Join(top, "original"), filepath.Join(top, "db")
+		used := open(t, disk.System{}, original, plain)
+		create(t, used, "Fruits")
+		check(t, used.Close())
+		for _, name := range []string{"Fruits", "Empty"} {
+			check(t, os.MkdirAll(filepath.Join(path, name), 0o755))
+		}
+		opened := open(t, disk.System{}, path, plain)
+		time.Sleep(time.Second)
+		opened.LookAgain()
+		expectStates(t, opened)
+		check(t, os.Remove(filepath.Join(path, "Fruits")))
+		check(t, os.Rename(filepath.Join(original, "Fruits"), filepath.Join(path, "Fruits")))
+		time.Sleep(time.Second)
+		opened.LookAgain()
+		expectStates(t, opened, "Fruits")
+		expectCollection(t, opened, "Fruits")
+		check(t, opened.Close())
+		opened.LookAgain() // It must not open anything after Close.
+	})
+}
+
+func TestLookNow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		top := t.TempDir()
+		original, path := filepath.Join(top, "original"), filepath.Join(top, "db")
+		used := open(t, disk.System{}, original, plain)
+		create(t, used, "Empty")
+		create(t, used, "Link")
+		check(t, used.Close())
+		check(t, os.MkdirAll(filepath.Join(path, "Empty"), 0o755))
+		check(t, os.Symlink("nowhere", filepath.Join(path, "Link")))
+		opened := open(t, disk.System{}, path, plain)
+		// No time passes, so both were just tried.
+		for _, name := range []string{"Empty", "Link"} {
+			check(t, errors.Join(os.Remove(filepath.Join(path, name)), os.Rename(filepath.Join(original, name), filepath.Join(path, name))))
+		}
+		opened.LookAgain()
+		if _, err := opened.Collection("Empty"); err == nil {
+			t.Error("the collection was tried again at once, so this test shows nothing")
+		}
+		opened.LookNow()
+		expectStates(t, opened, "Empty", "Link")
+		expectCollection(t, opened, "Empty")
+		expectCollection(t, opened, "Link")
+		check(t, opened.Close())
+		opened.LookNow() // It must not open anything after Close.
+	})
+}
+
+// Whoever copies the database must hear of documents that nobody announced, and only of those.
+func TestArrivalsAreAnnounced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		top := t.TempDir()
+		original, path := filepath.Join(top, "original"), filepath.Join(top, "db")
+		used := open(t, disk.System{}, original, plain)
+		names := []string{"There", "Empty", "Link", "Written"}
+		for _, name := range names {
+			create(t, used, name)
+		}
+		check(t, used.Close())
+		check(t, os.Mkdir(path, 0o755))
+		arrive := func(name string) {
+			check(t, errors.Join(os.RemoveAll(filepath.Join(path, name)), os.Rename(filepath.Join(original, name), filepath.Join(path, name))))
+			time.Sleep(time.Second)
+		}
+		arrive("There")
+		check(t, os.Mkdir(filepath.Join(path, "Empty"), 0o755))
+		check(t, os.Mkdir(filepath.Join(path, "Written"), 0o755))
+		check(t, os.Symlink("nowhere", filepath.Join(path, "Link")))
+
+		var arrived []string
+		opened := lock(t, disk.System{}, path)
+		opened.NotifyArrivals(func(name string) { arrived = append(arrived, name) })
+		check(t, opened.OpenCollections(plain))
+		create(t, opened, "New")
+		expect := func(when string, wanted ...string) {
+			t.Helper()
+			if !slices.Equal(arrived, wanted) {
+				t.Errorf("%s, %q were announced, want %q", when, arrived, wanted)
+			}
+		}
+		expect("after opening the folder and creating a collection")
+		arrive("Empty")
+		opened.LookAgain()
+		opened.LookAgain()
+		expect("after a volume arrived", "Empty")
+		arrive("Link")
+		expectCollection(t, opened, "Link")
+		expect("after a link leads somewhere", "Empty", "Link")
+		arrive("Written")
+		create(t, opened, "Written") // A write is the first to find it.
+		expect("after a write", "Empty", "Link", "Written")
+		time.Sleep(time.Minute)
+		for _, name := range append(names, "New") {
+			expectCollection(t, opened, name)
+		}
+		expect("later", "Empty", "Link", "Written")
+	})
+}
+
+func TestCheckPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	opened := open(t, disk.System{}, path, plain)
+	check(t, opened.CheckPlace())
+	check(t, os.Rename(path, path+" away"))
+	expectReplaced := func(when string) {
+		t.Helper()
+		if err := opened.CheckPlace(); !errors.Is(err, folder.ErrReplaced) || !errors.Is(err, shelf.ErrUnavailable) {
+			t.Errorf("%s, CheckPlace returned %v, want ErrReplaced and ErrUnavailable", when, err)
+		}
+	}
+	expectReplaced("without the folder")
+	check(t, os.CopyFS(path, os.DirFS(path+" away")))
+	expectReplaced("with a copy of the folder")
+	check(t, os.RemoveAll(path))
+	check(t, os.Rename(path+" away", path))
+	check(t, opened.CheckPlace())
+}
+
 // Writing must find the documents at once, because otherwise there would be two collections.
 func TestVolumeArrivesBeforeAWrite(t *testing.T) {
 	top := t.TempDir()

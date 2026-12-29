@@ -57,6 +57,8 @@ type Settings struct {
 	NeedsFlush func()
 	// NeedsWork is called when Maintain has something to do, while the caller holds no lock of the Shelf. It can be nil.
 	NeedsWork func()
+	// Stopped is closed when Maintain must leave the rest of its work, because somebody waits for it before Close. It can be nil.
+	Stopped <-chan struct{}
 }
 
 // Shelf is an open collection. It is safe for concurrent use. It starts no goroutines.

@@ -13,8 +13,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// longestName is more than any disk accepts, which is 255 characters of at most 4 bytes. Much longer names would not fit into the
-// header of a request.
+// longestName is the length of the longest ID, in bytes. It is more than any disk accepts for the name of a collection, which is 255
+// characters of at most 4 bytes. Much longer names would not fit into the header of a request.
 const longestName = 1 << 10
 
 // Collection is a named group of documents. It is safe for concurrent use.

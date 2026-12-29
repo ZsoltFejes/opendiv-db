@@ -13,6 +13,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
 
@@ -37,6 +38,65 @@ func newPairIn(t testing.TB, mainFolder, backupFolder string) *pair {
 	p.server = newServer(t, p.database)
 	p.backup = p.connection.backup(t, opendivdb.Config{Path: backupFolder}, testKey)
 	return p
+}
+
+// whileClosed closes the main copy for a moment, as if its program ended and started again. The server must be started again if it ran.
+func (p *pair) whileClosed(t testing.TB, change func()) {
+	t.Helper()
+	if err := p.database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	change()
+	limits := p.server.limits
+	p.database = openDatabase(t, opendivdb.Config{Path: p.mainFolder})
+	p.server = newServer(t, p.database)
+	p.server.limits = limits
+}
+
+// whileBackupIsClosed does the same with the backup, which must not run.
+func (p *pair) whileBackupIsClosed(t testing.TB, change func()) {
+	t.Helper()
+	if err := p.backup.Close(); err != nil {
+		t.Fatal(err)
+	}
+	change()
+	readTime := p.backup.readTime
+	p.backup = p.connection.backup(t, opendivdb.Config{Path: p.backupFolder}, testKey)
+	p.backup.readTime = readTime
+}
+
+// damage makes a document unreadable in all files of a database without a key.
+func damage(t testing.TB, folder, collection, id string) {
+	t.Helper()
+	testdamage.Collection{Folder: filepath.Join(folder, collection)}.Document(t, id)
+}
+
+func removeFolder(t testing.TB, folder, collection string) {
+	t.Helper()
+	if err := os.RemoveAll(filepath.Join(folder, collection)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// makeUnavailable takes away the permission for a collection until the test ends or available is called. Before that, it waits until the
+// last writes are on the drive, because a collection that cannot flush them stays unavailable until it is opened again.
+func makeUnavailable(t testing.TB, folder, collection string) (available func()) {
+	t.Helper()
+	time.Sleep(2 * time.Second)
+	synctest.Wait()
+	path := filepath.Join(folder, collection)
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0o755) })
+	if _, err := os.ReadDir(path); err == nil {
+		t.Skip("this user can read everything")
+	}
+	return func() {
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // start starts both sides and waits until nothing happens any more.
@@ -92,13 +152,31 @@ func expectSameFiles(t testing.TB, before, after map[string]string) {
 	}
 }
 
+// sampleDatabases returns databases with documents of all sizes, of which one is damaged.
+func sampleDatabases(t testing.TB) map[string]*opendivdb.Database {
+	t.Helper()
+	databases := make(map[string]*opendivdb.Database)
+	for kind, key := range map[string]string{"plain": "", "encrypted": mainKey} {
+		folder := t.TempDir()
+		database := openDatabase(t, opendivdb.Config{Path: folder, EncryptionKey: key})
+		for _, collection := range []string{"Fruits", "Herbs", "Nuts"} {
+			for number := range 40 {
+				write(t, database, collection, fmt.Sprint(number), strings.Repeat("x", number*number*number))
+			}
+		}
+		testdamage.Collection{Folder: filepath.Join(folder, "Herbs"), EncryptionKey: key}.Document(t, "7")
+		databases[kind] = database
+	}
+	return databases
+}
+
 func TestFirstCopy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for name, database := range sampleDatabases(t) {
 			connection, folder := &network{}, t.TempDir()
 			server := newServer(t, database)
 			connection.start(t, server)
-			backup := connection.backup(t, opendivdb.Config{Path: folder, EncryptionKey: "of the backup"}, testKey)
+			backup := connection.backup(t, opendivdb.Config{Path: folder, EncryptionKey: backupKey}, testKey)
 			run(t, backup)
 			synctest.Wait()
 
@@ -110,7 +188,7 @@ func TestFirstCopy(t *testing.T) {
 				}
 			}
 			copied := contentsOf(t, backup.Database())
-			if len(readable) == 0 || len(copied) != len(readable) {
+			if len(readable) != 119 || len(copied) != len(readable) {
 				t.Errorf("%s: %d of %d documents were copied", name, len(copied), len(readable))
 			}
 			for document, content := range readable {
@@ -122,6 +200,7 @@ func TestFirstCopy(t *testing.T) {
 				t.Errorf("%s: with %d unreadable documents, the status is %+v", name, unreadable, status)
 			}
 
+			time.Sleep(time.Minute) // Until the files are flushed.
 			before := filesIn(t, folder)
 			_, position := backup.replica.Position()
 			time.Sleep(15 * time.Minute) // The second comparison.
@@ -178,8 +257,8 @@ func TestMainCopyStartsAgain(t *testing.T) {
 		both.connection.Listen().Close()
 		write(t, both.database, "Fruits", "pear", 1)
 		remove(t, both.database, "Fruits", "apple")
-		time.Sleep(100 * time.Second) // Too short for the next regular comparison.
-		both.connection.start(t, newServer(t, openDatabase(t, opendivdb.Config{Path: both.mainFolder})))
+		both.whileClosed(t, func() { time.Sleep(100 * time.Second) }) // Too short for the next regular comparison.
+		both.connection.start(t, both.server)
 		time.Sleep(30 * time.Second) // The next attempt is 123 s after the end of the server.
 		synctest.Wait()
 		both.expectEqual(t)
@@ -189,20 +268,22 @@ func TestMainCopyStartsAgain(t *testing.T) {
 func TestComparisonRepairs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
-		for _, id := range []string{"apple", "banana", "cherry", "date"} {
-			write(t, both.database, "Fruits", id, 1)
+		var cherry opendivdb.Document
+		for _, id := range []string{"apple", "banana", "cherry"} {
+			cherry = write(t, both.database, "Fruits", id, 1)
 		}
 		both.start(t)
-		writeFile(t, both.backupFolder, "Fruits", "apple", "damaged")
-		if err := os.Remove(filepath.Join(both.backupFolder, "Fruits", "banana")); err != nil {
+		// Only a comparison notices what is wrong in the backup.
+		damage(t, both.backupFolder, "Fruits", "apple")
+		if err := both.backup.replica.Remove("Fruits", "banana"); err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, both.backupFolder, "Fruits", "nothing", "damaged and not on the main copy")
-		// Nobody notices what another program does.
-		another := openDatabase(t, opendivdb.Config{Path: both.mainFolder})
-		time.Sleep(time.Second)
-		write(t, another, "Fruits", "cherry", 2)
-		remove(t, another, "Fruits", "date")
+		cherry.Data = []byte("2")
+		store(t, both.backup, cherry)
+		for _, id := range []string{"date", "damaged and not on the main copy"} {
+			store(t, both.backup, opendivdb.Document{Collection: "Fruits", ID: id, Data: []byte("1")})
+		}
+		damage(t, both.backupFolder, "Fruits", "damaged and not on the main copy")
 
 		time.Sleep(9 * time.Minute)
 		synctest.Wait()
@@ -233,7 +314,7 @@ func TestPauseAfterLongComparison(t *testing.T) {
 		if duration < 2*time.Minute {
 			t.Fatalf("the comparison took only %v", duration)
 		}
-		writeFile(t, both.backupFolder, "Fruits", "apple", "damaged")
+		damage(t, both.backupFolder, "Fruits", "apple")
 		// The connection was set up before the comparison started, so the duration is not exactly that of the comparison.
 		time.Sleep(15 * duration)
 		if contents := contentsOf(t, both.backup.Database()); contents["Fruits/apple"] != "unreadable" {
@@ -263,7 +344,7 @@ func TestPauseAfterInterruptedComparison(t *testing.T) {
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		both.expectEqual(t)
-		writeFile(t, both.backupFolder, "Fruits", "003", "damaged")
+		damage(t, both.backupFolder, "Fruits", "003")
 		time.Sleep(11 * time.Minute)
 		synctest.Wait()
 		both.expectEqual(t)
@@ -349,17 +430,14 @@ func store(t testing.TB, backup *Backup, document opendivdb.Document) {
 	}
 }
 
-// Lists of files can miss some that are renamed at that moment.
-func TestMissedFilesAreNotRemoved(t *testing.T) {
+// Documents can be written after the main copy listed those that it had.
+func TestMissedDocumentsAreNotRemoved(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
-		folder, hidden := filepath.Join(both.mainFolder, "Fruits"), t.TempDir()
 		for number := range 13 {
 			store(t, both.backup, write(t, both.database, "Fruits", fmt.Sprint(number), 1))
 			if number > 0 {
-				if err := os.Rename(filepath.Join(folder, fmt.Sprint(number)), filepath.Join(hidden, fmt.Sprint(number))); err != nil {
-					t.Fatal(err)
-				}
+				remove(t, both.database, "Fruits", fmt.Sprint(number))
 			}
 		}
 		steps := both.steps(t)
@@ -368,9 +446,7 @@ func TestMissedFilesAreNotRemoved(t *testing.T) {
 			t.Fatalf("%d documents were missed", len(steps.comparison.own["Fruits"]))
 		}
 		for number := range 12 {
-			if err := os.Rename(filepath.Join(hidden, fmt.Sprint(number+1)), filepath.Join(folder, fmt.Sprint(number+1))); err != nil {
-				t.Fatal(err)
-			}
+			write(t, both.database, "Fruits", fmt.Sprint(number+1), 2)
 		}
 		steps.until(t, never)
 		expectEqualCopies(t, both.database, both.backup)
@@ -441,33 +517,187 @@ func TestChangesDuringComparison(t *testing.T) {
 	})
 }
 
-// Without the error, the backup would take its own documents for missing ones.
+// expectOneReport expects that only one collection or one part of a collection is reported, with this text in the reason.
+func expectOneReport(t testing.TB, backup *Backup, collection, text string) {
+	t.Helper()
+	status := backup.Status()
+	if status.Problem != nil || status.NotCopiedCount != 1 || status.NotCopied[0].Collection != collection || status.NotCopied[0].ID != "" ||
+		!strings.Contains(status.NotCopied[0].Reason.Error(), text) {
+		t.Errorf("the status is %+v, want only %s in it because of %q", status, collection, text)
+	}
+}
+
+// A collection that the backup cannot read must not look like one without documents, and not stop the others.
 func TestOwnCollectionNotAvailable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
-		store(t, both.backup, write(t, both.database, "Fruits", "apple", 1))
-		steps := both.steps(t)
-		steps.until(t, func() bool { return len(steps.comparison.unread) > 0 })
-		folder := filepath.Join(both.backupFolder, "Fruits")
-		if err := os.Chmod(folder, 0); err != nil {
+		both.copied(t, 20)
+		available := makeUnavailable(t, both.backupFolder, "Fruits")
+		both.start(t)
+		write(t, both.database, "Herbs", "basil", 1)
+		synctest.Wait()
+		if _, err := both.backup.Database().Collection("Herbs").Document("basil"); err != nil {
+			t.Errorf("the other collection was not followed: %v", err)
+		}
+		expectOneReport(t, both.backup, "Fruits", "in the backup: ")
+		if status := both.backup.Status(); status.UpToDate.IsZero() {
+			t.Error("the comparison did not end")
+		}
+		available()
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		both.expectEqual(t)
+	})
+}
+
+// The place of a collection can be a mount point whose volume is not there.
+func TestOwnCollectionCannotBeCreated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		if err := os.Mkdir(filepath.Join(both.backupFolder, "Fruits"), 0o555); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Chmod(folder, 0o755)
-		if _, err := os.ReadDir(folder); err == nil {
-			t.Skip("this user can read everything")
+		write(t, both.database, "Fruits", "apple", 1)
+		write(t, both.database, "Herbs", "basil", 1)
+		both.start(t)
+		if contents := contentsOf(t, both.backup.Database()); contents["Fruits/apple"] != "" {
+			t.Skip("this user can write everywhere")
+		} else if contents["Herbs/basil"] == "" {
+			t.Error("the other collection was not copied")
 		}
-		if err := steps.comparison.next(t.Context()); err == nil {
-			t.Error("reading a folder without permission returned nil")
-		}
-		if err := os.Chmod(folder, 0o755); err != nil {
+		expectOneReport(t, both.backup, "Fruits", "in the backup: ")
+		if err := os.Chmod(filepath.Join(both.backupFolder, "Fruits"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		steps.until(t, never)
-		expectEqualCopies(t, both.database, both.backup)
-		if _, position := both.backup.replica.Position(); position.Run != "" {
-			t.Error("the comparison fetched something")
+		time.Sleep(11 * time.Minute)
+		synctest.Wait()
+		both.expectEqual(t)
+	})
+}
+
+// The drive refused to flush, so the collection cannot be changed until it is opened again.
+func TestOwnCollectionRefusesChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.copied(t, 5)
+		_, stop := both.start(t)
+		available := makeUnavailable(t, both.backupFolder, "Fruits")
+		write(t, both.database, "Fruits", "during", 1)
+		time.Sleep(2 * time.Second)
+		available()
+		write(t, both.database, "Fruits", "later", 1)
+		write(t, both.database, "Herbs", "basil", 1)
+		for range 2 { // The comparison finds the same.
+			synctest.Wait()
+			if _, err := both.backup.Database().Collection("Herbs").Document("basil"); err != nil {
+				t.Errorf("the other collection was not followed: %v", err)
+			}
+			expectOneReport(t, both.backup, "Fruits", "in the backup: ")
+			time.Sleep(11 * time.Minute)
+		}
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		_ = both.backup.Close() // It says that it could not flush everything.
+		both.backup = both.connection.backup(t, opendivdb.Config{Path: both.backupFolder}, testKey)
+		run(t, both.backup)
+		synctest.Wait()
+		both.expectEqual(t)
+	})
+}
+
+// The last write was copied, but it may never reach the drive. Without another one, nothing returns an error.
+func TestOwnCollectionRefusesChangesUnnoticed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.copied(t, 5)
+		both.start(t)
+		available := makeUnavailable(t, both.backupFolder, "Fruits")
+		write(t, both.database, "Fruits", "last", 1)
+		time.Sleep(3 * time.Second)
+		available()
+		for range 3 { // It is reported before the next comparison and after it.
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			expectOneReport(t, both.backup, "Fruits", "until the backup is started again")
+			time.Sleep(9 * time.Minute)
+		}
+		if err := both.server.WaitForBackup(t.Context()); err != nil {
+			t.Error(err)
 		}
 	})
+}
+
+// The main copy can still read everything, so the backup needs it more than ever.
+func TestMainCopyRefusesChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.copied(t, 5)
+		both.start(t)
+		available := makeUnavailable(t, both.mainFolder, "Fruits")
+		write(t, both.database, "Fruits", "last", 1)
+		time.Sleep(3 * time.Second)
+		available()
+		if _, err := both.database.Collection("Fruits").Write("refused", 1); !errors.Is(err, opendivdb.ErrUnavailable) {
+			t.Fatalf("Write returned %v, want ErrUnavailable", err)
+		}
+		for range 2 {
+			time.Sleep(11 * time.Minute)
+			synctest.Wait()
+			if _, err := both.backup.Database().Collection("Fruits").Document("last"); err != nil {
+				t.Errorf("the backup does not have the last document: %v", err)
+			}
+			both.expectEqual(t)
+		}
+		if err := both.server.WaitForBackup(t.Context()); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// A change can show in the middle of each step that the backup cannot use a collection any more.
+func TestOwnCollectionFailsDuringComparison(t *testing.T) {
+	for name, reached := range map[string]func(c *comparison) bool{
+		"while its documents are read": func(c *comparison) bool { return len(c.own["Fruits"]) == 2 },
+		"while it is listed":           func(c *comparison) bool { return c.listedThrough != opendivdb.Place{} },
+		"before fetching":              func(c *comparison) bool { return len(c.wanted) > 0 },
+		"before settling":              func(c *comparison) bool { return len(c.unsettled) > 0 },
+		"before removing":              func(c *comparison) bool { return len(c.missing) > 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				both := newPair(t)
+				both.copied(t, 8)
+				both.lose(t, 3, false)
+				write(t, both.database, "Fruits", "new", 1)
+				both.backup.readTime, both.server.limits.listNames = -1, 2
+				steps := both.steps(t)
+				steps.until(t, func() bool { return reached(steps.comparison) })
+				if steps.comparison.next == nil {
+					t.Fatal("the comparison ended too early")
+				}
+				if err := steps.reportUnchanged(opendivdb.DocumentName{Collection: "Fruits", ID: "apple"}, opendivdb.ErrUnavailable); err != nil {
+					t.Fatal(err)
+				}
+				wanted := len(steps.comparison.wanted)
+				write(t, both.database, "Fruits", "later", 1)
+				steps.followChangesNow(t)
+				if own, found := steps.comparison.own["Fruits"]; found {
+					t.Errorf("the comparison goes on with %d documents of the collection", len(own))
+				}
+				steps.until(t, func() bool {
+					if len(steps.comparison.wanted) > wanted {
+						t.Error("the comparison asks for more documents of the collection")
+					}
+					return false
+				})
+				if documents, err := both.backup.Database().Collection("Fruits").Documents(); err != nil || len(documents) < 8 {
+					t.Errorf("the backup has %d documents, %v, want at least the 8 that it had", len(documents), err)
+				}
+				expectOneReport(t, both.backup, "Fruits", "in the backup: ")
+			})
+		})
+	}
 }
 
 func TestCollectionNotAvailable(t *testing.T) {
@@ -481,14 +711,7 @@ func TestCollectionNotAvailable(t *testing.T) {
 		both.expectEqual(t)
 		before := contentsOf(t, both.backup.Database())
 
-		folder := filepath.Join(both.mainFolder, "Fruits")
-		if err := os.Chmod(folder, 0); err != nil {
-			t.Fatal(err)
-		}
-		defer os.Chmod(folder, 0o755)
-		if _, err := os.ReadDir(folder); err == nil {
-			t.Skip("this user can read everything")
-		}
+		available := makeUnavailable(t, both.mainFolder, "Fruits")
 		time.Sleep(11 * time.Minute)
 		write(t, both.database, "Herbs", "basil", 1)
 		synctest.Wait()
@@ -500,15 +723,10 @@ func TestCollectionNotAvailable(t *testing.T) {
 		if len(contents) != len(before) {
 			t.Errorf("the backup has %d documents of %d", len(contents), len(before))
 		}
-		status := both.backup.Status()
-		if status.NotCopiedCount != 1 || status.NotCopied[0].Collection != "Fruits" || status.NotCopied[0].ID != "" || status.NotCopied[0].Reason == nil || status.Problem != nil {
-			t.Errorf("the status is %+v", status)
-		}
+		expectOneReport(t, both.backup, "Fruits", "permission denied")
 
-		if err := os.Chmod(folder, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		write(t, openDatabase(t, opendivdb.Config{Path: both.mainFolder}), "Fruits", "0", "changed meanwhile")
+		available()
+		write(t, both.database, "Fruits", "0", "changed later")
 		time.Sleep(11 * time.Minute)
 		synctest.Wait()
 		both.expectEqual(t)
@@ -523,22 +741,12 @@ func TestCollectionNotAvailableForList(t *testing.T) {
 		write(t, both.database, "Herbs", "mint", 1)
 		steps := both.steps(t)
 		steps.until(t, func() bool { return len(steps.comparison.unlisted) > 0 })
-		folder := filepath.Join(both.mainFolder, "Fruits")
-		if err := os.Chmod(folder, 0); err != nil {
-			t.Fatal(err)
-		}
-		defer os.Chmod(folder, 0o755)
-		if _, err := os.ReadDir(folder); err == nil {
-			t.Skip("this user can read everything")
-		}
+		makeUnavailable(t, both.mainFolder, "Fruits")
 		steps.until(t, never)
 		if contents := contentsOf(t, both.backup.Database()); len(contents) != 2 {
 			t.Errorf("the backup has %v", contents)
 		}
-		status := both.backup.Status()
-		if status.NotCopiedCount != 1 || status.NotCopied[0].Collection != "Fruits" || status.NotCopied[0].ID != "" {
-			t.Errorf("not copied are %+v", status.NotCopied)
-		}
+		expectOneReport(t, both.backup, "Fruits", "permission denied")
 	})
 }
 
@@ -547,9 +755,11 @@ func TestDamagedOnMainCopy(t *testing.T) {
 		both := newPair(t)
 		good := write(t, both.database, "Fruits", "apple", "good")
 		write(t, both.database, "Fruits", "pear", 1)
-		both.start(t)
-		writeFile(t, both.mainFolder, "Fruits", "apple", "damaged")
-		writeFile(t, both.mainFolder, "Fruits", "quince", "damaged and never copied")
+		stop, _ := both.start(t)
+		both.connection.Interrupt()
+		write(t, both.database, "Fruits", "quince", "never copied")
+		damage(t, both.mainFolder, "Fruits", "quince")
+		damage(t, both.mainFolder, "Fruits", "apple")
 		time.Sleep(11 * time.Minute)
 		synctest.Wait()
 		if document, err := both.backup.Database().Collection("Fruits").Document("apple"); err != nil || string(document.Data) != string(good.Data) {
@@ -561,13 +771,51 @@ func TestDamagedOnMainCopy(t *testing.T) {
 		}
 
 		// Both are repaired without a notice.
-		write(t, openDatabase(t, opendivdb.Config{Path: both.mainFolder}), "Fruits", "apple", "repaired")
-		if err := os.Remove(filepath.Join(both.mainFolder, "Fruits", "quince")); err != nil {
+		if err := stop(); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(11 * time.Minute)
+		write(t, both.database, "Fruits", "apple", "repaired")
+		remove(t, both.database, "Fruits", "quince")
+		both.connection.start(t, both.server)
+		time.Sleep(2 * time.Minute)
 		synctest.Wait()
 		both.expectEqual(t)
+	})
+}
+
+// The backup keeps what may have been in a damaged data file, but not what was deleted later.
+func TestDamagedPartOfMainCopy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newPair(t)
+		both.copied(t, 30)
+		both.whileClosed(t, func() {
+			testdamage.Collection{Folder: filepath.Join(both.mainFolder, "Fruits")}.DataFiles(t)
+		})
+		for number := range 3 {
+			remove(t, both.database, "Fruits", fmt.Sprintf("%03d", number))
+		}
+		write(t, both.database, "Fruits", "003", "written after the damage")
+		both.start(t)
+		for range 2 {
+			remove(t, both.database, "Fruits", "004")
+			synctest.Wait()
+			contents := contentsOf(t, both.backup.Database())
+			for number := range 30 {
+				id := fmt.Sprintf("%03d", number)
+				if _, isThere := contents["Fruits/"+id]; isThere != (number >= 3 && number != 4) {
+					t.Errorf("the backup has document %s: %t", id, isThere)
+				}
+			}
+			if !strings.HasSuffix(contents["Fruits/003"], `"written after the damage"`) {
+				t.Errorf("document 003 is %s", contents["Fruits/003"])
+			}
+			expectOneReport(t, both.backup, "Fruits", "a part of Fruits")
+			found, isDamage := errors.AsType[*opendivdb.DamageError](both.backup.Status().NotCopied[0].Reason)
+			if !isDamage || found.Collection != "Fruits" || found.Last == 0 {
+				t.Errorf("the reason is %#v, want a DamageError with a range", both.backup.Status().NotCopied[0].Reason)
+			}
+			time.Sleep(11 * time.Minute)
+		}
 	})
 }
 
@@ -605,20 +853,23 @@ func TestUnusualNames(t *testing.T) {
 	})
 }
 
-// The ID in such a document is not the name that the main copy reports when it is deleted.
+// Nobody can use a folder with such a name, but its files must not go unnoticed.
 func TestNamesThatAreNotUTF8(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
+		write(t, both.database, "Fruits", "apple", 1)
+		write(t, both.database, "Herbs", "mint", 1)
 		const name = "invalid \xff\xfe UTF-8"
-		if _, err := both.database.Collection(name).Write(name, 1); err != nil {
-			t.Skipf("such names are not possible here: %v", err)
-		}
+		both.whileClosed(t, func() {
+			if err := os.Rename(filepath.Join(both.mainFolder, "Herbs"), filepath.Join(both.mainFolder, name)); err != nil {
+				t.Skipf("such names are not possible here: %v", err)
+			}
+		})
 		both.start(t)
-		both.expectEqual(t)
-		remove(t, both.database, name, name)
-		time.Sleep(11 * time.Minute)
-		synctest.Wait()
-		both.expectEqual(t)
+		if contents := contentsOf(t, both.backup.Database()); len(contents) != 1 || contents["Fruits/apple"] == "" {
+			t.Errorf("the backup has %v", contents)
+		}
+		expectOneReport(t, both.backup, name, "UTF-8")
 	})
 }
 
@@ -735,117 +986,4 @@ func TestComparisonGoesOn(t *testing.T) {
 			t.Errorf("%d connections were enough", both.connection.Dialed())
 		}
 	})
-}
-
-// caseSensitiveFolder skips the test if no disk that tells letter case apart is known.
-func caseSensitiveFolder(t testing.TB) string {
-	t.Helper()
-	disk := os.Getenv("OPENDIVDB_TEST_DISK")
-	if disk == "" {
-		t.Skip("OPENDIVDB_TEST_DISK is not set to a folder on a disk that tells letter case apart")
-	}
-	folder, err := os.MkdirTemp(disk, "case")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(folder) })
-	return folder
-}
-
-// copiedFromOtherDisk returns a pair whose main copy has the document apple in the file Apple. That is what happens when apple
-// replaces Apple on a disk that ignores letter case, and the database is then copied to one that does not.
-func copiedFromOtherDisk(t testing.TB) *pair {
-	t.Helper()
-	both := newPairIn(t, caseSensitiveFolder(t), t.TempDir())
-	write(t, both.database, "Fruits", "apple", "old")
-	fruits := filepath.Join(both.mainFolder, "Fruits")
-	if err := os.Rename(filepath.Join(fruits, "apple"), filepath.Join(fruits, "Apple")); err != nil {
-		t.Fatal(err)
-	}
-	return both
-}
-
-// The main copy cannot say which document was in the damaged file.
-func TestDamagedFileWithOtherSpelling(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		both := copiedFromOtherDisk(t)
-		store(t, both.backup, write(t, both.database, "Fruits", "pear", 1))
-		both.start(t)
-		both.expectEqual(t)
-		writeFile(t, both.mainFolder, "Fruits", "Apple", "damaged")
-		if err := os.Remove(filepath.Join(both.mainFolder, "Fruits", "pear")); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(11 * time.Minute)
-		synctest.Wait()
-		if contents := contentsOf(t, both.backup.Database()); len(contents) != 1 || !strings.HasSuffix(contents["Fruits/apple"], `"old"`) {
-			t.Errorf("the backup has %v, want only its version of the damaged document", contents)
-		}
-		if status := both.backup.Status(); status.NotCopiedCount != 1 || status.NotCopied[0].ID != "Apple" {
-			t.Errorf("the status is %+v, want the damaged file in it", status)
-		}
-	})
-}
-
-func TestTwoFilesWithTheSameDocument(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		both := copiedFromOtherDisk(t)
-		time.Sleep(time.Second)
-		write(t, both.database, "Fruits", "apple", "new")
-		both.start(t)
-		for range 3 {
-			if document, err := both.backup.Database().Collection("Fruits").Document("apple"); err != nil || string(document.Data) != `"new"` {
-				t.Errorf("the backup has %s, %v, want the version that the library returns", document.Data, err)
-			}
-			if status := both.backup.Status(); status.NotCopiedCount != 1 || status.NotCopied[0].ID != "Apple" {
-				t.Errorf("the status is %+v, want the file with the old version in it", status)
-			}
-			time.Sleep(11 * time.Minute)
-			synctest.Wait()
-		}
-		if err := os.Remove(filepath.Join(both.mainFolder, "Fruits", "Apple")); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(11 * time.Minute)
-		synctest.Wait()
-		both.expectEqual(t)
-	})
-}
-
-func TestRenamedLetterCase(t *testing.T) {
-	folderOn := func(t *testing.T, other bool) string {
-		if !other {
-			return t.TempDir()
-		}
-		return caseSensitiveFolder(t)
-	}
-	caseSensitiveFolder(t) // Skips the whole test if there is none.
-	for _, mainOnOther := range []bool{false, true} {
-		for _, backupOnOther := range []bool{false, true} {
-			t.Run(fmt.Sprintf("main %t, backup %t", mainOnOther, backupOnOther), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					both := newPairIn(t, folderOn(t, mainOnOther), folderOn(t, backupOnOther))
-					write(t, both.database, "Fruits", "Apple", 0)
-					_, stop := both.start(t)
-					both.expectEqual(t)
-					for number, names := range [][2]string{{"Apple", "apple"}, {"apple", "Apple"}} {
-						remove(t, both.database, "Fruits", names[0])
-						write(t, both.database, "Fruits", names[1], number)
-						synctest.Wait()
-						both.expectEqual(t)
-					}
-					for number, names := range [][2]string{{"Apple", "apple"}, {"apple", "Apple"}} {
-						if err := stop(); err != nil {
-							t.Fatal(err)
-						}
-						remove(t, both.database, "Fruits", names[0])
-						write(t, both.database, "Fruits", names[1], number)
-						stop = run(t, both.backup)
-						synctest.Wait()
-						both.expectEqual(t)
-					}
-				})
-			})
-		}
-	}
 }

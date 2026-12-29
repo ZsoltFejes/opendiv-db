@@ -81,6 +81,15 @@ func (c *collection) tryAgain() *attempt {
 	return c.open(unfinished)
 }
 
+// tryNow tries to open the collection again, also if the last attempt was just now.
+func (c *collection) tryNow() {
+	c.opening.Lock()
+	defer c.opening.Unlock()
+	if c.latest.Load().shelf == nil && !c.folder.isClosed.Load() {
+		c.open(unfinished)
+	}
+}
+
 // try opens the collection if its folder has at least this content.
 func (c *collection) try(least content) {
 	c.opening.Lock()
@@ -134,6 +143,9 @@ func (c *collection) open(least content) *attempt {
 		result.err = fmt.Errorf("collection %q: %w", c.name, err)
 	}
 	result.endedAt = time.Now()
+	if arrived := c.folder.arrived; arrived != nil && result.shelf != nil && result.found > nothing && c.folder.isOpened() {
+		arrived(c.name)
+	}
 	c.latest.Store(result)
 	return result
 }
@@ -144,7 +156,7 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	path := filepath.Join(f.path, c.name)
 	found, err := inspect(f.disk, path)
 	// What is in another folder says nothing about this collection.
-	if err := f.checkPlace(); err != nil {
+	if err := f.CheckPlace(); err != nil {
 		return nil, err
 	}
 	before := result.found
@@ -168,12 +180,12 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 			return nil, err
 		}
 	}
-	opened, err := shelf.Open(guardedDisk{Disk: f.disk, path: path, seen: found, checkPlace: f.checkPlace}, path, c.settings(c.name))
+	opened, err := shelf.Open(guardedDisk{Disk: f.disk, path: path, seen: found, checkPlace: f.CheckPlace}, path, c.settings(c.name))
 	if err != nil {
 		return nil, err
 	}
 	// If the folder of the database was replaced meanwhile, some files of the collection are in the wrong one.
-	if err := f.checkPlace(); err != nil {
+	if err := f.CheckPlace(); err != nil {
 		return nil, errors.Join(err, opened.Close())
 	}
 	return opened, nil

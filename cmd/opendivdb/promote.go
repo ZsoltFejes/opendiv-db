@@ -11,8 +11,7 @@ import (
 // afterPromoting needs the path of the settings file.
 const afterPromoting = `The backup is an ordinary database now.
 
-If "opendivdb backup" still runs here, it ends with an error by itself, and changes that it did not have yet are missing.
-Documents that its log names as "not copied" at the end are missing too, or older than on the main copy.
+Documents that the log of "opendivdb backup" names as "not copied" at the end are missing, or older than on the main copy.
 
 What to do next:
 1. Make sure that the old main copy does not start again. Otherwise there are two databases that differ.
@@ -22,7 +21,7 @@ What to do next:
    and keep it until you have checked the documents here.
 `
 
-// promoteCommand cannot notice a backup that still runs, so its text says what happens then.
+// promoteCommand returns an error while a backup still runs in the folder.
 func promoteCommand(file string, output io.Writer) error {
 	loaded, err := loadSettings(file)
 	if err != nil {

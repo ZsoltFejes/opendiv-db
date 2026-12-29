@@ -2,9 +2,10 @@ package opendivdb
 
 import (
 	"errors"
-	"fmt"
 	"iter"
-	"slices"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
 // CollectionState is a collection of a database. Err is nil, or says why the collection cannot be used at the moment.
@@ -13,88 +14,99 @@ type CollectionState struct {
 	Err  error
 }
 
-// Collections returns all collections in alphabetical order, also those that are there but cannot be used: links that lead
-// nowhere, and folders without permission to read them. Their error is ErrUnavailable.
+// Collections returns all collections in alphabetical order, also those that are there but cannot be used, for example links that lead
+// nowhere and folders without permission to read them. Their error is ErrUnavailable. It tries to open those that could not be opened before,
+// and looks again into folders that were empty when the database was opened, so a volume that is there again is noticed.
 func (d *Database) Collections() ([]CollectionState, error) {
-	return d.repository.collections()
+	end, err := d.repository.lifetime.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	d.repository.folder.LookAgain()
+	found := d.repository.folder.States()
+	states := make([]CollectionState, 0, len(found))
+	for _, state := range found {
+		problem := d.repository.check(state.Name)
+		switch {
+		case errors.Is(problem, ErrInvalidName):
+			problem = explain(state.Name, state.Err) // This says that there are files that nobody can use.
+		case errors.Is(problem, ErrNotFound):
+			continue // It has gone since, and never had a document.
+		}
+		states = append(states, CollectionState{Name: state.Name, Err: problem})
+	}
+	return states, nil
 }
 
-// Check returns nil if the collection has a folder with exactly this name that can be read. Otherwise it returns ErrNotFound or
+// Check returns nil if there is a collection with exactly this name and its folder is in its place. Otherwise it returns ErrNotFound or
 // ErrUnavailable.
 func (c *Collection) Check() error {
-	err := c.repository.store.TryCollection(c.name)
-	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrInvalidName) {
+	end, err := c.repository.lifetime.begin()
+	if err != nil {
 		return err
 	}
-	return unavailable(c.name, err)
+	defer end()
+	return c.repository.check(c.name)
 }
 
-func unavailable(collection string, reason error) error {
-	return fmt.Errorf("%w: %s: %w", ErrUnavailable, collection, reason)
+// check is called while a call of the lifetime is running.
+func (r *repository) check(collection string) error {
+	opened, err := r.folder.Collection(collection)
+	if err == nil {
+		err = opened.CheckFolder()
+	}
+	return explain(collection, err)
 }
 
-// StoredDocument is a document together with the name of its file. The name can differ from the ID in letter case or in how
-// Unicode builds the letters, because some disks keep the old name when a file is replaced.
-type StoredDocument struct {
-	Document
-	FileName string
+// Place is where All returns a document: in the order of Hash, and of ID if two documents have the same Hash.
+type Place struct {
+	Hash uint64
+	ID   string
 }
 
-// All goes through the documents in the order of their file names. Unlike Documents, it holds only one of them in memory,
-// reads it from the drive in any case, and goes on after one that cannot be read. Such a document comes with an error, usually
-// ErrUnreadable, and has only Collection and FileName. An error without FileName means that the collection cannot be listed.
-func (c *Collection) All() iter.Seq2[StoredDocument, error] {
-	return c.AllAfter("")
+// PlaceOf returns the place of a document. It does not have to exist.
+func PlaceOf(id string) Place {
+	return Place{Hash: part.Hash(id), ID: id}
 }
 
-// AllAfter does the same as All for the files whose names come after fileName, which does not have to exist.
-func (c *Collection) AllAfter(fileName string) iter.Seq2[StoredDocument, error] {
-	return func(yield func(StoredDocument, error) bool) {
-		names, err := c.repository.store.IDs(c.name)
-		if err != nil {
-			yield(StoredDocument{Document: Document{Collection: c.name}}, err)
+// All goes through the documents in the order of their places. Unlike Documents, it holds only one of them in memory and goes on after
+// documents that cannot be read. These come as a DamageError, with a Document that has only Collection. Any other error is the last thing
+// that comes. Documents that change meanwhile can come in their earlier or later state. A collection that does not exist has none.
+func (c *Collection) All() iter.Seq2[Document, error] {
+	return c.AllAfter(Place{})
+}
+
+// AllAfter does the same as All for the documents behind a place.
+func (c *Collection) AllAfter(place Place) iter.Seq2[Document, error] {
+	return func(yield func(Document, error) bool) {
+		opened, err := c.repository.find(c.name)
+		if errors.Is(err, ErrNotFound) {
 			return
 		}
-		start, found := slices.BinarySearch(names, fileName)
-		if found {
-			start++
+		if err != nil {
+			yield(Document{Collection: c.name}, err)
+			return
 		}
-		for _, name := range names[start:] {
-			document, err := c.repository.loadUncached(c.name, name)
-			if isNoDocument(name, err) {
-				continue
+		// The caller can take long for each document, so Close does not wait for it. The shelf returns an error after that.
+		for stored, err := range opened.After(place.Hash, place.ID) {
+			document := Document{Collection: c.name}
+			if err == nil {
+				document = documentFrom(c.name, stored)
 			}
-			if err != nil {
-				document = Document{Collection: c.name}
-			}
-			if !yield(StoredDocument{Document: document, FileName: name}, err) {
+			if !yield(document, explain(c.name, err)) {
 				return
 			}
 		}
 	}
 }
 
-// Stored returns the document in the file called fileName. Unlike Document, it reads the file in any case and leaves the
-// documents in memory alone.
-func (c *Collection) Stored(fileName string) (Document, error) {
-	return c.repository.loadUncached(c.name, fileName)
-}
-
-func (r *repository) collections() ([]CollectionState, error) {
-	folders, err := r.store.Folders()
+func (r *repository) find(collection string) (*shelf.Shelf, error) {
+	end, err := r.lifetime.begin()
 	if err != nil {
 		return nil, err
 	}
-	states := make([]CollectionState, 0, len(folders))
-	for _, folder := range folders {
-		state := CollectionState{Name: folder.Name}
-		if folder.Err != nil {
-			if mayBeOtherFile(folder.Name) {
-				continue // Programs use links that lead nowhere as locks, and operating systems have protected folders.
-			}
-			state.Err = unavailable(folder.Name, folder.Err)
-		}
-		states = append(states, state)
-	}
-	return states, nil
+	defer end()
+	opened, err := r.folder.Collection(collection)
+	return opened, explain(collection, err)
 }

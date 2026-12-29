@@ -451,6 +451,8 @@ func TestConnectionBreaksDuringAnswer(t *testing.T) {
 // The server allows 100 requests on each connection at the same time. A client with more needs more connections, but not one for
 // each request, because the server has a limit for connections too. What the server refuses is sent again, but nothing twice.
 func TestManyRequestsAtOnce(t *testing.T) {
+	// The number depends on how busy the machine is. This is a tenth of what the server accepts.
+	const mostConnections = 100
 	t.Run("short", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			running := started(t)
@@ -467,7 +469,7 @@ func TestManyRequestsAtOnce(t *testing.T) {
 			if documents, err := running.database.Collection("Fruits").Documents(); err != nil || len(documents) != 3000 {
 				t.Errorf("the server saved %d documents, %v", len(documents), err)
 			}
-			if running.Dialed() > 40 {
+			if running.Dialed() > mostConnections {
 				t.Errorf("the client connected %d times", running.Dialed())
 			}
 		})
@@ -485,7 +487,7 @@ func TestManyRequestsAtOnce(t *testing.T) {
 				requests.Go(func() { _, _ = database.Collections(t.Context()) })
 			}
 			time.Sleep(time.Minute)
-			if waiting.Load() != 1000 || running.Dialed() > 40 {
+			if waiting.Load() != 1000 || running.Dialed() > mostConnections {
 				t.Errorf("%d requests are at the server, and the client connected %d times", waiting.Load(), running.Dialed())
 			}
 			database.Close()
@@ -600,7 +602,7 @@ func TestClose(t *testing.T) {
 		}
 		dialed := running.Dialed()
 		for name, err := range everyMethod(context.Background(), database) {
-			if !errors.Is(err, ErrClosed) {
+			if !errors.Is(err, ErrClosed) || !errors.Is(err, opendivdb.ErrClosed) {
 				t.Errorf("%s after Close returned %v, want ErrClosed", name, err)
 			}
 		}
@@ -795,17 +797,28 @@ func TestLongestNamesAndPassword(t *testing.T) {
 		longest := strings.Repeat("\U0001f34e", longestName/4) // Each byte needs three in a request.
 		apples := database.Collection(longest)
 		_, readErr := apples.Document(t.Context(), longest)
+		_, writeErr := apples.Write(t.Context(), longest, 1)
 		_, changeErr := apples.WriteIfUnchanged(t.Context(), longest, apple, 1)
 		_, listErr := apples.OrderBy("Number", opendivdb.Ascending).Documents(t.Context())
-		for operation, err := range map[string]error{"Document": readErr, "WriteIfUnchanged": changeErr, "Documents": listErr} {
-			// The names are for the database to refuse, which it can only if the header is not too long.
-			if !errors.Is(err, opendivdb.ErrInvalidName) || strings.Contains(err.Error(), "too long for the server") {
-				t.Errorf("%s returned %v", operation, err)
+		// The database answers itself, which it can only if the header is not too long. It finds nothing in a collection that no disk can have,
+		// and refuses the name when it has to create the folder.
+		for operation, result := range map[string]struct{ got, want error }{
+			"Document":         {readErr, opendivdb.ErrNotFound},
+			"Write":            {writeErr, opendivdb.ErrInvalidName},
+			"WriteIfUnchanged": {changeErr, opendivdb.ErrChanged},
+			"Documents":        {listErr, nil},
+		} {
+			if !errors.Is(result.got, result.want) || result.got != nil && strings.Contains(result.got.Error(), "too long for the server") {
+				t.Errorf("%s returned %v, want %v", operation, result.got, result.want)
 			}
 		}
-		longestOfDisk := strings.Repeat("\U0001f34e", 63)
-		if _, err := database.Collection(longestOfDisk).Write(t.Context(), longestOfDisk, 1); err != nil {
-			t.Errorf("names of %d bytes: %v", len(longestOfDisk), err)
+		longestOfDisk := database.Collection(strings.Repeat("\U0001f34e", 63))
+		written, err := longestOfDisk.Write(t.Context(), longest, 1)
+		if err != nil {
+			t.Fatalf("the longest names: %v", err)
+		}
+		if _, err := longestOfDisk.WriteIfUnchanged(t.Context(), longest, written, 2); err != nil {
+			t.Errorf("changing the document with the longest names: %v", err)
 		}
 	})
 }

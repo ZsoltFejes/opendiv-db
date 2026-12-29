@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,6 +17,7 @@ import (
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 func subscribeTarget(collection string) string {
@@ -376,17 +376,13 @@ func TestErrorsOfSubscriptionsAreLogged(t *testing.T) {
 		running.write(t, "Fruits", "apple", 1)
 		fruits := running.client(t, http2).subscribe(t, subscribeTarget("Fruits"), "{}")
 		fruits.expect(t, "complete 0:apple=1")
-		damaged := filepath.Join(running.folder, "Fruits", "damaged")
-		if err := os.WriteFile(damaged, []byte(secret), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		running.write(t, "Fruits", "damaged", secret)
+		fruits.expect(t, fmt.Sprintf("1:damaged=%q", secret))
+		testdamage.Collection{Folder: filepath.Join(running.folder, "Fruits")}.Document(t, "damaged")
 		running.write(t, "Fruits", "apple", 2)
 		fruits.expect(t, "unreadable")
-		if err := os.Remove(damaged); err != nil {
-			t.Fatal(err)
-		}
-		running.write(t, "Fruits", "apple", 3)
-		fruits.expect(t, "complete 0:apple=3")
+		running.delete(t, "Fruits", "damaged")
+		fruits.expect(t, "complete 0:apple=2")
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		lines := running.logged(t, "could not answer")
@@ -396,7 +392,8 @@ func TestErrorsOfSubscriptionsAreLogged(t *testing.T) {
 	})
 }
 
-// JSON cannot hold every ID that some disks allow. Whoever subscribes learns about it, and the message after it is complete.
+// JSON can only hold valid UTF-8. The database has no other IDs, but if a result cannot be sent, whoever subscribes learns about it, and the
+// message after it is complete.
 func TestResultThatCannotBeSent(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
 		running := prepare(t, nil)

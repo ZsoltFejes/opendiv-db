@@ -25,6 +25,9 @@ const LockName = reservedPrefix + "database"
 // openedAtOnce is how many collections are opened or closed at the same time.
 const openedAtOnce = 8
 
+// ErrReplaced reports that the locked folder of a database was moved, removed or replaced.
+var ErrReplaced = errors.New("the folder of the database is no longer in its place")
+
 var errNotOpened = errors.New("the collections of the database were not opened")
 
 // Folder is the locked folder of a database. It is safe for concurrent use. It has no goroutines except while OpenCollections and Close run.
@@ -35,6 +38,8 @@ type Folder struct {
 	path     string
 	lock     disk.Lock
 	isClosed atomic.Bool
+	// arrived can be nil, see NotifyArrivals.
+	arrived func(collection string)
 
 	// creating is held while collections are created, so that only one of two similar names can win, and by OpenCollections and Close.
 	creating sync.Mutex
@@ -160,6 +165,18 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 	return nil
 }
 
+// NotifyArrivals lets the Folder call arrived with the name of each collection that is opened after OpenCollections and had files already, for
+// example because a volume came back. Nobody has announced the documents in it. The call comes before anybody can use the collection, and
+// must not use the Folder. NotifyArrivals must be called before OpenCollections.
+func (f *Folder) NotifyArrivals(arrived func(collection string)) { f.arrived = arrived }
+
+// isOpened reports whether OpenCollections is done.
+func (f *Folder) isOpened() bool {
+	f.mutex.RLock()
+	defer f.mutex.RUnlock()
+	return f.settings != nil
+}
+
 // checkKey returns an error if some collections have another key and none could be opened.
 func checkKey(collections []*collection) error {
 	var wrong []string
@@ -252,7 +269,7 @@ func (f *Folder) CreateCollection(name string) (*shelf.Shelf, error) {
 	if f.isClosed.Load() {
 		return nil, closedError(name)
 	}
-	if err := f.checkPlace(); err != nil {
+	if err := f.CheckPlace(); err != nil {
 		return nil, fmt.Errorf("creating collection %q: %w", name, err)
 	}
 	if err := f.makeFolder(name); err != nil {
@@ -310,7 +327,7 @@ func (f *Folder) findFolder(name string) (isThere bool, err error) {
 // isGone reports whether it is certain that the folder of the database has nothing with exactly this name.
 func (f *Folder) isGone(name string) bool {
 	entries, err := f.disk.Entries(f.path)
-	return err == nil && !slices.ContainsFunc(entries, func(entry disk.Entry) bool { return entry.Name == name }) && f.checkPlace() == nil
+	return err == nil && !slices.ContainsFunc(entries, func(entry disk.Entry) bool { return entry.Name == name }) && f.CheckPlace() == nil
 }
 
 // reserve returns the only collection for a name. It is called with creating held.
@@ -325,20 +342,54 @@ func (f *Folder) reserve(name string) *collection {
 	return known
 }
 
-// checkPlace returns an error if the locked folder is no longer in its place. What is there now can be used by somebody else, or be the
-// folder below a volume that was unmounted.
-func (f *Folder) checkPlace() error {
+// LookAgain tries to open the folders in which there was no collection, because a volume can have arrived in the place of an empty one. Each
+// is tried at most once per second. It does not notice folders that were created since OpenCollections.
+func (f *Folder) LookAgain() {
+	var missing []string
+	f.mutex.RLock()
+	for name, one := range f.collections {
+		if errors.Is(one.latest.Load().err, shelf.ErrNotFound) {
+			missing = append(missing, name)
+		}
+	}
+	f.mutex.RUnlock()
+	for _, name := range missing {
+		_, _ = f.Collection(name) // States says what became of it.
+	}
+}
+
+// LookNow tries to open all collections that are not open, whatever the reason is and however short ago the last attempt was. When it
+// returns, everything that could be used when it was called is open. Like LookAgain, it does not notice folders that were created since
+// OpenCollections.
+func (f *Folder) LookNow() {
+	var unopened []*collection
+	f.mutex.RLock()
+	for name, one := range f.collections {
+		if one.latest.Load().shelf == nil && CheckCollection(name) == nil {
+			unopened = append(unopened, one)
+		}
+	}
+	f.mutex.RUnlock()
+	for _, one := range unopened {
+		one.tryNow()
+	}
+}
+
+// CheckPlace returns an error if the locked folder is no longer in its place, which is ErrReplaced if that is certain. What is there now can
+// be used by somebody else, or be the folder below a volume that was unmounted.
+func (f *Folder) CheckPlace() error {
 	inPlace, err := f.disk.InPlace(filepath.Join(f.path, LockName), f.lock)
 	if err != nil {
 		return fmt.Errorf("%w: checking the folder of the database: %w", shelf.ErrUnavailable, err)
 	}
 	if !inPlace {
-		return fmt.Errorf("%w: the folder of the database is no longer in its place", shelf.ErrUnavailable)
+		return fmt.Errorf("%w: %w", shelf.ErrUnavailable, ErrReplaced)
 	}
 	return nil
 }
 
-// States returns all collections by name, with those that could not be opened. It does not try them again and does not look for new ones.
+// States returns all collections by name, with those that could not be opened. It does not try them again and does not look for new ones, see
+// LookAgain.
 // If a name begins with a dot or ends in .tmp, the folder can belong to another program. Then it is only included if a file of a collection
 // was seen in it, and not if it is a link that leads nowhere, although that can be a hidden collection whose volume is away. A folder with
 // files whose name is not UTF-8 is included, and its error is ErrInvalidName too. After Close, all have shelf.ErrClosed.

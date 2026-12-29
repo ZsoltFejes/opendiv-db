@@ -59,6 +59,10 @@ func (l Limits) divide(divided part.Part, usage datafile.Usage) []part.Part {
 // cleans those that need it. It goes on with the other files after an error. Then it tries the same file again only when that grew once
 // more, or when it is called for another reason. If one round was not enough, it calls Settings.NeedsWork.
 //
+// When Settings.Stopped is closed, it returns nil after the data file that it is working on. The files that it did not reach stay too large
+// until somebody has opened the collection again and changes a document in one of them: that calls Settings.NeedsWork, and Maintain then looks
+// at all files.
+//
 // After a panic, nobody knows what was done already, so the collection cannot be changed any more until it is opened again.
 func (s *Shelf) Maintain() (err error) {
 	defer func() {
@@ -71,6 +75,9 @@ func (s *Shelf) Maintain() (err error) {
 }
 
 func (s *Shelf) maintainAll() error {
+	if s.isStopped() {
+		return nil
+	}
 	var problems []error
 	if err := s.maintainJournal(); err != nil {
 		problems = append(problems, err)
@@ -78,7 +85,7 @@ func (s *Shelf) maintainAll() error {
 	hasMore := false
 	_, refusal := s.lastWrite()
 	for _, one := range s.members.Load().sorted {
-		if refusal != nil {
+		if refusal != nil || s.isStopped() {
 			break
 		}
 		isLarge, err := s.maintain(one)
@@ -95,6 +102,17 @@ func (s *Shelf) maintainAll() error {
 		s.announceWork()
 	}
 	return errors.Join(problems...)
+}
+
+// isStopped reports whether Maintain must leave the rest. Close itself never does that: it goes on with a new journal where Maintain
+// stopped, so stopping in the middle of that would save nothing.
+func (s *Shelf) isStopped() bool {
+	select {
+	case <-s.settings.Stopped:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Shelf) maintainJournal() error {

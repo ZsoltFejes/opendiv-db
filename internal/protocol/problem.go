@@ -38,8 +38,6 @@ var knownErrors = []struct {
 	{opendivdb.ErrInvalidName, "invalid_name", http.StatusBadRequest},
 	{opendivdb.ErrUnreadable, "unreadable", http.StatusInternalServerError},
 	{opendivdb.ErrInvalidFilter, "invalid_filter", http.StatusBadRequest},
-	// The folder of an open database can become a replica as long as it is empty.
-	{opendivdb.ErrReplica, "replica", http.StatusForbidden},
 	{opendivdb.ErrReadOnly, "read_only", http.StatusForbidden},
 	{opendivdb.ErrUnavailable, "unavailable", http.StatusServiceUnavailable},
 	{ErrTooLarge, "too_large", http.StatusRequestEntityTooLarge},
@@ -61,9 +59,13 @@ type Failure struct {
 }
 
 // ProblemOf returns what the client gets for err, which must not be nil, and the HTTP status that fits. The message is the
-// text of err, in which bytes that are not valid UTF-8 are replaced.
+// text of err, in which bytes that are not valid UTF-8 are replaced. A client gets ErrUnavailable instead of ErrClosed, which would mean
+// that it was closed itself.
 func ProblemOf(err error) (status int, problem Problem) {
 	message := strings.ToValidUTF8(err.Error(), "\ufffd")
+	if errors.Is(err, opendivdb.ErrClosed) {
+		err = opendivdb.ErrUnavailable
+	}
 	for _, known := range knownErrors {
 		if errors.Is(err, known.err) {
 			return known.status, Problem{Code: known.code, Message: message}

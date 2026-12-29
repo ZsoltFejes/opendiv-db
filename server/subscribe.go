@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -71,6 +72,10 @@ func (e *exchange) sendResults(next func(ctx context.Context) ([]opendivdb.Docum
 			_, problem := e.problemOf(err)
 			documents = nil
 			_ = answer.sendNext(protocol.Message{Problem: &problem}) // A problem can always be encoded.
+		}
+		if errors.Is(err, opendivdb.ErrClosed) {
+			<-ctx.Done() // Each later call would return the same at once.
+			panic(http.ErrAbortHandler)
 		}
 		previous = documents
 	}

@@ -210,7 +210,7 @@ func TestOtherDocumentsAreNotCopied(t *testing.T) {
 	log.expect(other, 3*time.Minute, someLine+"count=1 listed=1", `level=WARN msg="not copied" collection=Fruits id=other reason="another reason"`)
 }
 
-// The error of a damaged file can have a part of its content in it.
+// The error of something damaged can have a part of its content in it.
 func TestReasonHasNoContent(t *testing.T) {
 	log := newStatusTest(t)
 	log.expect(replication.Status{Connected: true, NotCopiedCount: 2, NotCopied: []replication.NotCopied{
@@ -218,8 +218,33 @@ func TestReasonHasNoContent(t *testing.T) {
 		{Collection: "Herbs", Reason: errors.New("the folder is gone")},
 	}}, 0, connectedLine,
 		`level=WARN msg="some documents could not be copied" count=2 listed=2`,
-		`level=WARN msg="not copied" collection=Fruits id=apple reason="document is not readable"`,
+		`level=WARN msg="not copied" collection=Fruits id=apple reason="document is unreadable"`,
 		`level=WARN msg="not copied" collection=Herbs reason="the folder is gone"`)
+}
+
+// The same collection can be there several times without an ID, for different reasons.
+func TestDamagedPartsOfCollection(t *testing.T) {
+	log := newStatusTest(t)
+	part := func(start string, first, last uint64) replication.NotCopied {
+		damage := &opendivdb.DamageError{Collection: "Fruits", First: first, Last: last}
+		return replication.NotCopied{Collection: "Fruits", Reason: fmt.Errorf("%s%w", start, damage)}
+	}
+	loss := replication.NotCopied{Collection: "Fruits", Reason: errors.New("5 of 9 documents are missing on the main copy")}
+	onMain, inBackup := part("", 0, 7), part("in the backup: ", 0, 7)
+	status := func(named ...replication.NotCopied) replication.Status {
+		return replication.Status{Connected: true, NotCopiedCount: len(named), NotCopied: named}
+	}
+	const (
+		mainLine = `level=WARN msg="not copied" collection=Fruits reason="document is unreadable: a part of the collection, and nobody knows which documents were in it"`
+		ownLine  = `level=WARN msg="not copied" collection=Fruits reason="in the backup: document is unreadable: a part of the collection, and nobody knows which documents were in it"`
+		lossLine = `level=WARN msg="not copied" collection=Fruits reason="5 of 9 documents are missing on the main copy"`
+	)
+	log.expect(status(loss, onMain, inBackup), 0, connectedLine, someLine+"count=3 listed=3", lossLine, mainLine, ownLine)
+	log.expect(status(loss, onMain, inBackup), 2*time.Minute)
+	log.expect(status(onMain), 3*time.Minute, someLine+"count=1 listed=1", mainLine)
+	log.expect(status(inBackup), 5*time.Minute, someLine+"count=1 listed=1", ownLine)
+	document := replication.NotCopied{Collection: "Fruits", ID: "apple", Reason: fmt.Errorf("in the backup: %w", &opendivdb.DamageError{Collection: "Fruits", ID: "apple"})}
+	log.expect(status(document), 7*time.Minute, someLine+"count=1 listed=1", `level=WARN msg="not copied" collection=Fruits id=apple reason="in the backup: document is unreadable"`)
 }
 
 // expectAtEnd compares the lines with which the log ends when the last status follows shortly after another one. known is what it

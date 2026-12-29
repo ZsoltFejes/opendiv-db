@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
@@ -13,7 +15,7 @@ import (
 
 // Each request is a POST to pathPrefix and the name of the request. The number is the version of the protocol. The body is one
 // message, and so is the body of the answer.
-const pathPrefix = "/opendivdb/1/"
+const pathPrefix = "/opendivdb/2/"
 
 const (
 	connectPath     = pathPrefix + "connect"
@@ -66,34 +68,37 @@ type collectionsAnswer struct {
 }
 
 type listRequest struct {
-	Session, Collection, After string
+	Session, Collection string
+	After               opendivdb.Place
 }
 
-// listAnswer has all files of a collection whose names come after After, up to and including Through. End says that there are
-// none after that. Count is the number of entries, so that a missing one is noticed. Problem says why the collection cannot be
-// read, or is empty.
+// listAnswer has the documents of a collection behind After, up to and including Through. End says that there are none after
+// that. Damage says which documents and ranges cannot be read. A range is in each answer that has a part of it. Count is the
+// number of entries and damages, so that a missing one is noticed.
+//
+// Problem says why the collection cannot be read, or is empty. With a problem, the answer has nothing else.
 type listAnswer struct {
-	After, Through string
+	After, Through opendivdb.Place
 	End            bool
 	Count          int
 	Entries        []listEntry
+	Damage         []problem
 	Problem        string
 }
 
-// listEntry is a file with a document. If the document cannot be read, Problem says why, and there is no ID and fingerprint.
 type listEntry struct {
-	FileName, ID string
-	Fingerprint  [sha256.Size]byte
-	Problem      string
+	ID          string
+	Fingerprint [sha256.Size]byte
 }
 
+// fetchRequest asks for at most mostWanted documents.
 type fetchRequest struct {
 	Session string
 	Wanted  []wantedDocument
 }
 
 type wantedDocument struct {
-	Collection, FileName, ID string
+	Collection, ID string
 }
 
 // fetchAnswer has items for the first documents of the request, as many as fit into one answer.
@@ -112,7 +117,7 @@ type item struct {
 	Nanoseconds int
 	Data        []byte
 	// Problem says why a document cannot be read.
-	Problem string
+	Problem problem
 }
 
 type itemState int
@@ -121,7 +126,38 @@ const (
 	exists itemState = iota + 1
 	deleted
 	unreadable
+	// withoutCollection is a document whose collection is not there. It can have been deleted with it, or its volume is not mounted.
+	withoutCollection
 )
+
+// problem is an error of the main copy. If IsDamage is set, it was an opendivdb.DamageError about the document ID, or about
+// everything with a hash from First to Last if ID is empty.
+type problem struct {
+	Text        string
+	IsDamage    bool
+	ID          string
+	First, Last uint64
+}
+
+func problemOf(err error) problem {
+	if damage, found := errors.AsType[*opendivdb.DamageError](err); found {
+		return problem{Text: err.Error(), IsDamage: true, ID: damage.ID, First: damage.First, Last: damage.Last}
+	}
+	return problem{Text: err.Error()}
+}
+
+// inCollection returns the error with the text from the main copy. It is a DamageError if it was one there.
+func (p problem) inCollection(collection string) error {
+	if !p.IsDamage {
+		return errors.New(p.Text)
+	}
+	damage := &opendivdb.DamageError{Collection: collection, ID: p.ID, First: p.First, Last: p.Last}
+	// The text begins with that of the DamageError, which must not be there twice.
+	if details, found := strings.CutPrefix(p.Text, damage.Error()); found {
+		return fmt.Errorf("%w%s", damage, details)
+	}
+	return fmt.Errorf("%w: %s", damage, p.Text)
+}
 
 func documentItem(document opendivdb.Document) item {
 	return item{
@@ -138,8 +174,12 @@ func deletedItem(collection, id string) item {
 	return item{Collection: collection, ID: id, State: deleted}
 }
 
-func unreadableItem(collection, id, problem string) item {
-	return item{Collection: collection, ID: id, State: unreadable, Problem: problem}
+func itemWithoutCollection(collection, id string) item {
+	return item{Collection: collection, ID: id, State: withoutCollection}
+}
+
+func unreadableItem(collection, id string, reason error) item {
+	return item{Collection: collection, ID: id, State: unreadable, Problem: problemOf(reason)}
 }
 
 func (i item) document() opendivdb.Document {

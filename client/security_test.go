@@ -223,6 +223,7 @@ func TestConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, database)
 	running, err := server.New(database, server.Config{Password: testPassword, Certificate: certificate})
 	if err != nil {
 		t.Fatal(err)

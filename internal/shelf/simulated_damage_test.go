@@ -602,10 +602,10 @@ func (w *world) goOnFrom(count *damages, index int, damage hit, isPowerFailure b
 		count.silent.Add(1)
 	}
 	last := index
-	if isPowerFailure && damage.isInJournal() {
+	if isPowerFailure && damage.isInJournal() && index > w.history.confirmed {
 		// The power failure can take a write that was not confirmed out of the middle of the journal. If the journal before that is damaged,
-		// nobody can say any more that only this is missing, and documents are unreadable.
-		last = min(index, w.history.confirmed)
+		// nobody can say any more that only this is missing. It can be a newer version of any document, so confirmed ones are unreadable too.
+		last = w.history.damagedAt
 	}
 	maps.Copy(w.written, w.history.changed(w.history.damagedAt, last))
 	w.history.goOnFrom(index)

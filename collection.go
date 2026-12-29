@@ -1,8 +1,10 @@
 package opendivdb
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -18,7 +20,10 @@ func (c *Collection) Add(value any) (Document, error) {
 	return c.Write(uuid.NewString(), value)
 }
 
-// Write stores value as the document called id and replaces what was there before. The value must be convertible to JSON.
+// Write stores value as the document called id and replaces what was there before. The value must be convertible to JSON, which can have at
+// most 1 GiB. Bytes of texts that are not valid UTF-8 are replaced by U+FFFD.
+//
+// The ID can be any text with 1 to 1,024 bytes of valid UTF-8.
 func (c *Collection) Write(id string, value any) (Document, error) {
 	data, err := c.encode(id, value)
 	if err != nil {
@@ -31,9 +36,7 @@ func (c *Collection) Write(id string, value any) (Document, error) {
 // Otherwise, for example because it was deleted since, WriteIfUnchanged returns ErrChanged and changes nothing. An empty
 // previous means that the document must not exist yet.
 //
-// If the file is damaged or something else is in its place, WriteIfUnchanged returns ErrUnreadable. It returns other errors
-// of reading as they are, for example a missing permission. If two names lead to the same file, for example because one
-// collection is a link to another, a change through the other name at the same moment can go unnoticed.
+// If the document is damaged, WriteIfUnchanged returns ErrUnreadable.
 func (c *Collection) WriteIfUnchanged(id string, previous Document, value any) (Document, error) {
 	data, err := c.encode(id, value)
 	if err != nil {
@@ -42,12 +45,13 @@ func (c *Collection) WriteIfUnchanged(id string, previous Document, value any) (
 	return c.repository.writeIfUnchanged(c.name, id, previous, data)
 }
 
-// Document returns the document called id, or ErrNotFound if it does not exist.
+// Document returns the document called id, or ErrNotFound if it does not exist. If it is damaged, or may have been in a damaged file, the
+// error is a DamageError.
 func (c *Collection) Document(id string) (Document, error) {
 	return c.repository.read(c.name, id)
 }
 
-// Documents returns all documents. A collection that does not exist has none.
+// Documents returns all documents in the order of their IDs. A collection that does not exist has none.
 func (c *Collection) Documents() ([]Document, error) {
 	return c.all().Documents()
 }
@@ -83,6 +87,10 @@ func (c *Collection) encode(id string, value any) (json.RawMessage, error) {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return nil, fmt.Errorf("converting value for document %s/%s: %w", c.name, id, err)
+	}
+	if !utf8.Valid(data) {
+		// The encoder takes over the bytes of a value that is JSON already.
+		data = bytes.Map(func(char rune) rune { return char }, data) // An invalid byte comes as U+FFFD.
 	}
 	return data, nil
 }

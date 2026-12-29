@@ -80,8 +80,8 @@ func (s State) clone() State {
 }
 
 // File is the identity file of one folder. It is complete after a power failure at any moment, with the state before or
-// after the last change. It is safe for concurrent use. If another program changes the file, every method except Reload
-// returns ErrReplaced.
+// after the last change. It is safe for concurrent use. If somebody else changes the file, every method
+// that uses it returns ErrReplaced.
 type File struct {
 	folder      string
 	flushFile   func(file *os.File) error
@@ -127,34 +127,6 @@ func Load(folder string) (*File, error) {
 		return nil, fmt.Errorf("%w: %s: %w", ErrDamaged, file.path(), err)
 	}
 	return file, nil
-}
-
-// Reload takes over what another program wrote to the file. It returns ErrReplaced if the file belongs to another database, or
-// if something is missing in it that was there before, because then it is an older version.
-func (f *File) Reload() error {
-	current, err := Load(f.folder)
-	if err != nil {
-		return err
-	}
-	f.mutex.Lock()
-	defer f.mutex.Unlock()
-	if !current.state.follows(f.state) {
-		return fmt.Errorf("%w: %s", ErrReplaced, f.path())
-	}
-	f.state, f.checksum, f.attempted = current.state, current.checksum, 0
-	f.fileFlushed, f.folderFlushed = false, false
-	return nil
-}
-
-// follows reports whether the state can be a later one of the same database.
-func (s State) follows(earlier State) bool {
-	if s.ID != earlier.ID || s.Role != earlier.Role {
-		return false
-	}
-	return len(earlier.Runs) == 0 || slices.ContainsFunc(s.Runs, func(run Run) bool {
-		last := earlier.Runs[len(earlier.Runs)-1]
-		return run.ID == last.ID && run.Count >= last.Count
-	})
 }
 
 func (f *File) path() string {

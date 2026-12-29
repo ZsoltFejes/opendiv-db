@@ -51,6 +51,9 @@ func startServer() (address, caFile string, stop func()) {
 		if err := <-ended; err != nil {
 			log.Fatal(err)
 		}
+		if err := database.Close(); err != nil {
+			log.Fatal(err)
+		}
 		os.RemoveAll(directory)
 	}
 }

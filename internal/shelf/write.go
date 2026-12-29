@@ -16,7 +16,28 @@ import (
 // returns ErrUnavailable, the write can count after opening the collection again, because the drive refused to flush it, or to take it back
 // after another error.
 func (s *Shelf) Write(id string, data []byte) (time.Time, error) {
-	written, _, err := s.change(id, func(*datafile.File) (record.Record, action, error) {
+	written, _, err := s.change(id, func(*member) (record.Record, action, error) {
+		return record.Record{Kind: record.Document, ID: id, Body: data}, stamp, nil
+	})
+	return written.Time, err
+}
+
+// WriteIf does the same as Write if check returns nil for the document that is stored, which is empty if there is none. Otherwise, it returns
+// the error of check and writes nothing. Nobody else changes the document in between. Check must not use the Shelf. If the document cannot be
+// read, WriteIf returns a DamageError without calling check.
+func (s *Shelf) WriteIf(id string, data []byte, check func(current Document) error) (time.Time, error) {
+	written, _, err := s.change(id, func(target *member) (record.Record, action, error) {
+		stored, state, err := target.file.Read(id)
+		if err != nil {
+			return record.Record{}, skip, err
+		}
+		current, err := target.result(id, stored, state)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return record.Record{}, skip, err
+		}
+		if err := check(current); err != nil {
+			return record.Record{}, skip, err
+		}
 		return record.Record{Kind: record.Document, ID: id, Body: data}, stamp, nil
 	})
 	return written.Time, err
@@ -25,9 +46,9 @@ func (s *Shelf) Write(id string, data []byte) (time.Time, error) {
 // Store stores a document with its own time. The caller checks the ID, because every one is possible here. It reports false if the
 // collection has exactly this version already. After ErrUnavailable, the same is true as for Write.
 func (s *Shelf) Store(document Document) (changed bool, err error) {
-	_, changed, err = s.change(document.ID, func(file *datafile.File) (record.Record, action, error) {
+	_, changed, err = s.change(document.ID, func(target *member) (record.Record, action, error) {
 		wanted := record.Record{Kind: record.Document, ID: document.ID, Time: document.Time, Body: document.Data}
-		stored, state, err := file.Read(document.ID)
+		stored, state, err := target.file.Read(document.ID)
 		if err != nil && !errors.Is(err, record.ErrBodyDamaged) {
 			return record.Record{}, skip, err
 		}
@@ -42,8 +63,8 @@ func (s *Shelf) Store(document Document) (changed bool, err error) {
 // Delete removes a document. If it returns ErrNotFound with Settings.FlushWrites, the deletion by somebody else is on the drive. After
 // ErrUnavailable, the same is true as for Write.
 func (s *Shelf) Delete(id string) error {
-	_, deleted, err := s.change(id, func(file *datafile.File) (record.Record, action, error) {
-		state, err := file.State(id)
+	_, deleted, err := s.change(id, func(target *member) (record.Record, action, error) {
+		state, err := target.file.State(id)
 		if err != nil || state == datafile.Missing {
 			return record.Record{}, skip, err
 		}
@@ -65,7 +86,7 @@ const (
 )
 
 // change writes the record that prepare returns. Nobody else changes the file in between.
-func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Record, action, error)) (written record.Record, changed bool, err error) {
+func (s *Shelf) change(id string, prepare func(target *member) (record.Record, action, error)) (written record.Record, changed bool, err error) {
 	hasWork, err := s.makeRoom()
 	if err != nil {
 		return record.Record{}, false, fmt.Errorf("changing document %s: %w", id, err)
@@ -111,7 +132,7 @@ type change struct {
 }
 
 // changeIn changes a document in the data file that has its part.
-func (s *Shelf) changeIn(target *member, prepare func(file *datafile.File) (record.Record, action, error)) (change, error) {
+func (s *Shelf) changeIn(target *member, prepare func(target *member) (record.Record, action, error)) (change, error) {
 	target.gate.Lock()
 	defer target.gate.Unlock()
 	if !s.isCurrent(target) {
@@ -121,7 +142,7 @@ func (s *Shelf) changeIn(target *member, prepare func(file *datafile.File) (reco
 	if err != nil {
 		return change{}, err
 	}
-	prepared, action, err := prepare(target.file)
+	prepared, action, err := prepare(target)
 	if err != nil {
 		return change{}, err
 	}
@@ -340,6 +361,27 @@ func (s *Shelf) refuse(err error) error {
 	defer s.writing.Unlock()
 	s.fail(err)
 	return s.failure
+}
+
+// Refusal returns the reason why nothing can be changed any more until the collection is opened again, or nil. It is an ErrUnavailable. If a
+// flush failed, nobody knows whether the last changes are on the drive.
+func (s *Shelf) Refusal() error {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	return s.failure
+}
+
+// CheckFolder returns ErrUnavailable if the folder is no longer in its place or cannot be reached. Reading can go on for a while then, because
+// files stay open.
+func (s *Shelf) CheckFolder() error {
+	err := s.checkFolder()
+	switch {
+	case s.isClosed():
+		return ErrClosed
+	case err != nil:
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return nil
 }
 
 // checkFolder returns an error if the folder was removed or replaced. Writing to its open files would go on without an error.

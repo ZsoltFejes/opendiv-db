@@ -2,9 +2,10 @@ package replication
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"syscall"
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
@@ -32,6 +33,10 @@ type follower struct {
 
 // follow connects and copies until something does not work. It never returns nil.
 func (f *follower) follow(ctx context.Context) error {
+	// Without this, nobody would notice as long as the main copy cannot be reached.
+	if err := f.replica.Check(); err != nil {
+		return err
+	}
 	source, position := f.replica.Position()
 	answer, err := f.client.connect(ctx, position)
 	if err != nil {
@@ -114,8 +119,11 @@ func (f *follower) followChanges(ctx context.Context, wait bool) error {
 	if err := f.replica.Check(); err != nil {
 		return err
 	}
+	if _, err := f.skipRefusing(); err != nil {
+		return err
+	}
 	if !answer.Known {
-		// There are more changes than the main copy remembers. The pause lets it do its work first.
+		// There are more changes than the main copy remembers, or a collection arrived there. The pause lets it do its work first.
 		f.startOver(answer.Last, time.Now().Add(time.Minute))
 		return nil
 	}
@@ -141,7 +149,7 @@ func (f *follower) apply(ctx context.Context, items []item, position opendivdb.P
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := f.applyItem(ctx, item); err != nil {
+		if err := f.applyItem(item); err != nil {
 			return err
 		}
 	}
@@ -149,24 +157,42 @@ func (f *follower) apply(ctx context.Context, items []item, position opendivdb.P
 }
 
 // applyItem returns an error if nothing can be copied at the moment. A problem of only this document is reported in the status.
-func (f *follower) applyItem(ctx context.Context, item item) error {
+func (f *follower) applyItem(item item) error {
 	name := opendivdb.DocumentName{Collection: item.Collection, ID: item.ID}
 	switch item.State {
 	case exists:
-		return f.store(ctx, name, item.document())
-	case deleted:
+		return f.store(name, item.document())
+	case deleted, withoutCollection:
+		// Without its collection, a document is only in the list of changes if somebody called Delete. A comparison must not come here with
+		// it, because nobody did that there.
 		return f.remove(name)
 	case unreadable:
-		f.board.reportNotCopied(name, errors.New(item.Problem))
+		f.reportDamage(name, item.Problem)
 		return nil
 	}
 	return fmt.Errorf("%w: a document has the unknown state %d", ErrIncompatible, item.State)
 }
 
+// reportDamage reports that the main copy cannot read a document. If a whole part of the collection is damaged, that is reported instead,
+// so that there is one entry in the status for all of its documents.
+func (f *follower) reportDamage(name opendivdb.DocumentName, found problem) {
+	reason := found.inCollection(name.Collection)
+	about := aboutDocument(name)
+	if damage, isDamage := errors.AsType[*opendivdb.DamageError](reason); isDamage {
+		about = aboutDamage(damage, false)
+	}
+	f.board.reportNotCopied(about, reason)
+}
+
+// reportOwnDamage reports that the backup cannot read a part of a collection.
+func (f *follower) reportOwnDamage(damage *opendivdb.DamageError) {
+	f.board.reportNotCopied(aboutDamage(damage, true), fmt.Errorf("in the backup: %w", damage))
+}
+
 func (f *follower) remove(name opendivdb.DocumentName) error {
 	// A document with a name that is not possible here was never stored.
 	if err := f.replica.Remove(name.Collection, name.ID); err != nil && !errors.Is(err, opendivdb.ErrInvalidName) {
-		return err
+		return f.reportUnchanged(name, err)
 	}
 	f.board.reportSame(name)
 	if f.comparison != nil {
@@ -175,26 +201,9 @@ func (f *follower) remove(name opendivdb.DocumentName) error {
 	return nil
 }
 
-func (f *follower) store(ctx context.Context, name opendivdb.DocumentName, document opendivdb.Document) error {
-	err := f.replica.Store(document)
-	if occupied, found := errors.AsType[*opendivdb.OccupiedError](err); found {
-		var free bool
-		if free, err = f.makeRoom(ctx, name, occupied); err != nil {
-			return err
-		}
-		err = occupied
-		if free {
-			err = f.replica.Store(document)
-		}
-	}
-	_, isOccupied := errors.AsType[*opendivdb.OccupiedError](err)
-	_, isUnwritable := errors.AsType[*json.MarshalerError](err) // For example a time in the year 10000, which can only be read.
-	if isOccupied || isUnwritable || errors.Is(err, opendivdb.ErrInvalidName) {
-		f.board.reportNotCopied(name, err)
-		return nil
-	}
-	if err != nil {
-		return err
+func (f *follower) store(name opendivdb.DocumentName, document opendivdb.Document) error {
+	if err := f.replica.Store(document); err != nil {
+		return f.reportUnchanged(name, err)
 	}
 	f.board.reportSame(name)
 	if f.comparison != nil {
@@ -203,19 +212,55 @@ func (f *follower) store(ctx context.Context, name opendivdb.DocumentName, docum
 	return nil
 }
 
-// makeRoom removes the document that is in the place of another one if the main copy does not have it any more. The notice of
-// its deletion can come later than the one of the new document.
-func (f *follower) makeRoom(ctx context.Context, name opendivdb.DocumentName, occupied *opendivdb.OccupiedError) (free bool, err error) {
-	other := opendivdb.DocumentName{Collection: occupied.Collection, ID: occupied.ID}
-	if other.ID == "" || other == name {
-		return false, nil // It is not a document.
-	}
-	answer, err := f.client.fetch(ctx, []wantedDocument{{Collection: other.Collection, FileName: other.ID, ID: other.ID}})
+// skipRefusing reports the collections of the backup that refuse all changes after a failed flush, and returns their names. Their last
+// changes can still get lost, so the backup must not say that it is up to date without this, although no change has returned an error.
+func (f *follower) skipRefusing() (names []string, err error) {
+	refusals, err := f.replica.Refusals()
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if answer.Items[0].State != deleted {
-		return false, nil
+	for _, refusal := range refusals {
+		f.skip(refusal.Name, fmt.Errorf("in the backup: nothing can be changed until the backup is started again, because flushing failed: %w", refusal.Err))
+		names = append(names, refusal.Name)
 	}
-	return true, f.remove(other)
+	return names, nil
+}
+
+// reportUnchanged reports an error that keeps the backup from changing a document, if others can be changed nevertheless. Otherwise it
+// returns the error. A full drive keeps everything from being changed, but only until there is space again. If the collection refuses
+// changes because the drive was full, waiting does not help.
+func (f *follower) reportUnchanged(name opendivdb.DocumentName, err error) error {
+	if errors.Is(err, opendivdb.ErrIdentity) || errors.Is(err, opendivdb.ErrClosed) {
+		return err
+	}
+	refusing, refusalErr := f.skipRefusing()
+	if refusalErr != nil {
+		return refusalErr
+	}
+	damage, isDamage := errors.AsType[*opendivdb.DamageError](err)
+	isFull := errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+	switch {
+	case slices.Contains(refusing, name.Collection):
+		return nil
+	case isFull:
+		return err
+	case isDamage:
+		f.board.reportNotCopied(aboutDamage(damage, true), fmt.Errorf("in the backup: %w", err))
+	case errors.Is(err, opendivdb.ErrInvalidName):
+		f.board.reportNotCopied(aboutDocument(name), err)
+	case errors.Is(err, opendivdb.ErrUnavailable):
+		f.skip(name.Collection, fmt.Errorf("in the backup: %w", err))
+	default:
+		return err
+	}
+	return nil
+}
+
+// skip reports that a collection cannot be copied. A running comparison must not go on with it.
+func (f *follower) skip(collection string, reason error) {
+	if f.comparison != nil {
+		f.comparison.skip(collection, reason)
+		return
+	}
+	f.board.reportNotCopied(aboutCollection(collection), reason)
 }

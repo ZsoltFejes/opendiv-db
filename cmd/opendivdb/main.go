@@ -19,15 +19,17 @@ const usage = `Usage:
   opendivdb promote  --config FILE    makes the backup an ordinary database; the backup must be stopped
   opendivdb version
 
-serve and backup run until SIGTERM or SIGINT (Ctrl+C). serve can take 10 seconds to stop then, because it completes requests
-and waits for the backup. A second signal ends the program at once.
+serve and backup run until SIGTERM or SIGINT (Ctrl+C). They can take 10 seconds to stop then, because serve completes requests and
+waits for the backup, and both close the database. A second signal ends the program at once.
 The exit code is 0 after a signal, and 1 after an error or a second signal.
 `
 
 func main() {
 	keepFilesPrivate()
 	if err := run(os.Args[1:], os.Stdout); err != nil {
-		fmt.Fprintln(os.Stderr, "opendivdb:", err)
+		if _, isLogged := errors.AsType[loggedError](err); !isLogged {
+			fmt.Fprintln(os.Stderr, "opendivdb:", err)
+		}
 		os.Exit(1)
 	}
 }

@@ -39,10 +39,11 @@ func forPackageAndSDK(b *testing.B, benchmark func(b *testing.B, database anyDat
 
 func openForBenchmark(b *testing.B) *opendivdb.Database {
 	b.Helper()
-	database, err := opendivdb.Open(opendivdb.Config{Path: b.TempDir(), EncryptionKey: "key", Salt: "salt"})
+	database, err := opendivdb.Open(opendivdb.Config{Path: b.TempDir(), EncryptionKey: "only for tests, 26 characters", Salt: "salt"})
 	if err != nil {
 		b.Fatal(err)
 	}
+	closeAtEnd(b, database)
 	return database
 }
 
