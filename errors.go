@@ -28,7 +28,10 @@ var (
 	ErrReplica = errors.New("folder belongs to a replica")
 	// ErrNotReplica reports that a folder has something in it that is not a replica.
 	ErrNotReplica = errors.New("folder does not belong to a replica")
-	// ErrReadOnly reports an attempt to change a document of a replica.
+	// ErrCollectionDeleted reports that somebody deleted the collection. It can be used again after Database.RestoreCollection. When the time
+	// for that is over and its files were removed, it is like one that never existed.
+	ErrCollectionDeleted = folder.ErrDeleted
+	// ErrReadOnly reports an attempt to change a document of a replica, or to delete or restore one of its collections.
 	ErrReadOnly = errors.New("database is read-only")
 	// ErrUnavailable reports a collection that cannot be used, for example because its folder is a link that leads nowhere, or that cannot
 	// be changed any more, for example because the drive refused to flush a write. If a write returns it, that write can count after the

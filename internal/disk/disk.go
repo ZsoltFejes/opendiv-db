@@ -47,6 +47,8 @@ type Disk interface {
 	Rename(from, to string) error
 	// CreateFolder returns fs.ErrExist if there is something with this name.
 	CreateFolder(path string) error
+	// RemoveFolder removes an empty folder. For a file and for a link to a folder, it returns an error.
+	RemoveFolder(path string) error
 	// Entries returns the content of a folder in the order of the names.
 	Entries(path string) ([]Entry, error)
 	// FlushFolder waits until the names in a folder are on the drive. Unlike with files, a call that succeeds after a failed one

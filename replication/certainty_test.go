@@ -146,10 +146,10 @@ func TestEndedListIsNotComplete(t *testing.T) {
 }
 
 // takeVolumeAway puts an empty folder in the place of a collection, as if it was a mount point, while the main copy is closed. arrive brings
-// the volume back.
-func (p *pair) takeVolumeAway(t testing.TB, collection string) (arrive func()) {
+// the volume back. If the main copy does not know the collection, it seems not to exist until then.
+func (p *pair) takeVolumeAway(t testing.TB, collection string, isKnown bool) (arrive func()) {
 	t.Helper()
-	place, away := p.moveVolume(t, collection)
+	place, away := p.moveVolume(t, collection, isKnown)
 	return func() {
 		t.Helper()
 		p.bringVolumeBack(t, place, away)
@@ -164,13 +164,17 @@ func (p *pair) bringVolumeBack(t testing.TB, place, away string) {
 	}
 }
 
-// moveVolume leaves an empty folder in the place of a collection, and returns where the collection is.
-func (p *pair) moveVolume(t testing.TB, collection string) (place, away string) {
+// moveVolume leaves an empty folder in the place of a collection, and returns where the collection is. If isKnown is false, the main copy also
+// forgets that there was a collection.
+func (p *pair) moveVolume(t testing.TB, collection string, isKnown bool) (place, away string) {
 	t.Helper()
 	place, away = filepath.Join(p.mainFolder, collection), filepath.Join(t.TempDir(), "volume")
 	p.whileClosed(t, func() {
 		if err := errors.Join(os.Rename(place, away), os.Mkdir(place, 0o755)); err != nil {
 			t.Fatal(err)
+		}
+		if !isKnown {
+			forgetCollections(t, p.mainFolder)
 		}
 	})
 	return place, away
@@ -180,7 +184,7 @@ func TestMissingCollectionIsNoDeletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
 		both.copied(t, 1)
-		arrive := both.takeVolumeAway(t, "Fruits")
+		arrive := both.takeVolumeAway(t, "Fruits", false)
 		session := &session{Server: both.server}
 		expectCurrent(t, session, "000", "Fruits/000 without collection")
 		arrive()
@@ -188,6 +192,45 @@ func TestMissingCollectionIsNoDeletion(t *testing.T) {
 			t.Errorf("with the volume, the document is %+v, %v", current, err)
 		}
 	})
+}
+
+// A main copy that knows its collections says that one is missing. So the backup neither removes nor keeps anything because of it, tells the
+// owner, and goes on as soon as the folder is back.
+func TestCollectionIsMissingOnMain(t *testing.T) {
+	for _, hasFolder := range []bool{true, false} {
+		t.Run(fmt.Sprintf("empty folder %t", hasFolder), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				both := newPair(t)
+				both.copied(t, 5) // So few that the backup would believe that they were deleted.
+				place, away := both.moveVolume(t, "Fruits", true)
+				if !hasFolder {
+					both.whileClosed(t, func() { removeFolder(t, both.mainFolder, "Fruits") })
+				}
+				before := contentsOf(t, both.backup.Database())
+				both.start(t)
+				write(t, both.database, "Herbs", "basil", 1)
+				both.nextComparison()
+				if documents, err := both.backup.Database().Collection("Fruits").Documents(); err != nil || len(documents) != 5 {
+					t.Errorf("the backup has %d documents, %v, want 5", len(documents), err)
+				}
+				if after := contentsOf(t, both.backup.Database()); len(after) != len(before)+1 {
+					t.Errorf("the backup has %v, and had %v", after, before)
+				}
+				status := both.backup.Status()
+				if status.NotCopiedCount != 1 || !strings.Contains(status.NotCopied[0].Reason.Error(), "missing") || len(both.backup.replica.Kept()) != 0 {
+					t.Errorf("the status is %+v, want one collection that is missing on the main copy", status)
+				}
+				if err := os.RemoveAll(place); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(away, place); err != nil {
+					t.Fatal(err)
+				}
+				both.nextComparison()
+				both.expectEqual(t)
+			})
+		})
+	}
 }
 
 // The volume of a collection can arrive at any moment of a comparison, and then the main copy has the documents that it did not have before.
@@ -201,7 +244,7 @@ func TestVolumeArrivesDuringComparison(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				both := newPair(t)
 				both.copied(t, 5) // So few that the backup would believe that they were deleted.
-				arrive := both.takeVolumeAway(t, "Fruits")
+				arrive := both.takeVolumeAway(t, "Fruits", false)
 				steps := both.steps(t)
 				steps.until(t, func() bool { return reached(steps.comparison) })
 				if steps.comparison.next == nil {
@@ -230,7 +273,7 @@ func TestVolumeArrivesBetweenAnswers(t *testing.T) {
 		both := newPair(t)
 		both.copied(t, 30)
 		write(t, both.database, "Herbs", "basil", 1)
-		arrive := both.takeVolumeAway(t, "Fruits")
+		arrive := both.takeVolumeAway(t, "Fruits", false)
 		both.server.limits.answerDocuments = 5
 		advance, answers := both.server.advance, 0
 		both.server.advance = func() (opendivdb.Position, error) {
@@ -301,9 +344,11 @@ func TestArrivedCollectionIsCompared(t *testing.T) {
 		})
 	}
 	for _, isComparing := range []bool{true, false} {
-		t.Run(fmt.Sprintf("empty folder, comparing %t", isComparing), func(t *testing.T) {
-			check(t, func(t *testing.T, both *pair) func() { return both.takeVolumeAway(t, "Fruits") }, isComparing)
-		})
+		for _, isKnown := range []bool{true, false} {
+			t.Run(fmt.Sprintf("empty folder, known %t, comparing %t", isKnown, isComparing), func(t *testing.T) {
+				check(t, func(t *testing.T, both *pair) func() { return both.takeVolumeAway(t, "Fruits", isKnown) }, isComparing)
+			})
+		}
 		t.Run(fmt.Sprintf("link that leads nowhere, comparing %t", isComparing), func(t *testing.T) {
 			check(t, func(t *testing.T, both *pair) func() {
 				place, target := filepath.Join(both.mainFolder, "Fruits"), filepath.Join(t.TempDir(), "volume")
@@ -329,7 +374,7 @@ func TestVolumeArrivesBeforeReading(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
 		both.copied(t, 1)
-		arrive := both.takeVolumeAway(t, "Fruits")
+		arrive := both.takeVolumeAway(t, "Fruits", false)
 		fruits := both.database.Collection("Fruits")
 		read := func(id string) (opendivdb.Document, error) {
 			arrive()

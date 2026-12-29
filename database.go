@@ -44,7 +44,7 @@ type Database struct {
 //
 // A collection that cannot be used does not keep Open from returning the others: Database.Collections says which ones these are.
 func Open(config Config) (*Database, error) {
-	database, err := openDatabase(disk.System{}, config, false, isUsable)
+	database, err := openDatabase(disk.System{}, config, asMainCopy)
 	if err != nil {
 		return nil, fmt.Errorf("opening database: %w", err)
 	}
@@ -60,8 +60,18 @@ func isUsable(path string) error {
 	return nil
 }
 
-// openDatabase opens a folder for which check returns nil.
-func openDatabase(d disk.Disk, config Config, isReadOnly bool, check func(path string) error) (*Database, error) {
+// access says how a folder is opened.
+type access struct {
+	isReadOnly bool
+	// check returns an error if the folder must not be used.
+	check func(path string) error
+	// prepare is called with the lock, before anything in the folder is used. It can be nil.
+	prepare func(locked *folder.Folder, path string) error
+}
+
+var asMainCopy = access{check: isUsable}
+
+func openDatabase(d disk.Disk, config Config, wanted access) (*Database, error) {
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
@@ -74,11 +84,16 @@ func openDatabase(d disk.Disk, config Config, isReadOnly bool, check func(path s
 	if err != nil {
 		return nil, fmt.Errorf("finding database folder: %w", err)
 	}
-	locked, err := lockFolder(d, path, check)
+	locked, err := lockFolder(d, path, wanted.check)
 	if err != nil {
 		return nil, err
 	}
-	documents, err := newRepository(locked, keys, config, isReadOnly)
+	if wanted.prepare != nil {
+		if err := wanted.prepare(locked, path); err != nil {
+			return nil, errors.Join(err, locked.Close())
+		}
+	}
+	documents, err := newRepository(locked, keys, config, wanted.isReadOnly)
 	if err != nil {
 		return nil, errors.Join(err, locked.Close())
 	}

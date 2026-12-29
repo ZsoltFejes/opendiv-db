@@ -82,6 +82,9 @@ func readFile(d disk.Disk, path string, size int64) (stored []byte, complete boo
 	return stored, complete, errors.Join(err, file.Close())
 }
 
+// HeaderPlaces returns where a journal has its header, which is there twice.
+func HeaderPlaces() []int64 { return []int64{0, copyDistance} }
+
 // readHeader returns the first header that is right. Intact says whether both are, with nothing but zeros in between.
 func readHeader(stored []byte, number uint64, keys record.Keys) (header record.Header, intact bool, err error) {
 	first, firstErr := record.DecodeHeader(stored, keys)

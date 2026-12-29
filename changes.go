@@ -49,8 +49,8 @@ func (c *changeNotices) unwatch(watcher *Changes) {
 	delete(c.watchers, watcher)
 }
 
-// announce is called for each change before the call that made it returns, and with a name without an ID for a collection that arrived or
-// whose damage was settled. The storage calls it with a lock held, so it never waits and never uses the storage.
+// announce is called for each change before the call that made it returns, and with a name without an ID for a collection whose damage was
+// settled. The storage calls it with a lock held, so it never waits and never uses the storage.
 func (c *changeNotices) announce(name DocumentName) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
@@ -59,6 +59,24 @@ func (c *changeNotices) announce(name DocumentName) {
 	}
 	for watcher := range c.watchers {
 		watcher.add(name)
+	}
+}
+
+// arrive tells the watchers that a collection can be used in a moment. The listeners would find it as it was before, see wake.
+func (c *changeNotices) arrive(collection string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for watcher := range c.watchers {
+		watcher.add(DocumentName{Collection: collection})
+	}
+}
+
+// wake tells the listeners that everybody finds the collection in another state now, although no document changed.
+func (c *changeNotices) wake(collection string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for changed := range c.listeners[collection] {
+		setFlag(changed)
 	}
 }
 

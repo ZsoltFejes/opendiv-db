@@ -200,11 +200,11 @@ func (p *pair) copied(t testing.TB, count int) {
 	stopBoth(t, stopServer, stopBackup)
 }
 
-// lose lets the main copy lose the first documents without a notice, or the whole folder. The server must not run.
+// lose lets the main copy lose the first documents without a notice, or everything that it knows about the collection. The server must not run.
 func (p *pair) lose(t testing.TB, count int, folderToo bool) {
 	t.Helper()
 	if folderToo {
-		p.whileClosed(t, func() { removeFolder(t, p.mainFolder, "Fruits") })
+		p.whileClosed(t, func() { loseCollection(t, p.mainFolder, "Fruits") })
 		return
 	}
 	for number := range count {
@@ -606,6 +606,7 @@ func TestFolderLostAfterChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = both.database.Close() // It says that the folder is gone.
+		forgetCollections(t, both.mainFolder)
 		both.database = openDatabase(t, opendivdb.Config{Path: both.mainFolder})
 		both.server = newServer(t, both.database)
 		both.connection.start(t, both.server)

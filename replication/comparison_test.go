@@ -78,6 +78,24 @@ func removeFolder(t testing.TB, folder, collection string) {
 	}
 }
 
+// loseCollection lets a closed main copy lose a collection together with the list that says that it was there.
+func loseCollection(t testing.TB, folder, collection string) {
+	t.Helper()
+	removeFolder(t, folder, collection)
+	forgetCollections(t, folder)
+}
+
+// forgetCollections removes the list of the collections from a closed database. Then nobody knows about those whose folder is not there. A
+// database that never had a collection has no list.
+func forgetCollections(t testing.TB, folder string) {
+	t.Helper()
+	for _, number := range []string{"1", "2"} {
+		if err := os.Remove(filepath.Join(folder, ".opendivdb-collections-"+number)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+}
+
 // makeUnavailable takes away the permission for a collection until the test ends or available is called. Before that, it waits until the
 // last writes are on the drive, because a collection that cannot flush them stays unavailable until it is opened again.
 func makeUnavailable(t testing.TB, folder, collection string) (available func()) {
@@ -864,6 +882,7 @@ func TestNamesThatAreNotUTF8(t *testing.T) {
 			if err := os.Rename(filepath.Join(both.mainFolder, "Herbs"), filepath.Join(both.mainFolder, name)); err != nil {
 				t.Skipf("such names are not possible here: %v", err)
 			}
+			forgetCollections(t, both.mainFolder) // Otherwise, Herbs is reported as missing too.
 		})
 		both.start(t)
 		if contents := contentsOf(t, both.backup.Database()); len(contents) != 1 || contents["Fruits/apple"] == "" {

@@ -14,6 +14,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
 // Replica is a database that only follows another one. Its documents change through its own methods and in no other way. It
@@ -33,8 +34,10 @@ func OpenReplica(config Config) (*Replica, error) {
 	return openReplica(disk.System{}, config)
 }
 
+var asReplica = access{isReadOnly: true, check: mayBeReplica, prepare: forgetEarlierList}
+
 func openReplica(d disk.Disk, config Config) (*Replica, error) {
-	database, err := openDatabase(d, config, true, mayBeReplica)
+	database, err := openDatabase(d, config, asReplica)
 	if err != nil {
 		return nil, fmt.Errorf("opening replica: %w", err)
 	}
@@ -58,6 +61,15 @@ func mayBeReplica(path string) error {
 		return checkUnused(path)
 	}
 	return err
+}
+
+// forgetEarlierList removes the list of the collections from a folder that is to become a replica. It is from a database that was there before,
+// and what that deleted says nothing about the main copy.
+func forgetEarlierList(locked *folder.Folder, path string) error {
+	if _, err := loadReplicaIdentity(path); !errors.Is(err, identity.ErrMissing) {
+		return err
+	}
+	return identityError(locked.ForgetCollections())
 }
 
 // checkUnused returns ErrNotReplica if the folder has anything in it that may belong to somebody.
@@ -189,11 +201,8 @@ func (r *Replica) Refusals() ([]CollectionState, error) {
 		if state.Err != nil {
 			continue // It cannot even be read, which others tell.
 		}
-		opened, err := repository.folder.Collection(state.Name)
-		if err == nil {
-			err = opened.Refusal()
-		}
-		if err != nil {
+		err := repository.use(state.Name, repository.folder.Collection, (*shelf.Shelf).Refusal)
+		if err != nil && !errors.Is(err, ErrCollectionDeleted) {
 			refusals = append(refusals, CollectionState{Name: state.Name, Err: explain(state.Name, err)})
 		}
 	}

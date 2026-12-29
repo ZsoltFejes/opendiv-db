@@ -3,11 +3,15 @@ package folder
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -20,7 +24,7 @@ type collection struct {
 	name     string
 	settings func(collection string) shelf.Settings
 
-	// opening is held while the collection is opened, created or closed.
+	// opening is held while the collection is opened, created, closed, deleted, restored or removed.
 	opening sync.Mutex
 	// latest is replaced only with opening held.
 	latest atomic.Pointer[attempt]
@@ -36,6 +40,8 @@ type attempt struct {
 	// hasLooked is true if this attempt could look into the folder.
 	hasLooked bool
 	endedAt   time.Time
+	// deletion is nil unless the collection is deleted. Then err is ErrDeleted, and nobody opens the collection.
+	deletion *deletion
 }
 
 func newCollection(f *Folder, name string, settings func(collection string) shelf.Settings) *collection {
@@ -44,21 +50,68 @@ func newCollection(f *Folder, name string, settings func(collection string) shel
 	return created
 }
 
+// ErrMissing reports that a collection was there earlier, that nobody deleted it, and that it is not there now.
+var ErrMissing = errors.New("the collection is missing, although nobody deleted it. Bring its folder back, for example by mounting its " +
+	"volume, or delete the collection if it is not needed any more")
+
 func missingError(name string) error {
 	return fmt.Errorf("%w: there is no collection %q", shelf.ErrNotFound, name)
 }
 
 func closedError(name string) error { return fmt.Errorf("collection %q: %w", name, shelf.ErrClosed) }
 
+// setDeleted reports whether the list says that the collection is deleted, and lets everybody know if it is. It is called before anybody can
+// use the collection.
+func (c *collection) setDeleted() bool {
+	entry := c.folder.list.Entry(c.name)
+	if entry.State != register.Deleted && entry.State != register.Removing {
+		return false
+	}
+	deleted := c.folder.newDeletion(entry)
+	c.latest.Store(&attempt{err: deletedErrorOf(c.name, deleted), deletion: deleted})
+	return true
+}
+
+// isRemoved reports whether the collection was deleted and its files were removed.
+func (c *collection) isRemoved() bool { return c.folder.list.Entry(c.name).State == register.Gone }
+
+// id returns the ID of the collection, or zero if nobody can find it out. While the collection cannot be used, the one in the list counts, also
+// if there are other files now.
+func (c *collection) id() record.CollectionID {
+	f, latest := c.folder, c.latest.Load()
+	if latest.shelf != nil {
+		return latest.shelf.ID()
+	}
+	if listed := f.list.Entry(c.name).ID; listed != (record.CollectionID{}) {
+		return listed
+	}
+	path := filepath.Join(f.path, c.name)
+	if _, err := c.look(path); err != nil || f.CheckPlace() != nil {
+		return record.CollectionID{}
+	}
+	found, _ := shelf.IDOf(f.disk, path)
+	return found
+}
+
 // belongsToOthers reports whether the folder seems to belong to another program. Nobody knows what is in a hidden folder that cannot be read,
 // but usually it is one of the operating system, or a link that a program uses as a lock.
 func (c *collection) belongsToOthers() bool {
 	latest := c.latest.Load()
-	return latest.err != nil && (latest.found <= nothing || latest.found == foreign) && mayBelongToOthers(c.name)
+	return latest.err != nil && !c.folder.expects(c.name) && (latest.found <= nothing || latest.found == foreign) && mayBelongToOthers(c.name)
+}
+
+// isUnopened reports whether there is a collection that could not be opened, but that this version can open later.
+func (c *collection) isUnopened() bool {
+	latest := c.latest.Load()
+	isMissing := errors.Is(latest.err, shelf.ErrNotFound)
+	isUnusable := latest.found == foreign || CheckCollection(c.name) != nil
+	return latest.shelf == nil && latest.deletion == nil && !isMissing && !isUnusable && !c.belongsToOthers()
 }
 
 // isRecent reports whether it is too early to try again.
-func (a *attempt) isRecent() bool { return a.shelf != nil || time.Since(a.endedAt) < retryAfter }
+func (a *attempt) isRecent() bool {
+	return a.shelf != nil || a.deletion != nil || time.Since(a.endedAt) < retryAfter
+}
 
 // get returns the open collection, and tries to open it if the last attempt was long enough ago.
 func (c *collection) get() (*shelf.Shelf, error) {
@@ -85,7 +138,7 @@ func (c *collection) tryAgain() *attempt {
 func (c *collection) tryNow() {
 	c.opening.Lock()
 	defer c.opening.Unlock()
-	if c.latest.Load().shelf == nil && !c.folder.isClosed.Load() {
+	if latest := c.latest.Load(); latest.shelf == nil && latest.deletion == nil && !c.folder.isClosed.Load() {
 		c.open(unfinished)
 	}
 }
@@ -107,16 +160,20 @@ func (c *collection) refuseName() {
 	c.latest.Store(&attempt{err: fmt.Errorf("collection %q: %w: %w", c.name, shelf.ErrUnavailable, reason), found: found})
 }
 
-// create opens the collection whatever its folder has, unless the files belong to somebody else.
-func (c *collection) create() (*shelf.Shelf, error) {
+// create opens the collection whatever its folder has, unless the files belong to somebody else. It calls makeFolder before, while nobody
+// can remove the folder of an earlier collection with this name.
+func (c *collection) create(makeFolder func() error) (*shelf.Shelf, error) {
 	c.opening.Lock()
 	defer c.opening.Unlock()
 	before := c.latest.Load()
 	if !errors.Is(before.err, shelf.ErrNotFound) { // Somebody opened it just now.
 		return before.shelf, before.err
 	}
+	if err := makeFolder(); err != nil {
+		return nil, err
+	}
 	result := c.open(nothing)
-	if result.err != nil && result.hasLooked && result.found < foreign {
+	if result.err != nil && result.hasLooked && (result.found < foreign || c.isRemoved() && result.found == foreign) {
 		// Nobody ever wrote to it, so it still does not exist, and the next call can try at once.
 		c.latest.Store(&attempt{err: missingError(c.name), endedAt: result.endedAt})
 	}
@@ -143,23 +200,56 @@ func (c *collection) open(least content) *attempt {
 		result.err = fmt.Errorf("collection %q: %w", c.name, err)
 	}
 	result.endedAt = time.Now()
-	if arrived := c.folder.arrived; arrived != nil && result.shelf != nil && result.found > nothing && c.folder.isOpened() {
+	isUsable := result.shelf != nil && c.folder.isOpened()
+	if arrived := c.folder.arrived; arrived != nil && isUsable && result.found > nothing {
 		arrived(c.name)
 	}
 	c.latest.Store(result)
+	if isUsable {
+		c.folder.notifyChange(c.name)
+	}
 	return result
+}
+
+// look finds out what is in the folder.
+func (c *collection) look(path string) (content, error) {
+	f := c.folder
+	// Until OpenCollections is done, all names are from the list of the disk. Later, the folder can be gone, and on some disks, the path
+	// leads to one with a similar name then.
+	if f.isOpened() {
+		entries, err := f.disk.Entries(f.path)
+		if err != nil {
+			return unknown, fmt.Errorf("listing collections: %w", err)
+		}
+		if !hasName(entries, c.name) {
+			return unknown, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
+		}
+	}
+	return inspect(f.disk, path)
 }
 
 // openShelf returns shelf.ErrNotFound if the folder has less than the least content. It notes in result what it saw.
 func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, error) {
 	f := c.folder
 	path := filepath.Join(f.path, c.name)
-	found, err := inspect(f.disk, path)
+	found, err := c.look(path)
 	// What is in another folder says nothing about this collection.
 	if err := f.CheckPlace(); err != nil {
 		return nil, err
 	}
 	before := result.found
+	if f.expects(c.name) {
+		isAbsent := errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+		if isAbsent {
+			return nil, fmt.Errorf("%w (%w)", ErrMissing, err)
+		}
+		if found != unknown && found < withoutJournal {
+			return nil, errors.Join(ErrMissing, err)
+		}
+	}
+	if c.isRemoved() && least > nothing && found != unknown && found < withoutJournal {
+		return nil, shelf.ErrNotFound // Files of others were left, or the file that is locked.
+	}
 	switch {
 	case err != nil && found == unknown:
 		if before < foreign && least > nothing && f.isGone(c.name) {
@@ -186,6 +276,18 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	}
 	// If the folder of the database was replaced meanwhile, some files of the collection are in the wrong one.
 	if err := f.CheckPlace(); err != nil {
+		return nil, errors.Join(err, opened.Close())
+	}
+	// OpenCollections adds all that it found at once.
+	if !f.isOpened() {
+		return opened, nil
+	}
+	listed, current := f.list.Entry(c.name), register.Entry{State: register.Live, ID: opened.ID()}
+	if listed == current {
+		return opened, nil
+	}
+	// With another ID, the owner put other files there. Without a note of that, nobody removes them later, but they can be used.
+	if err := f.setEntry(c.name, current); err != nil && listed.State != register.Live {
 		return nil, errors.Join(err, opened.Close())
 	}
 	return opened, nil

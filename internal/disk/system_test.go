@@ -141,3 +141,18 @@ func TestOpenFileLimit(t *testing.T) {
 		t.Errorf("OpenFileLimit returned %d, %v, want 123", found, err)
 	}
 }
+
+// A link belongs to whoever made it, and Remove would take it away.
+func TestRemoveFolderLeavesLinks(t *testing.T) {
+	folder := t.TempDir()
+	target, link := filepath.Join(folder, "target"), filepath.Join(folder, "link")
+	if err := errors.Join(os.Mkdir(target, 0o755), os.Symlink(target, link)); err != nil {
+		t.Fatal(err)
+	}
+	if err := (disk.System{}).RemoveFolder(link); err == nil {
+		t.Error("RemoveFolder of a link returned no error")
+	}
+	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 2 {
+		t.Errorf("the folder has %v, %v, want the link and its target", entries, err)
+	}
+}

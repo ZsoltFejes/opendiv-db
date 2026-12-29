@@ -25,7 +25,7 @@ func openInside(t testing.TB, d disk.Disk, config Config) *Database {
 	if config.Path == "" {
 		config.Path = "/db"
 	}
-	database, err := openDatabase(d, config, false, isUsable)
+	database, err := openDatabase(d, config, asMainCopy)
 	if err != nil {
 		t.Fatalf("openDatabase: %v", err)
 	}
@@ -463,7 +463,7 @@ func TestCloseDuringDocuments(t *testing.T) {
 func TestFolderIsCheckedWithTheLock(t *testing.T) {
 	d := newDisk()
 	count := 0
-	_, err := openDatabase(d, Config{Path: "/db"}, false, func(path string) error {
+	_, err := openDatabase(d, Config{Path: "/db"}, access{check: func(path string) error {
 		if count++; count == 1 {
 			return nil
 		}
@@ -471,7 +471,7 @@ func TestFolderIsCheckedWithTheLock(t *testing.T) {
 			t.Errorf("the folder is not locked during the second look: %v, %v", lock, err)
 		}
 		return ErrReplica
-	})
+	}})
 	if !errors.Is(err, ErrReplica) || count != 2 {
 		t.Errorf("openDatabase returned %v after %d looks at the folder, want ErrReplica after 2", err, count)
 	}

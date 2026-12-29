@@ -344,7 +344,7 @@ func TestDamageStaysWithoutCollectionOnMain(t *testing.T) {
 		both := newPair(t)
 		both.copied(t, 10)
 		both.damageBackup(t)
-		arrive := both.takeVolumeAway(t, "Fruits")
+		arrive := both.takeVolumeAway(t, "Fruits", false)
 		stop := run(t, both.backup)
 		both.connection.start(t, both.server)
 		both.nextComparison()
@@ -581,6 +581,9 @@ func TestRepairWaitsForChanges(t *testing.T) {
 
 // A repair that is not possible stops nothing else, and the next comparison tries it again.
 func TestRepairFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write without permission")
+	}
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
 		both.copied(t, 10)
@@ -629,6 +632,9 @@ func expectFailedRepair(t testing.TB, backup *Backup, others int) {
 
 // Another reason about the whole collection says something more important than that a repair failed, whichever comes first.
 func TestFailedRepairReplacesNothing(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write without permission")
+	}
 	for name, isFirst := range map[string]bool{"before the other reason": true, "after it": false} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

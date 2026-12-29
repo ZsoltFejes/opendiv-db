@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -30,10 +31,14 @@ type Config struct {
 	// Others can read a change, and are told of it, before it is on the drive. If the write then returns an error, they have seen a change
 	// that can be gone after a power failure.
 	FlushWrites bool
+	// KeepDeleted is how long a deleted collection can be restored, before its files are removed. Only the time counts in which the database is
+	// open. Zero means 90 days, the shortest time is one day, and KeepForever means that no removal ever begins. It also counts for collections
+	// that were deleted before it was changed. Only a removal that has begun is finished in any case. In a replica, it has no effect.
+	KeepDeleted time.Duration
 }
 
-// LoadConfig reads a Config from a YAML file with the keys path, encryption_key, memory_limit (in MB) and flush_writes. It ignores other
-// keys.
+// LoadConfig reads a Config from a YAML file with the keys path, encryption_key, memory_limit (in MB), flush_writes and keep_deleted
+// (in whole days, or never). It ignores other keys.
 func LoadConfig(path string) (Config, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -44,6 +49,8 @@ func LoadConfig(path string) (Config, error) {
 		EncryptionKey string `yaml:"encryption_key"`
 		MemoryLimit   int64  `yaml:"memory_limit"`
 		FlushWrites   bool   `yaml:"flush_writes"`
+		// A node tells a missing key from one without a value.
+		KeepDeleted yaml.Node `yaml:"keep_deleted"`
 	}
 	if err := yaml.Unmarshal(content, &file); err != nil {
 		return Config{}, fmt.Errorf("parsing configuration %s: %w", path, err)
@@ -51,16 +58,40 @@ func LoadConfig(path string) (Config, error) {
 	if file.MemoryLimit > math.MaxInt64/megabyte {
 		return Config{}, fmt.Errorf("configuration %s: the memory limit is too large", path)
 	}
+	keepDeleted, err := parseKeepDeleted(&file.KeepDeleted)
+	if err != nil {
+		return Config{}, fmt.Errorf("configuration %s: %w", path, err)
+	}
 	config := Config{
 		Path:          file.Path,
 		EncryptionKey: file.EncryptionKey,
 		MemoryLimit:   max(file.MemoryLimit, -1) * megabyte, // A negative limit is an error, however large it is.
 		FlushWrites:   file.FlushWrites,
+		KeepDeleted:   keepDeleted,
 	}
 	if err := config.validate(); err != nil {
 		return Config{}, fmt.Errorf("configuration %s: %w", path, err)
 	}
 	return config, nil
+}
+
+// parseKeepDeleted returns 0 if the key is missing. An owner who writes 0 can mean at once or never, so that is an error.
+func parseKeepDeleted(node *yaml.Node) (time.Duration, error) {
+	if node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node.IsZero() {
+		return 0, nil
+	}
+	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!str" && node.Value == "never" {
+		return KeepForever, nil
+	}
+	const day = 24 * time.Hour
+	var days int64
+	if node.Kind == yaml.ScalarNode && node.ShortTag() == "!!int" && node.Decode(&days) == nil && days >= 1 && days <= int64(KeepForever/day) {
+		return time.Duration(days) * day, nil
+	}
+	return 0, fmt.Errorf("line %d: keep_deleted must be a whole number of days, from 1 to %d, or never", node.Line, int64(KeepForever/day))
 }
 
 func (c Config) validate() error {
@@ -71,6 +102,8 @@ func (c Config) validate() error {
 		return errors.New("negative memory limit")
 	case c.EncryptionKey == "" && c.Salt != "":
 		return errors.New("a salt without an encryption key")
+	case c.KeepDeleted != 0 && c.KeepDeleted < shortestKeepDeleted:
+		return fmt.Errorf("deleted collections would be kept for %v, and the shortest time is %v", c.KeepDeleted, shortestKeepDeleted)
 	}
 	return nil
 }

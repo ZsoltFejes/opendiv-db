@@ -416,7 +416,12 @@ func (d *Disk) Open(filePath string) (disk.File, error) {
 }
 
 // Remove removes a file or an empty folder.
-func (d *Disk) Remove(targetPath string) error {
+func (d *Disk) Remove(targetPath string) error { return d.remove(targetPath, false) }
+
+// RemoveFolder removes an empty folder.
+func (d *Disk) RemoveFolder(folderPath string) error { return d.remove(folderPath, true) }
+
+func (d *Disk) remove(targetPath string, mustBeFolder bool) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if err := d.step(); err != nil {
@@ -425,6 +430,9 @@ func (d *Disk) Remove(targetPath string) error {
 	found, err := d.findFile("remove", targetPath)
 	if err != nil {
 		return err
+	}
+	if mustBeFolder && !found.isFolder {
+		return &fs.PathError{Op: "remove", Path: targetPath, Err: syscall.ENOTDIR}
 	}
 	if len(found.names) > 0 {
 		return &fs.PathError{Op: "remove", Path: targetPath, Err: syscall.ENOTEMPTY}

@@ -218,6 +218,13 @@ func (h hookedDisk) FlushFolder(path string) error {
 	return h.Disk.FlushFolder(path)
 }
 
+func (h hookedDisk) InPlace(path string, lock disk.Lock) (bool, error) {
+	if err := h.before("in place", path); err != nil {
+		return false, err
+	}
+	return h.Disk.InPlace(path, lock)
+}
+
 func (h hookedDisk) Lock(path string) (disk.Lock, error) {
 	if err := h.before("lock", path); err != nil {
 		return nil, err

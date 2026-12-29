@@ -17,6 +17,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -86,7 +87,8 @@ func TestFoldersOfOthersAreIgnored(t *testing.T) {
 		}
 	}
 	for one := range after {
-		if _, isKnown := before[one]; !isKnown && filepath.Base(one) != folder.LockName && !strings.Contains(one, "Fruits") {
+		isOurs := filepath.Base(one) == folder.LockName || slices.Contains(register.FileNames[:], filepath.Base(one))
+		if _, isKnown := before[one]; !isKnown && !isOurs && !strings.Contains(one, "Fruits") {
 			t.Errorf("%s was created", one)
 		}
 	}

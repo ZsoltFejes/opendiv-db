@@ -34,6 +34,8 @@ var (
 	ErrUnavailable = errors.New("collection is unavailable")
 	// ErrClosed reports that the collection was closed.
 	ErrClosed = errors.New("collection is closed")
+	// ErrMoved reports that something else is in the place of the folder now, or nothing.
+	ErrMoved = errors.New("the folder is no longer in its place")
 )
 
 // Document is a document of the collection.
@@ -175,10 +177,20 @@ func (s *Shelf) open() error {
 	return s.recover(found, journals)
 }
 
+// ID returns the ID that all files of the collection have, also after Close.
+func (s *Shelf) ID() record.CollectionID { return s.id }
+
 func (s *Shelf) lockPath() string { return filepath.Join(s.folder, LockName) }
 
 // foundFiles has the numbers of the files in the folder.
 type foundFiles struct{ journals, data []uint64 }
+
+// numberOf returns the number at the beginning of a name. Files of others can have one too.
+func numberOf(name string) (number uint64, isNumbered bool) {
+	text, _, _ := strings.Cut(name, ".")
+	number, err := strconv.ParseUint(text, 10, 64)
+	return number, err == nil
+}
 
 func (s *Shelf) findFiles() (foundFiles, error) {
 	entries, err := s.disk.Entries(s.folder)
@@ -187,9 +199,8 @@ func (s *Shelf) findFiles() (foundFiles, error) {
 	}
 	var found foundFiles
 	for _, entry := range entries {
-		text, _, _ := strings.Cut(entry.Name, ".")
-		number, err := strconv.ParseUint(text, 10, 64)
-		if err != nil {
+		number, isNumbered := numberOf(entry.Name)
+		if !isNumbered {
 			continue
 		}
 		switch {

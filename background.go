@@ -45,13 +45,18 @@ func newWorker(do func(collection string) error, delay, retryAfter time.Duration
 
 // request asks for the work. It does nothing if that is still to come for the collection, or if nobody calls run any more. It never waits
 // for the work, so the caller can hold a lock that the work needs.
-func (w *worker) request(collection string) {
+func (w *worker) request(collection string) { w.requestIn(collection, w.delay) }
+
+// requestIn does the same as request with another delay. If the work is still to come for the collection, but later, it comes earlier now.
+func (w *worker) requestIn(collection string, delay time.Duration) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
-	if _, found := w.due[collection]; !found {
-		w.due[collection] = time.Now().Add(w.delay)
-		setFlag(w.requested)
+	wanted := time.Now().Add(delay)
+	if due, found := w.due[collection]; found && (!due.After(wanted) || w.pauses[collection] > 0) {
+		return
 	}
+	w.due[collection] = wanted
+	setFlag(w.requested)
 }
 
 // run works until stopped is closed. What is due then stays undone.

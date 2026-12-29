@@ -230,11 +230,22 @@ func TestCollectionsFindsVolumeAgain(t *testing.T) {
 	})
 }
 
-// A program can start before a volume is there. Then the folder in its place is empty, and that is no collection.
+// A program can start before a volume is there. Then the folder in its place is empty. That is no collection if nobody knows it, and an error
+// if it was one before.
 func TestCollectionsFindsVolumeThatArrives(t *testing.T) {
+	t.Run("known", func(t *testing.T) { testArrival(t, true) })
+	t.Run("unknown", func(t *testing.T) { testArrival(t, false) })
+}
+
+func testArrival(t *testing.T, isKnown bool) {
 	synctest.Test(t, func(t *testing.T) {
 		config := opendivdb.Config{Path: t.TempDir()}
 		create(t, config)
+		if !isKnown {
+			other := opendivdb.Config{Path: t.TempDir()}
+			rename(t, filepath.Join(config.Path, "Fruits"), filepath.Join(other.Path, "Fruits"))
+			config = other
+		}
 		folder, volume := filepath.Join(config.Path, "Fruits"), filepath.Join(t.TempDir(), "volume")
 		rename(t, folder, volume)
 		for _, name := range []string{"Fruits", "Herbs"} {
@@ -243,7 +254,11 @@ func TestCollectionsFindsVolumeThatArrives(t *testing.T) {
 			}
 		}
 		database := open(t, config)
-		expectCollections(t, database)
+		if isKnown {
+			expectCollections(t, database, "!Fruits")
+		} else {
+			expectCollections(t, database)
+		}
 		changes := database.WatchChanges()
 		defer changes.Stop()
 		subscription, err := database.Collection("Fruits").Subscribe()
@@ -251,7 +266,7 @@ func TestCollectionsFindsVolumeThatArrives(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer subscription.Unsubscribe()
-		if documents, err := subscription.Next(t.Context()); err != nil || len(documents) != 0 {
+		if documents, err := subscription.Next(t.Context()); errors.Is(err, opendivdb.ErrUnavailable) != isKnown || len(documents) != 0 {
 			t.Errorf("without the volume, the subscription returned %v, %v", documents, err)
 		}
 		time.Sleep(2 * time.Second)

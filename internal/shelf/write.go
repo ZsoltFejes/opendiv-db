@@ -371,8 +371,8 @@ func (s *Shelf) Refusal() error {
 	return s.failure
 }
 
-// CheckFolder returns ErrUnavailable if the folder is no longer in its place or cannot be reached. Reading can go on for a while then, because
-// files stay open.
+// CheckFolder returns ErrUnavailable if the folder is no longer in its place, which is ErrMoved too, or cannot be reached. Reading can go
+// on for a while then, because files stay open.
 func (s *Shelf) CheckFolder() error {
 	err := s.checkFolder()
 	switch {
@@ -391,7 +391,7 @@ func (s *Shelf) checkFolder() error {
 		return fmt.Errorf("checking folder: %w", err)
 	}
 	if !inPlace {
-		return errors.New("the folder is no longer in its place")
+		return ErrMoved
 	}
 	return nil
 }

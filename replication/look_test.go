@@ -13,7 +13,7 @@ func TestVolumeArrivesJustAfterSomebodyAsked(t *testing.T) {
 		both := newPair(t)
 		both.copied(t, 5)
 		write(t, both.database, "Fruits", "news", 1)
-		place, away := both.moveVolume(t, "Fruits")
+		place, away := both.moveVolume(t, "Fruits", false)
 		both.start(t)
 		time.Sleep(3*lookInterval + lookInterval/2) // The backup has compared everything, and the main copy does not look for some seconds.
 		synctest.Wait()

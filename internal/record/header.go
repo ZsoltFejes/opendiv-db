@@ -122,19 +122,35 @@ func (h Header) Encode(keys Keys) ([]byte, error) {
 	return encoded, nil
 }
 
+// CollectionOf returns the ID in the header at the beginning of content. It needs no key, because the ID is not encrypted. It returns
+// ErrDamaged or ErrNewerVersion if the header cannot be read.
+func CollectionOf(content []byte) (CollectionID, error) {
+	if err := checkHeader(content); err != nil {
+		return CollectionID{}, err
+	}
+	return CollectionID(content[collectionPlace:encryptedPlace]), nil
+}
+
+// checkHeader returns an error if content does not begin with a complete header of this version.
+func checkHeader(content []byte) error {
+	if len(content) < HeaderSize {
+		return fmt.Errorf("%w: it has no complete header", ErrDamaged)
+	}
+	sum := binary.LittleEndian.Uint32(content[headerCheckPlace:])
+	if string(content[:len(magic)]) != magic || crc32.Checksum(content[:headerCheckPlace], checksums) != sum {
+		return fmt.Errorf("%w: its header is wrong", ErrDamaged)
+	}
+	if version := content[versionPlace]; version != formatVersion {
+		return fmt.Errorf("%w: it has format %d, and this version reads format %d", ErrNewerVersion, version, formatVersion)
+	}
+	return nil
+}
+
 // DecodeHeader reads the header at the beginning of content. It returns ErrDamaged, ErrNewerVersion or ErrWrongKey if the file
 // cannot be used.
 func DecodeHeader(content []byte, keys Keys) (Header, error) {
-	if len(content) < HeaderSize {
-		return Header{}, fmt.Errorf("%w: it has no complete header", ErrDamaged)
-	}
-	content = content[:HeaderSize]
-	sum := binary.LittleEndian.Uint32(content[headerCheckPlace:])
-	if string(content[:len(magic)]) != magic || crc32.Checksum(content[:headerCheckPlace], checksums) != sum {
-		return Header{}, fmt.Errorf("%w: its header is wrong", ErrDamaged)
-	}
-	if version := content[versionPlace]; version != formatVersion {
-		return Header{}, fmt.Errorf("%w: it has format %d, and this version reads format %d", ErrNewerVersion, version, formatVersion)
+	if err := checkHeader(content); err != nil {
+		return Header{}, err
 	}
 	header := Header{Kind: FileKind(content[kindPlace]), Number: binary.LittleEndian.Uint64(content[numberPlace:])}
 	copy(header.Salt[:], content[saltPlace:])

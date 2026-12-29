@@ -268,3 +268,31 @@ func TestReadAround(t *testing.T) {
 		t.Errorf("around a bad sector, ReadAround returned %d bytes, %t, %v", len(got), complete, err)
 	}
 }
+
+func TestRemoveFolder(t *testing.T) {
+	onEachDisk(t, func(t *testing.T, d disk.Disk, folder string) {
+		inner := filepath.Join(folder, "inner")
+		if err := d.CreateFolder(inner); err != nil {
+			t.Fatal(err)
+		}
+		create(t, d, filepath.Join(inner, "file"), "content")
+		if err := d.RemoveFolder(inner); err == nil {
+			t.Error("a folder with a file was removed")
+		}
+		if err := d.RemoveFolder(filepath.Join(inner, "file")); err == nil {
+			t.Error("a file was removed")
+		}
+		if content := read(t, d, filepath.Join(inner, "file")); content != "content" {
+			t.Errorf("the file has %q", content)
+		}
+		if err := d.Remove(filepath.Join(inner, "file")); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.RemoveFolder(inner); err != nil {
+			t.Error(err)
+		}
+		if err := d.RemoveFolder(inner); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("removing it again returned %v, want fs.ErrNotExist", err)
+		}
+	})
+}

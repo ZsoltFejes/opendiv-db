@@ -54,6 +54,20 @@ func (System) Rename(from, to string) error { return os.Rename(from, to) }
 // CreateFolder creates a folder.
 func (System) CreateFolder(path string) error { return os.Mkdir(path, folderPermissions) }
 
+// RemoveFolder removes an empty folder.
+func (System) RemoveFolder(path string) error {
+	for {
+		// Remove of the package os would also remove a file or a link.
+		err := syscall.Rmdir(path)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return &fs.PathError{Op: "rmdir", Path: path, Err: err}
+		}
+	}
+}
+
 // Entries returns the content of a folder.
 func (System) Entries(path string) ([]Entry, error) {
 	found, err := os.ReadDir(path)

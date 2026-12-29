@@ -216,7 +216,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 		case action < 21:
 			switch cause := random.IntN(5); {
 			case cause == 0 && collection != away:
-				reopenMain(func() { removeFolder(t, both.mainFolder, collection) })
+				reopenMain(func() { loseCollection(t, both.mainFolder, collection) })
 				expected.forAll(collection, expected.forget) // The backup removes them if they are few.
 			case cause == 1 && collection != away:
 				reopenMain(func() { damageDataFiles(folderOf(collection)) })
@@ -233,6 +233,9 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 				reopenMain(func() {
 					if err := errors.Join(os.Rename(place, volume), os.Mkdir(place, 0o755)); err != nil {
 						t.Fatal(err)
+					}
+					if random.IntN(2) == 0 {
+						forgetCollections(t, both.mainFolder)
 					}
 				})
 				away, arrive = collection, func() {
@@ -348,7 +351,7 @@ func repairCollection(t testing.TB, both *pair, collection string, reopenMain fu
 			readable = append(readable, document)
 		}
 	}
-	reopenMain(func() { removeFolder(t, both.mainFolder, collection) })
+	reopenMain(func() { loseCollection(t, both.mainFolder, collection) })
 	for _, document := range readable {
 		write(t, both.database, collection, document.ID, document.Data)
 	}

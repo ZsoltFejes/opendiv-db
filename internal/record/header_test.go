@@ -53,6 +53,26 @@ func TestHeaderComesBack(t *testing.T) {
 	})
 }
 
+// Whoever wants to know only which collection a file belongs to may not have its key.
+func TestCollectionOf(t *testing.T) {
+	withAndWithoutKey(t, func(t *testing.T, keys record.Keys) {
+		encoded := encodeHeader(t, record.NewHeader(record.DataFile, 7, testCollection), keys)
+		if id, err := record.CollectionOf(append(encoded, "more"...)); err != nil || id != testCollection {
+			t.Errorf("CollectionOf returned %x, %v, want %x", id, err, testCollection)
+		}
+		for index := range encoded {
+			damaged := bytes.Clone(encoded)
+			damaged[index]++
+			if id, err := record.CollectionOf(damaged); !errors.Is(err, record.ErrDamaged) || id != (record.CollectionID{}) {
+				t.Errorf("with byte %d damaged, CollectionOf returned %x, %v, want ErrDamaged", index, id, err)
+			}
+		}
+		if _, err := record.CollectionOf(encoded[:record.HeaderSize-1]); !errors.Is(err, record.ErrDamaged) {
+			t.Errorf("CollectionOf of a part returned %v, want ErrDamaged", err)
+		}
+	})
+}
+
 func TestSaltsDiffer(t *testing.T) {
 	if one, other := record.NewHeader(record.DataFile, 1, testCollection), record.NewHeader(record.DataFile, 1, testCollection); one.Salt == other.Salt {
 		t.Error("two files have the same salt")

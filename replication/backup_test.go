@@ -706,6 +706,7 @@ func TestRenamedCollection(t *testing.T) {
 			if err := os.Rename(filepath.Join(both.mainFolder, "Fruits"), filepath.Join(both.mainFolder, "fruits")); err != nil {
 				t.Fatal(err)
 			}
+			forgetCollections(t, both.mainFolder) // Otherwise, it says that the collection with the earlier name is missing.
 		})
 		_, stop := both.start(t)
 		write(t, both.database, "Herbs", "basil", 1)
