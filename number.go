@@ -7,11 +7,17 @@ import (
 	"math/big"
 	"reflect"
 	"strconv"
+	"strings"
 )
 
 // exactPrecision is the number of bits used to compare numbers without rounding them to float64. The largest integers
 // need 64; the rest is for digits after the decimal point in the field.
 const exactPrecision = 512
+
+// maximumDigits is how many digits of a number are read. big.ParseFloat needs four times as long for twice as many, which
+// would be minutes for a number that fills a large document. Numbers that differ within exactPrecision do so much earlier,
+// and every float64 can be written out in full.
+const maximumDigits = 800
 
 // number is a number to compare fields to.
 type number struct {
@@ -45,11 +51,42 @@ func roundedNumber(field string) (float64, bool) {
 // exactNumber returns field without the rounding. If its exponent is too large or too small for big.Float, it returns
 // rounded, the result of roundedNumber, which is infinite or zero then.
 func exactNumber(field string, rounded float64) *big.Float {
-	exact, _, err := big.ParseFloat(field, 10, exactPrecision, big.ToNearestEven)
+	exact, _, err := big.ParseFloat(shortenNumber(field), 10, exactPrecision, big.ToNearestEven)
 	if err != nil {
 		return big.NewFloat(rounded)
 	}
 	return exact
+}
+
+// shortenNumber returns field, a number in JSON, without the zeros at its ends and with a single 1 in the place of all
+// digits after maximumDigits, so that it still differs from the number that ends there.
+func shortenNumber(field string) string {
+	if len(field) <= maximumDigits {
+		return field
+	}
+	sign := ""
+	if field[0] == '-' {
+		sign, field = field[:1], field[1:]
+	}
+	exponent := int64(0)
+	if position := strings.IndexAny(field, "eE"); position >= 0 {
+		written, err := strconv.ParseInt(field[position+1:], 10, 64)
+		if err != nil {
+			return "1" + field[position:] // big.ParseFloat refuses the exponent, but only after it has read all digits.
+		}
+		field, exponent = field[:position], written
+	}
+	integer, fraction, _ := strings.Cut(field, ".")
+	exponent -= int64(len(fraction))
+	digits := strings.TrimLeft(integer+fraction, "0")
+	exponent += int64(len(digits))
+	digits = strings.TrimRight(digits, "0")
+	if len(digits) > maximumDigits {
+		digits = digits[:maximumDigits] + "1"
+	}
+	exponent -= int64(len(digits))
+	// The zero in front is for a number that has no other digits.
+	return sign + "0" + digits + "e" + strconv.FormatInt(exponent, 10)
 }
 
 // compareNumber returns the order of field, a JSON value, and value like cmp.Compare. It returns false if field is not a
