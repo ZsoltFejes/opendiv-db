@@ -1,17 +1,21 @@
 package shelf_test
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
-const writerCount = 8
+// writerCount is the number of users of each collection.
+const writerCount = 5
 
 // writers has the documents of several users who write at the same time. Each document has a counter and only one user.
 type writers struct {
@@ -42,6 +46,13 @@ func (w *writers) attempt(id string, value int) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
 	w.attempts[id] = value
+}
+
+// retract notes that the last try for a document failed and was taken back, so it can never count.
+func (w *writers) retract(id string) {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	delete(w.attempts, id)
 }
 
 // announced returns the number of writes until now.
@@ -78,6 +89,15 @@ func (w *writers) fail(err error) {
 	}
 }
 
+// isEnd reports whether an error means that nothing can be changed any more. The error must come from what the simulation does.
+func (w *writers) isEnd(name string, err error) bool {
+	if !isExpected(err) {
+		w.fail(fmt.Errorf("%s returned %w", name, err))
+		return true
+	}
+	return errors.Is(err, shelf.ErrUnavailable) || errors.Is(err, simulated.ErrStopped)
+}
+
 // use lets all writers work until the program is stopped or each has written enough. One more flushes meanwhile, and one lets the shelf
 // split and clean its files.
 func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *replacements) {
@@ -91,10 +111,11 @@ func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *r
 				value := max(values[id], state[id]) + 1
 				w.attempt(id, value)
 				if _, err := s.Write(id, []byte(fmt.Sprint(value))); err != nil {
-					if !isExpected(err) {
-						w.fail(fmt.Errorf("Write returned %w", err))
+					if w.isEnd("Write", err) {
+						return
 					}
-					return
+					w.retract(id)
+					continue
 				}
 				values[id] = value
 				w.confirmOwn(id)
@@ -108,9 +129,7 @@ func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *r
 		for range 40 {
 			count := w.announced()
 			if err := s.Flush(); err != nil {
-				if !isExpected(err) {
-					w.fail(fmt.Errorf("Flush returned %w", err))
-				}
+				w.isEnd("Flush", err)
 				return
 			}
 			w.confirm(count)
@@ -120,10 +139,7 @@ func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *r
 		journal := s.JournalNumber()
 		for range 40 {
 			work.countJournal(s, &journal)
-			if err := work.maintain(s); err != nil {
-				if !isExpected(err) {
-					w.fail(fmt.Errorf("Maintain returned %w", err))
-				}
+			if err := work.maintain(s); err != nil && w.isEnd("Maintain", err) {
 				return
 			}
 			runtime.Gosched()
@@ -153,7 +169,67 @@ func (w *writers) explain(before, after map[string]int, earliest int) (count int
 	return 0, fmt.Errorf("no order of the writes leads to %v, which needs at least %d of %d writes", after, earliest, len(w.order))
 }
 
-// Eight goroutines share the flushes. After a crash, the state must be the one after a write, and no confirmed write may be missing.
+// crowd is a collection that many users change at the same time.
+type crowd struct {
+	folder string
+	state  map[string]int
+	users  *writers
+	shelf  *shelf.Shelf
+}
+
+// start opens the collection as a part of a program, which can have others with the same budget.
+func (c *crowd) start(w *world, budget *shelf.Budget) (err error) {
+	settings := w.settings
+	settings.Budget, settings.FlushWrites, settings.NeedsWork = budget, true, nil
+	settings.Changed = func(id string) { c.users.announce(id) }
+	c.shelf, err = shelf.Open(w.disk, c.folder, settings)
+	return err
+}
+
+// check compares the collection after a crash with what its users did.
+func (c *crowd) check(count *crashes, isPowerFailure bool) error {
+	earliest := len(c.users.order)
+	if isPowerFailure {
+		earliest = c.users.confirmed
+	}
+	after, err := readCounters(c.shelf)
+	if err != nil {
+		return err
+	}
+	reached, err := c.users.explain(c.state, after, earliest)
+	if err != nil {
+		return fmt.Errorf("%s, power failure %t: %w", c.folder, isPowerFailure, err)
+	}
+	switch {
+	case reached < len(c.users.order):
+		count.unconfirmedLost.Add(1)
+	case reached > len(c.users.order):
+		count.unfinished.Add(1)
+	}
+	c.state = after
+	return nil
+}
+
+// takeTurns returns a function that gives other goroutines time to do something in the middle of an operation of the disk. If a share of the
+// operations fails, there are also short times in which most of those of the others do.
+func takeTurns(d *simulated.Disk, failures float64) func() {
+	wait := func() { time.Sleep(time.Duration(rand.IntN(50)) * time.Microsecond) }
+	return func() {
+		switch choice := rand.IntN(400); {
+		case choice < 3 && failures > 0:
+			d.SetFailures(0.5)
+			wait()
+			d.SetFailures(failures)
+		case choice < 50:
+			wait()
+		case choice < 150:
+			runtime.Gosched()
+		}
+	}
+}
+
+// In two collections with the same budget, several goroutines share the flushes, and the drive fails sometimes. After a crash, the state of
+// each must be the one after a write, and no confirmed write may be missing.
 func TestCrashesWithManyWriters(t *testing.T) {
 	t.Parallel()
 	var count crashes
@@ -162,53 +238,54 @@ func TestCrashesWithManyWriters(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		state := map[string]int{}
-		var users *writers
-		w.settings.FlushWrites = true
-		w.settings.Changed = func(id string) { users.announce(id) }
-		w.settings.NeedsWork = nil
+		crowds := []*crowd{{folder: folder, state: map[string]int{}}, {folder: "db/Other", state: map[string]int{}}}
+		start := func() error {
+			budget := shelf.NewBudget(w.memoryLimit, w.openFiles)
+			for _, one := range crowds {
+				if err := one.start(w, budget); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		isPowerFailure := false
-		for phase := range 5 {
-			users = &writers{attempts: map[string]int{}}
-			s, err := w.open(&count, &isPowerFailure)
-			if err != nil {
+		for phase := range uint64(5) {
+			for _, one := range crowds {
+				one.users = &writers{attempts: map[string]int{}}
+			}
+			failures := []float64{0, 0, 0.002, 0.02}[w.random.IntN(4)]
+			w.disk.SetFailures(failures)
+			if err := w.openAll(&count, &isPowerFailure, start); err != nil {
 				return err
 			}
-			w.disk.StopAfter(w.random.IntN(500))
-			users.use(s, state, seed+uint64(phase), w.work)
-			if users.problem != nil {
-				return users.problem
+			w.disk.StopAfter(w.random.IntN(800))
+			w.disk.SetMeanwhile(takeTurns(w.disk, failures))
+			var group sync.WaitGroup
+			for index, one := range crowds {
+				group.Go(func() { one.users.use(one.shelf, one.state, seed+phase+uint64(index)<<32, w.work) })
 			}
-			earliest := len(users.order)
+			group.Wait()
+			w.disk.SetMeanwhile(nil)
+			for _, one := range crowds {
+				if err := one.users.problem; err != nil {
+					return fmt.Errorf("%s: %w", one.folder, err)
+				}
+			}
 			if isPowerFailure = w.random.IntN(3) > 0; isPowerFailure {
 				count.powerFailures.Add(1)
-				earliest = users.confirmed
 			} else {
 				count.kills.Add(1)
 			}
 			w.interrupt(isPowerFailure)
-			if s, err = w.open(&count, &isPowerFailure); err != nil {
+			if err := w.openAll(&count, &isPowerFailure, start); err != nil {
 				return err
-			}
-			if isPowerFailure {
-				earliest = users.confirmed
 			}
 			w.disk.StopAfter(-1)
-			after, err := readCounters(s)
-			if err != nil {
-				return err
+			for _, one := range crowds {
+				if err := one.check(&count, isPowerFailure); err != nil {
+					return err
+				}
 			}
-			reached, err := users.explain(state, after, earliest)
-			if err != nil {
-				return fmt.Errorf("power failure %t: %w", isPowerFailure, err)
-			}
-			switch {
-			case reached < len(users.order):
-				count.unconfirmedLost.Add(1)
-			case reached > len(users.order):
-				count.unfinished.Add(1)
-			}
-			state = after
 			w.disk.Restart()
 			isPowerFailure = false
 		}

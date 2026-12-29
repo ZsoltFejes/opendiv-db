@@ -84,10 +84,16 @@ func (h *history) observe(s *shelf.Shelf) {
 	}
 }
 
-// reached returns the last write that counts after opening the shelf again. The documents that are found must be those of its state.
-func (h *history) reached(known found) (index int, err error) {
-	for index = len(h.states) - 1; h.numbers[index] > known.last; index-- {
+// at returns the last write that counts after opening the shelf again, whose last change has this number.
+func (h *history) at(last uint64) (index int) {
+	for index = len(h.states) - 1; h.numbers[index] > last; index-- {
 	}
+	return index
+}
+
+// reached does the same, and the documents that are found must be those of that state.
+func (h *history) reached(known found) (index int, err error) {
+	index = h.at(known.last)
 	if err := known.compare(h.states[index]); err != nil {
 		return 0, fmt.Errorf("after write %d (%d in the shelf): %w", index, known.last, err)
 	}
@@ -442,7 +448,16 @@ func (c *crashes) String() string {
 }
 
 // open opens the collection. Before that works, it can be interrupted several times.
-func (w *world) open(count *crashes, isPowerFailure *bool) (*shelf.Shelf, error) {
+func (w *world) open(count *crashes, isPowerFailure *bool) (opened *shelf.Shelf, err error) {
+	err = w.openAll(count, isPowerFailure, func() (err error) {
+		opened, err = w.start()
+		return err
+	})
+	return opened, err
+}
+
+// openAll does the same for all collections of a program, which start opens.
+func (w *world) openAll(count *crashes, isPowerFailure *bool, start func() error) error {
 	for attempt := 0; ; attempt++ {
 		if attempt < 5 && w.random.IntN(3) == 0 {
 			w.disk.StopAfter(w.random.IntN(60))
@@ -450,16 +465,16 @@ func (w *world) open(count *crashes, isPowerFailure *bool) (*shelf.Shelf, error)
 		if attempt < 5 && w.random.IntN(8) == 0 {
 			w.limitSpace(w.random.IntN(20_000))
 		}
-		s, err := w.start()
+		err := start()
 		w.disk.SetSpace(-1)
 		if attempt >= 5 {
 			w.disk.SetFailures(0)
 		}
 		if err == nil {
-			return s, nil
+			return nil
 		}
 		if !errors.Is(err, shelf.ErrUnavailable) || !isExpected(err) {
-			return nil, fmt.Errorf("does not open: %w", err)
+			return fmt.Errorf("does not open: %w", err)
 		}
 		count.interruptedOpens.Add(1)
 		if errors.Is(err, syscall.ENOSPC) {

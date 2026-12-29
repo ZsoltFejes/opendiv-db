@@ -324,3 +324,83 @@ func TestCloneIsIndependent(t *testing.T) {
 		t.Errorf("the change that was not flushed was lost %d times in %d runs", lost, runs)
 	}
 }
+
+// Another flush during a write or a cut does not have it, and a flush does not have what is written while it runs.
+func TestMeanwhile(t *testing.T) {
+	during := func(d *simulated.Disk, do func()) {
+		d.SetMeanwhile(func() {
+			d.SetMeanwhile(nil)
+			do()
+		})
+	}
+	for name, test := range map[string]struct {
+		change func(d *simulated.Disk, file disk.File)
+		want   string // before the power failure
+	}{
+		"write during a flush": {func(d *simulated.Disk, file disk.File) {
+			during(d, func() { _, err := file.WriteAt([]byte("X"), 0); check(t, err) })
+			check(t, file.Flush())
+		}, "Xontent"},
+		"flush during a write": {func(d *simulated.Disk, file disk.File) {
+			during(d, func() { check(t, file.Flush()) })
+			_, err := file.WriteAt([]byte("X"), 0)
+			check(t, err)
+		}, "Xontent"},
+		"flush during a cut": {func(d *simulated.Disk, file disk.File) {
+			during(d, func() { check(t, file.Flush()) })
+			check(t, file.Truncate(3))
+		}, "con"},
+	} {
+		isLost := false
+		for seed := range uint64(100) {
+			d := newDisk(t, seed)
+			file := create(t, d, "db/file", "content")
+			check(t, d.FlushFolder("db"))
+			test.change(d, file)
+			if got := string(d.Content("db/file")); got != test.want {
+				t.Fatalf("%s: the file has %q, want %q", name, got, test.want)
+			}
+			d.FailPower()
+			got := string(d.Content("db/file"))
+			if len(got) < 3 || got[1:3] != "on" {
+				t.Fatalf("%s: what was flushed became %q", name, got)
+			}
+			isLost = isLost || got == "content"
+		}
+		if !isLost {
+			t.Errorf("%s: the change was never lost", name)
+		}
+	}
+}
+
+// The drive tells only the first one who asks that it could not write something.
+func TestFailedFlushDuringFlush(t *testing.T) {
+	lost := 0
+	for seed := range uint64(100) {
+		d := newDisk(t, seed)
+		file := create(t, d, "db/file", "content")
+		check(t, d.FlushFolder("db"))
+		turns := 0
+		d.SetMeanwhile(func() {
+			if turns++; turns != 1 {
+				return
+			}
+			d.SetFailures(1)
+			if err := file.Flush(); err == nil {
+				t.Fatal("the flush did not fail")
+			}
+			d.SetFailures(0)
+		})
+		check(t, file.Flush())
+		if turns != 4 {
+			t.Fatalf("others had %d turns during two flushes, want 4", turns)
+		}
+		d.FailPower()
+		if string(d.Content("db/file")) != "content" {
+			lost++
+		}
+	}
+	if lost == 0 {
+		t.Error("the content was never lost")
+	}
+}

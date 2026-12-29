@@ -114,6 +114,8 @@ type flushHook struct {
 	before  func(path string) error
 	flushed func(path string) error
 	after   func(path string) error
+	// writing and cutting are called before a file is changed, and failed after a flush that failed.
+	writing, cutting, failed func(path string)
 	// size is called with the size of a file before the shelf learns it.
 	size func(path string, size int64) int64
 }
@@ -150,11 +152,23 @@ func (f hookedFile) Flush() error {
 	err := f.File.Flush()
 	if err == nil && f.hook.flushed != nil {
 		err = f.hook.flushed(f.path)
+	} else if err != nil && f.hook.failed != nil {
+		f.hook.failed(f.path)
 	}
 	return err
 }
 
+func (f hookedFile) Truncate(length int64) error {
+	if f.hook.cutting != nil {
+		f.hook.cutting(f.path)
+	}
+	return f.File.Truncate(length)
+}
+
 func (f hookedFile) WriteAt(data []byte, offset int64) (int, error) {
+	if f.hook.writing != nil {
+		f.hook.writing(f.path)
+	}
 	count, err := f.File.WriteAt(data, offset)
 	if err == nil && f.hook.after != nil {
 		err = f.hook.after(f.path)

@@ -710,3 +710,70 @@ func TestReadHeader(t *testing.T) {
 		}
 	}
 }
+
+// A flush that ran during a write, a cut or an Append does not have it, so the next one must not be left out.
+func TestFlushDuringChange(t *testing.T) {
+	for name, change := range map[string]func(file *datafile.File) error{
+		"Write": func(file *datafile.File) error {
+			stored, err := file.Write(document(2, "pear", "2"))
+			if err == nil {
+				file.Commit(stored)
+			}
+			return err
+		},
+		"Append": func(file *datafile.File) error { return file.Append(document(2, "pear", "2")) },
+		"Cut":    func(file *datafile.File) error { return file.Cut() },
+	} {
+		d := newDisk(t)
+		file := create(t, d, "db")
+		check(t, file.Append(document(1, "apple", "1")))
+		d.SetMeanwhile(func() {
+			d.SetMeanwhile(nil)
+			if isClosed, err := file.CloseHandle(); isClosed || err != nil {
+				t.Errorf("%s: CloseHandle returned %t, %v", name, isClosed, err)
+			}
+		})
+		check(t, change(file))
+		before := d.Operations()
+		check(t, file.Flush())
+		if d.Operations() == before {
+			t.Errorf("%s: Flush did nothing", name)
+		}
+	}
+}
+
+// Systems report once that something did not reach the drive. So a flush that succeeds later means nothing.
+func TestFailedFlushIsRemembered(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	check(t, file.Append(document(1, "apple", "1")))
+	var during error
+	isDone := make(chan struct{})
+	turns := 0
+	d.SetMeanwhile(func() {
+		if turns++; turns != 2 {
+			return
+		}
+		// The flush failed, and its caller does not know it yet.
+		d.SetFailures(0)
+		go func() {
+			defer close(isDone)
+			during = file.Flush()
+		}()
+		select {
+		case <-isDone:
+		case <-time.After(5 * time.Millisecond):
+		}
+	})
+	d.SetFailures(1)
+	first := file.Flush()
+	<-isDone
+	d.SetMeanwhile(nil)
+	later := file.Flush()
+	_, closing := file.CloseHandle()
+	for name, err := range map[string]error{"the first flush": first, "one during it": during, "a later one": later, "CloseHandle": closing} {
+		if !errors.Is(err, simulated.ErrFailed) {
+			t.Errorf("%s returned %v, want ErrFailed", name, err)
+		}
+	}
+}

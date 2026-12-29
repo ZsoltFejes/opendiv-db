@@ -39,6 +39,8 @@ type Disk struct {
 	left     int
 	failures float64
 	space    int64
+	// meanwhile can be nil.
+	meanwhile func()
 }
 
 // node is a file or a folder.
@@ -50,6 +52,8 @@ type node struct {
 
 	content, flushed []byte
 	pending          []change
+	// settled is how many changes there were before the pending ones.
+	settled int
 
 	locked                       bool
 	bytesRead                    int64
@@ -112,7 +116,7 @@ func (n *node) clone(done map[*node]*node) *node {
 		return done[n]
 	}
 	cloned := &node{
-		isFolder: n.isFolder, content: bytes.Clone(n.content), flushed: bytes.Clone(n.flushed), pending: slices.Clone(n.pending),
+		isFolder: n.isFolder, content: bytes.Clone(n.content), flushed: bytes.Clone(n.flushed), pending: slices.Clone(n.pending), settled: n.settled,
 		bytesRead: n.bytesRead, unreadableFrom: n.unreadableFrom, unreadableTo: n.unreadableTo,
 	}
 	done[n] = cloned
@@ -162,6 +166,24 @@ func (d *Disk) SetSpace(size int64) {
 	d.space = size
 }
 
+// SetMeanwhile sets what others do while an operation runs, or nil. It is called in the middle of each write, cut and flush of a file, and
+// once more after a flush, before its caller learns the result. A flush does not have what is written while it runs.
+func (d *Disk) SetMeanwhile(do func()) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.meanwhile = do
+}
+
+// letOthers is called without the mutex.
+func (d *Disk) letOthers() {
+	d.mutex.Lock()
+	do := d.meanwhile
+	d.mutex.Unlock()
+	if do != nil {
+		do()
+	}
+}
+
 // FailReads makes a part of a file unreadable, like a bad sector.
 func (d *Disk) FailReads(filePath string, from, to int64) {
 	d.mutex.Lock()
@@ -202,7 +224,8 @@ func (d *Disk) SetContent(filePath string, content []byte) {
 		nameChange{name: file}.apply(folder.names)
 		nameChange{name: file}.apply(folder.flushedNames)
 	}
-	file.content, file.flushed, file.pending = bytes.Clone(content), bytes.Clone(content), nil
+	file.settle(len(file.pending))
+	file.content, file.flushed = bytes.Clone(content), bytes.Clone(content)
 }
 
 // BytesRead returns how much was read from a file since it was created.
@@ -271,7 +294,13 @@ func (d *Disk) lose(target *node, keep float64) {
 		}
 		content = change.apply(content)
 	}
-	target.content, target.flushed, target.pending = bytes.Clone(content), content, nil
+	target.settle(len(target.pending))
+	target.content, target.flushed = bytes.Clone(content), content
+}
+
+// settle forgets the first pending changes.
+func (n *node) settle(count int) {
+	n.pending, n.settled = slices.Clone(n.pending[count:]), n.settled+count
 }
 
 // find is called with the mutex held, like all functions below that are not methods of an interface.
@@ -553,6 +582,7 @@ func (f *file) change(change change) {
 }
 
 func (f *file) WriteAt(data []byte, offset int64) (int, error) {
+	f.disk.letOthers()
 	f.disk.mutex.Lock()
 	defer f.disk.mutex.Unlock()
 	if err := f.usable(); err != nil {
@@ -585,6 +615,7 @@ func (n *node) size() int64 {
 }
 
 func (f *file) Truncate(length int64) error {
+	f.disk.letOthers()
 	f.disk.mutex.Lock()
 	defer f.disk.mutex.Unlock()
 	if err := f.usable(); err != nil {
@@ -605,6 +636,16 @@ func (f *file) Size() (int64, error) {
 
 func (f *file) Flush() error {
 	f.disk.mutex.Lock()
+	until := f.node.settled + len(f.node.pending)
+	f.disk.mutex.Unlock()
+	f.disk.letOthers()
+	defer f.disk.letOthers()
+	return f.flush(until)
+}
+
+// flush flushes the changes up to a number, unless another flush did that meanwhile. If that one failed, only its caller learns it.
+func (f *file) flush(until int) error {
+	f.disk.mutex.Lock()
 	defer f.disk.mutex.Unlock()
 	if err := f.usable(); err != nil {
 		return err
@@ -613,12 +654,13 @@ func (f *file) Flush() error {
 	if failed != nil && !errors.Is(failed, ErrFailed) {
 		return failed
 	}
-	for _, change := range f.node.pending {
+	count := max(0, until-f.node.settled)
+	for _, change := range f.node.pending[:count] {
 		if failed == nil || f.disk.random.IntN(2) == 0 {
 			f.node.flushed = change.apply(f.node.flushed)
 		}
 	}
-	f.node.pending = nil
+	f.node.settle(count)
 	return failed
 }
 

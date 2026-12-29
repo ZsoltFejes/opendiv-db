@@ -62,8 +62,15 @@ type File struct {
 	isOpen, isClosed atomic.Bool
 	// isRetired says that nobody may begin to use the file any more.
 	isRetired atomic.Bool
-	// written counts the changes of the file, and flushed is the count at the last flush that succeeded.
+	// written counts the changes of the file. A change is counted when it is done, also if it failed, so that a flush which runs in the
+	// middle of it does not have it. Flushed is the count at the last flush that succeeded.
 	written, flushed atomic.Uint64
+
+	// flushing is held during a flush.
+	flushing sync.Mutex
+	// failure is the error of the first flush that failed, or nil. The system reports only once that something did not reach the drive, so
+	// a later flush would prove nothing. It is guarded by flushing.
+	failure error
 }
 
 // Create creates a data file without documents. Nothing of it is flushed. If the file follows a damaged one, it is not known what
@@ -84,8 +91,9 @@ func Create(d disk.Disk, folder string, number uint64, follows bool, keys record
 	}
 	created.setIndex(newIndex())
 	created.setFile(file)
+	_, err = file.WriteAt(encoded, 0)
 	created.written.Add(1)
-	if _, err := file.WriteAt(encoded, 0); err != nil {
+	if err != nil {
 		return nil, errors.Join(fmt.Errorf("creating data file: %w", err), created.Close(), d.Remove(created.path))
 	}
 	return created, nil
@@ -267,7 +275,7 @@ func (f *File) Write(r record.Record) (record.Stored, error) {
 
 func (f *File) writeAt(encoded []byte, position int64) error {
 	return f.use(func(file disk.File) error {
-		f.written.Add(1)
+		defer f.written.Add(1)
 		f.isUnsettled = true
 		if _, err := file.WriteAt(encoded, position); err != nil {
 			return fmt.Errorf("writing %s: %w", f.path, err)
@@ -338,7 +346,7 @@ func (f *File) Append(records ...record.Record) error {
 	return nil
 }
 
-// Flush waits until everything that was written before is on the drive.
+// Flush waits until everything that was written before is on the drive. After an error, it always returns the same one.
 func (f *File) Flush() error {
 	if f.written.Load() == f.flushed.Load() {
 		return nil
@@ -347,9 +355,15 @@ func (f *File) Flush() error {
 }
 
 func (f *File) flush(file disk.File) error {
+	f.flushing.Lock()
+	defer f.flushing.Unlock()
 	written := f.written.Load()
+	if f.failure != nil || written == f.flushed.Load() {
+		return f.failure
+	}
 	if err := file.Flush(); err != nil {
-		return fmt.Errorf("flushing %s: %w", f.path, err)
+		f.failure = fmt.Errorf("flushing %s: %w", f.path, err)
+		return f.failure
 	}
 	f.flushed.Store(written)
 	return nil
@@ -425,7 +439,7 @@ func (f *File) Size() (size int64, err error) {
 // Cut removes everything behind the extent of the file.
 func (f *File) Cut() error {
 	return f.use(func(file disk.File) error {
-		f.written.Add(1)
+		defer f.written.Add(1)
 		if err := file.Truncate(f.extent.Length); err != nil {
 			return fmt.Errorf("cutting %s: %w", f.path, err)
 		}

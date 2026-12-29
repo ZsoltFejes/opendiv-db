@@ -250,6 +250,10 @@ func (s *Shelf) waitFor(number uint64) error {
 	defer s.writing.Unlock()
 	if err != nil {
 		s.fail(err)
+	}
+	// Somebody else can have flushed the journal to take back a write. If that failed, the system told only them, and this flush proves
+	// nothing.
+	if s.failure != nil {
 		return s.failure
 	}
 	s.proven = target
