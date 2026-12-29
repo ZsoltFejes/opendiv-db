@@ -205,6 +205,27 @@ func (s *Store) HasNoFile(collection, id string) bool {
 	return err == nil && !info.Mode().IsRegular()
 }
 
+// CheckFree returns nil if there is nothing in the place of a document, and ErrUnreadable if there is anything, also things
+// for which Read returns ErrNotFound: a folder, for example, or a link that leads nowhere. If the folder of the database is
+// missing, it returns another error, because then nobody knows which documents there are.
+func (s *Store) CheckFree(collection, id string) error {
+	path, err := s.documentPath(collection, id)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(s.directory); err != nil {
+		return fmt.Errorf("finding database folder: %w", err)
+	}
+	_, err = os.Lstat(path)
+	switch {
+	case isMissing(err):
+		return nil
+	case err != nil:
+		return describe("finding document", collection+"/"+id, err)
+	}
+	return fmt.Errorf("%w: %s/%s: something else is in the place of its file", ErrUnreadable, collection, id)
+}
+
 // HasNoFolder reports whether something that is not a folder is in the place of a collection.
 func (s *Store) HasNoFolder(collection string) bool {
 	info, err := os.Stat(filepath.Join(s.directory, collection))

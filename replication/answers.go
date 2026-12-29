@@ -17,8 +17,27 @@ var errUnknownSession = errors.New("the main copy was started again")
 // the identity file, so that an empty folder in the place of the database is never taken for a database without documents.
 type session struct {
 	*Server
-	id        string
+	id string
+	// ended is closed when the server ends.
+	ended <-chan struct{}
+	// collected has the changes that are not in the changeLog yet.
+	collected *opendivdb.Changes
 	changeLog *changeLog
+	arrivals  *arrivals
+}
+
+// waitForBackup is the part of WaitForBackup that belongs to one run of the server.
+func (s *session) waitForBackup(ctx context.Context) error {
+	err := s.collected.Drained(ctx)
+	if errors.Is(err, opendivdb.ErrSubscriptionClosed) {
+		return errServerEnded
+	}
+	if err != nil {
+		return fmt.Errorf("the server has not looked at the latest changes yet: %w", err)
+	}
+	number, release := s.changeLog.hold()
+	defer release()
+	return s.arrivals.wait(ctx, s.ended, number)
 }
 
 func (s *session) handler() http.Handler {
@@ -51,11 +70,12 @@ func answerWith[Request, Answer any](s *session, answer func(ctx context.Context
 	})
 }
 
-func (s *session) connect(_ context.Context, request connectRequest) (connectAnswer, error) {
+func (s *session) connect(ctx context.Context, request connectRequest) (connectAnswer, error) {
 	// Check comes first, because it also takes over what another program with the same folder did in the meantime.
 	if err := s.source.Check(); err != nil {
 		return connectAnswer{}, err
 	}
+	s.arrivals.connect(askingBackupOf(ctx))
 	return connectAnswer{
 		Source:  s.source.ID(),
 		Reached: s.source.Reached(request.Position),
@@ -70,6 +90,8 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 	}
 	changed := s.changeLog.changed()
 	changes, more, known := s.changeLog.after(request.After, s.limits.answerDocuments)
+	backup := askingBackupOf(ctx)
+	s.arrivals.ask(backup, request, known)
 	if known && len(changes) == 0 && request.Wait {
 		waited := time.NewTimer(longestWait)
 		defer waited.Stop()
@@ -80,6 +102,7 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 			return changesAnswer{}, ctx.Err()
 		}
 		changes, more, known = s.changeLog.after(request.After, s.limits.answerDocuments)
+		s.arrivals.ask(backup, request, known)
 	}
 	answer := changesAnswer{Known: known, Last: request.After, More: more}
 	if !known {
@@ -121,10 +144,11 @@ func (s *session) changedItems(change opendivdb.Change) []item {
 	return []item{documentItem(document)}
 }
 
-func (s *session) collections(_ context.Context, request collectionsRequest) (collectionsAnswer, error) {
+func (s *session) collections(ctx context.Context, request collectionsRequest) (collectionsAnswer, error) {
 	if request.Session != s.id {
 		return collectionsAnswer{}, errUnknownSession
 	}
+	s.arrivals.compare(askingBackupOf(ctx))
 	collections, err := s.database.Collections()
 	if err != nil {
 		return collectionsAnswer{}, err
@@ -140,6 +164,7 @@ func (s *session) list(ctx context.Context, request listRequest) (listAnswer, er
 	if request.Session != s.id {
 		return listAnswer{}, errUnknownSession
 	}
+	s.arrivals.compare(askingBackupOf(ctx))
 	answer := listAnswer{After: request.After, Through: request.After, End: true}
 	collection := s.database.Collection(request.Collection)
 	// Some disks also find the folder under a similar name, but there is no such collection.

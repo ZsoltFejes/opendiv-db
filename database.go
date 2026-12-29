@@ -1,5 +1,16 @@
 // Package opendivdb stores JSON documents in files, for use inside one Go program. A collection is a folder and a
 // document is one file in it.
+//
+// Open returns a Database, whose collections can be read, changed, queried and subscribed to:
+//
+//	database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
+//	fruits := database.Collection("Fruits")
+//	written, err := fruits.Write("apple", Fruit{Name: "Apple", Count: 3})
+//	documents, err := fruits.Where("Count", ">", 2).OrderBy("Name", opendivdb.Ascending).Documents()
+//
+// If several programs need the same database, one offers it with the package server or is the command opendivdb, and the
+// others use the package client, which has the same methods. The package replication keeps a live backup. Source, Replica,
+// WatchChanges and what else is about copying exist for it, and most programs don't need them.
 package opendivdb
 
 import (

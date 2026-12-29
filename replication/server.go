@@ -35,8 +35,8 @@ type limits struct {
 	listTime          time.Duration
 	answerDocuments   int
 	answerBytes       int
-	// connections are for all backups together. Each is an open file, of which the main program must not run out.
-	connections int64
+	// strangers and backups are how many connections can be open at the same time, see admission.
+	strangers, backups int
 }
 
 // Server lets backups copy a database. The database can be used as usual meanwhile, and its writes never wait for
@@ -48,7 +48,11 @@ type Server struct {
 	advance func() (opendivdb.Position, error)
 	tls     *tls.Config
 	limits  limits
-	running atomic.Bool
+	// refusals are of all runs together.
+	refusals refusals
+	running  atomic.Bool
+	// current is the session while the server runs, and nil otherwise.
+	current atomic.Pointer[session]
 }
 
 // NewServer returns a Server for the database. Backups need the same key, which must have at least 26 characters and should be
@@ -75,7 +79,8 @@ func NewServer(database *opendivdb.Database, key string) (*Server, error) {
 			listTime:          500 * time.Millisecond,
 			answerDocuments:   1000,
 			answerBytes:       8 << 20,
-			connections:       100,
+			strangers:         100,
+			backups:           100,
 		},
 	}, nil
 }
@@ -90,13 +95,43 @@ func (s *Server) ListenAndServe(ctx context.Context, address string) error {
 	if err != nil {
 		return fmt.Errorf("replication server: %w", err)
 	}
-	return s.serve(ctx, listener)
+	return s.Serve(ctx, listener)
+}
+
+var errNotServing = errors.New("the server does not run")
+
+// WaitForBackup waits until a connected backup has stored every change made so far. Call it before the main copy stops for
+// good, while ListenAndServe or Serve still runs, so that the backup can take its place without losing anything.
+//
+// A change was made so far if the Write or Delete had returned before WaitForBackup was called. Others can go on writing: if a
+// document is written again meanwhile, the backup has this version or a later one, or none if it was deleted in between. Other
+// later changes are not waited for.
+//
+// A backup counts only after it has compared all documents once since the server started, and once more if it was too slow for
+// all changes, because only then nothing from before is missing. It counts until its connection is closed. If the network is
+// cut without a sign, the server closes it only after up to two minutes.
+//
+// One backup that has everything is enough, and WaitForBackup does not say which one it is. If there are several, stop all
+// except the one that takes over before. Its Status reports documents that cannot be copied. They do not keep WaitForBackup
+// from returning nil, and changes that another program made are not noticed.
+//
+// It returns an error at once if the server does not run, as soon as the server ends, and at the latest when ctx ends. An error
+// means that nobody confirmed the changes, and says why. The backup can have them nevertheless.
+func (s *Server) WaitForBackup(ctx context.Context) error {
+	err := errNotServing
+	if session := s.current.Load(); session != nil {
+		err = session.waitForBackup(ctx)
+	}
+	if err != nil {
+		return fmt.Errorf("waiting for the backup: %w", err)
+	}
+	return nil
 }
 
 var errRunning = errors.New("replication: this is running already")
 
-// serve closes the listener.
-func (s *Server) serve(ctx context.Context, listener net.Listener) error {
+// Serve does the same as ListenAndServe with a listener, which it closes. The listener must not encrypt anything itself.
+func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	defer listener.Close()
 	if !s.running.CompareAndSwap(false, true) {
 		return errRunning
@@ -104,8 +139,17 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 	defer s.running.Store(false)
 	ctx, cancel := context.WithCancel(ctx)
 
-	session := &session{Server: s, id: rand.Text(), changeLog: newChangeLog(s.limits.rememberedChanges)}
 	changes := s.database.WatchChanges()
+	session := &session{
+		Server:    s,
+		id:        rand.Text(),
+		ended:     ctx.Done(),
+		collected: changes,
+		changeLog: newChangeLog(s.limits.rememberedChanges),
+		arrivals:  newArrivals(),
+	}
+	s.current.Store(session)
+	defer s.current.Store(nil)
 	var started sync.WaitGroup // the goroutine below and all connections
 	started.Go(func() {
 		defer changes.Stop()
@@ -118,22 +162,27 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 		}
 	})
 
-	var open atomic.Int64
+	admission := &admission{
+		ctx:          ctx,
+		maxStrangers: s.limits.strangers,
+		maxBackups:   s.limits.backups,
+		refusals:     &s.refusals,
+		backups:      make(map[net.Conn]struct{}),
+	}
 	web := &http.Server{
 		Handler:           session.handler(),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ConnContext:       session.arrivals.open,
 		ReadHeaderTimeout: longestGreeting,
 		// Strangers can connect as often as they like, and a library does not print.
 		ErrorLog: log.New(io.Discard, "", 0),
 		ConnState: func(connection net.Conn, state http.ConnState) {
-			switch state {
-			case http.StateNew:
+			if state == http.StateNew {
 				started.Add(1)
-				if open.Add(1) > s.limits.connections {
-					connection.Close()
-				}
-			case http.StateClosed:
-				open.Add(-1)
+			}
+			admission.follow(connection, state)
+			if state == http.StateClosed {
+				session.arrivals.close(connection)
 				started.Done()
 			}
 		},
@@ -149,4 +198,11 @@ func (s *Server) serve(ctx context.Context, listener net.Listener) error {
 		return nil
 	}
 	return fmt.Errorf("replication server: %w", err)
+}
+
+// Refused returns how many connections the server has closed or lost since NewServer because the other side did not prove that
+// it has the key, or because there were too many, and the address of the latest one. A connection on which nothing arrived
+// counts only if it was kept open, because it can be a check whether the server is there. A backup with another key counts too.
+func (s *Server) Refused() (count int64, latestAddress string) {
+	return s.refusals.all()
 }

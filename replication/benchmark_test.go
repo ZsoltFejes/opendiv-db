@@ -62,7 +62,7 @@ func followOverPort(b *testing.B, database *opendivdb.Database) *Backup {
 	server := newServer(b, database)
 	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan error, 1)
-	go func() { ended <- server.serve(ctx, listener) }()
+	go func() { ended <- server.Serve(ctx, listener) }()
 	b.Cleanup(func() {
 		cancel()
 		if err := <-ended; err != nil {

@@ -30,6 +30,11 @@ type Changes struct {
 	// deleted has the changes since the last call of Next, with the names as they are and not by their keys, because documents
 	// with similar names can both have changed.
 	deleted map[DocumentName]bool
+	// added counts all changes so far, taken those that a call of Next took, and finished those that were taken before the latest
+	// call of Next began.
+	added, taken, finished uint64
+	// progress is closed and replaced when finished grows.
+	progress chan struct{}
 }
 
 // WatchChanges starts to collect changed documents. Writing never waits for the caller of Next, but the changes need memory
@@ -40,6 +45,7 @@ func (d *Database) WatchChanges() *Changes {
 		changed:    make(chan struct{}, 1),
 		stopped:    make(chan struct{}),
 		deleted:    make(map[DocumentName]bool),
+		progress:   make(chan struct{}),
 	}
 	d.repository.changes.watch(changes)
 	return changes
@@ -49,6 +55,7 @@ func (c *Changes) add(change Change) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	c.deleted[change.DocumentName] = change.Deleted
+	c.added++
 	setFlag(c.changed)
 }
 
@@ -57,7 +64,26 @@ func (c *Changes) take() map[DocumentName]bool {
 	defer c.mutex.Unlock()
 	deleted := c.deleted
 	c.deleted = make(map[DocumentName]bool)
+	c.taken = c.added
 	return deleted
+}
+
+// finish notes that whoever calls Next again has dealt with everything that it returned before.
+func (c *Changes) finish() {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.finished == c.taken {
+		return
+	}
+	c.finished = c.taken
+	close(c.progress)
+	c.progress = make(chan struct{})
+}
+
+func (c *Changes) counted() (added, finished uint64, progress <-chan struct{}) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.added, c.finished, c.progress
 }
 
 // Next waits until there are changes and returns them, each document once and in no particular order.
@@ -67,6 +93,7 @@ func (c *Changes) take() map[DocumentName]bool {
 //
 // Next returns the error of ctx when ctx ends, and ErrSubscriptionClosed after Stop.
 func (c *Changes) Next(ctx context.Context) ([]Change, error) {
+	c.finish()
 	for {
 		if err := c.ended(ctx); err != nil {
 			return nil, err
@@ -115,10 +142,40 @@ func (c *Changes) spelledAsFolders(deleted map[DocumentName]bool) []Change {
 	return changes
 }
 
-// Stop ends collecting and every waiting call of Next. It can be called more than once.
+// Drained waits until Next has returned every change made so far and was called again. If one goroutine calls Next in a loop, it
+// has then dealt with all of them. If several do, others can still be busy with what they got.
+//
+// A change was made so far if the Write or Delete had returned before Drained was called. Drained does not wait for later ones.
+// Any call of Next counts as called again, also one that returns an error.
+//
+// Drained returns the error of ctx when ctx ends before that, and ErrSubscriptionClosed after Stop.
+func (c *Changes) Drained(ctx context.Context) error {
+	// If Stop was called before this, changes can be missing in the count.
+	wanted, finished, progress := c.counted()
+	select {
+	case <-c.stopped:
+		return ErrSubscriptionClosed
+	default:
+	}
+	for finished < wanted {
+		if err := c.ended(ctx); err != nil {
+			return err
+		}
+		select {
+		case <-progress:
+		case <-c.stopped:
+		case <-ctx.Done():
+		}
+		_, finished, progress = c.counted()
+	}
+	return nil
+}
+
+// Stop ends collecting and every waiting call of Next and Drained. It can be called more than once.
 func (c *Changes) Stop() {
 	c.stopOnce.Do(func() {
-		c.repository.changes.unwatch(c)
+		// In the other order, a change in between would be missing without a sign, and Drained could say that nothing is.
 		close(c.stopped)
+		c.repository.changes.unwatch(c)
 	})
 }

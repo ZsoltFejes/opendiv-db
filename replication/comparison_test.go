@@ -13,6 +13,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
 
 // pair is a main copy and a backup that are not connected yet.
@@ -174,7 +175,7 @@ func TestMainCopyStartsAgain(t *testing.T) {
 		if err := stopServer(); err != nil {
 			t.Fatal(err)
 		}
-		both.connection.listen().Close()
+		both.connection.Listen().Close()
 		write(t, both.database, "Fruits", "pear", 1)
 		remove(t, both.database, "Fruits", "apple")
 		time.Sleep(100 * time.Second) // Too short for the next regular comparison.
@@ -219,7 +220,7 @@ func TestPauseAfterLongComparison(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
 		write(t, both.database, "Fruits", "apple", strings.Repeat("x", 30_000))
-		both.connection.changeConnections(func(fast net.Conn) net.Conn { return slow(fast, 200) })
+		both.connection.ChangeConnections(func(fast net.Conn) net.Conn { return testnetwork.Slow(fast, 200) })
 		started := time.Now()
 		both.start(t)
 		for both.backup.Status().UpToDate.IsZero() {
@@ -249,16 +250,16 @@ func TestPauseAfterInterruptedComparison(t *testing.T) {
 		both := newPair(t)
 		both.server.limits.listNames = 5
 		both.fill(t, 80)
-		both.connection.changeConnections(func(ordinary net.Conn) net.Conn {
-			both.connection.changeConnections(func(ordinary net.Conn) net.Conn { return &cutConnection{Conn: ordinary, left: 1} })
-			return &cutConnection{Conn: ordinary, left: 9000}
+		both.connection.ChangeConnections(func(ordinary net.Conn) net.Conn {
+			both.connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return testnetwork.Cut(ordinary, 1) })
+			return testnetwork.Cut(ordinary, 9000)
 		})
 		both.start(t)
 		time.Sleep(time.Hour)
 		if !both.backup.Status().UpToDate.IsZero() {
 			t.Fatal("the comparison was not interrupted")
 		}
-		both.connection.changeConnections(nil)
+		both.connection.ChangeConnections(nil)
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		both.expectEqual(t)
@@ -276,7 +277,7 @@ func TestForgottenNumber(t *testing.T) {
 		write(t, both.database, "Fruits", "apple", 1)
 		both.start(t)
 		both.expectEqual(t)
-		both.connection.interrupt()
+		both.connection.Interrupt()
 		for number := range 11 {
 			write(t, both.database, "Fruits", fmt.Sprint(number), number)
 		}
@@ -311,7 +312,7 @@ func (p *pair) steps(t testing.TB) steps {
 	if err != nil {
 		t.Fatal(err)
 	}
-	follower := &follower{Backup: p.backup, client: newClient(t.Context(), "main.example:7400", config, p.connection.dial)}
+	follower := &follower{Backup: p.backup, client: newClient(t.Context(), "main.example:7400", config, p.connection.Dial)}
 	answer, err := follower.client.connect(t.Context(), opendivdb.Position{})
 	if err != nil {
 		t.Fatal(err)
@@ -629,7 +630,7 @@ func TestStopDuringFirstCopy(t *testing.T) {
 			write(t, both.database, "Fruits", fmt.Sprintf("%02d", number), strings.Repeat("x", 500))
 		}
 		both.connection.start(t, both.server)
-		both.connection.changeConnections(func(fast net.Conn) net.Conn { return slow(fast, 1000) })
+		both.connection.ChangeConnections(func(fast net.Conn) net.Conn { return testnetwork.Slow(fast, 1000) })
 		main, runs, copied := contentsOf(t, both.database), 0, 0
 		for both.backup.Status().UpToDate.IsZero() {
 			stop := run(t, both.backup)
@@ -684,10 +685,10 @@ func TestInterruptedComparison(t *testing.T) {
 			both := newPair(t)
 			both.server.limits.listNames, both.server.limits.answerDocuments = 20, 3
 			both.fill(t, 48)
-			var first *cutConnection
-			both.connection.changeConnections(func(ordinary net.Conn) net.Conn {
+			var first *testnetwork.CutConnection
+			both.connection.ChangeConnections(func(ordinary net.Conn) net.Conn {
 				if first == nil {
-					first = &cutConnection{Conn: ordinary, left: bytes}
+					first = testnetwork.Cut(ordinary, bytes)
 					return first
 				}
 				return ordinary
@@ -696,9 +697,7 @@ func TestInterruptedComparison(t *testing.T) {
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
 			both.expectEqual(t)
-			first.mutex.Lock()
-			defer first.mutex.Unlock()
-			moved = bytes - first.left
+			moved = first.Moved()
 		})
 		return moved
 	}
@@ -722,7 +721,7 @@ func TestComparisonGoesOn(t *testing.T) {
 		both := newPair(t)
 		both.server.limits.listNames, both.server.limits.answerDocuments = 5, 5
 		both.fill(t, 120)
-		both.connection.changeConnections(func(ordinary net.Conn) net.Conn { return &cutConnection{Conn: ordinary, left: 9000} })
+		both.connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return testnetwork.Cut(ordinary, 9000) })
 		both.start(t)
 		started := time.Now()
 		for both.backup.Status().UpToDate.IsZero() {
@@ -732,10 +731,8 @@ func TestComparisonGoesOn(t *testing.T) {
 			}
 		}
 		expectEqualCopies(t, both.database, both.backup)
-		both.connection.mutex.Lock()
-		defer both.connection.mutex.Unlock()
-		if both.connection.dialed < 5 {
-			t.Errorf("%d connections were enough", both.connection.dialed)
+		if both.connection.Dialed() < 5 {
+			t.Errorf("%d connections were enough", both.connection.Dialed())
 		}
 	})
 }

@@ -2,6 +2,7 @@ package replication
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -29,7 +30,7 @@ type dialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 
 // newClient returns a client whose connections are closed when ctx ends.
 func newClient(ctx context.Context, address string, config *tls.Config, dial dialFunc) *client {
-	return &client{address: address, http: &http.Client{Transport: &http.Transport{
+	transport := &http.Transport{
 		TLSClientConfig: config,
 		DialContext: func(dialing context.Context, network, address string) (net.Conn, error) {
 			connection, err := dial(dialing, network, address)
@@ -38,7 +39,10 @@ func newClient(ctx context.Context, address string, config *tls.Config, dial dia
 			}
 			return watch(ctx, connection, longestSilence), nil
 		},
-	}}}
+	}
+	// The main copy never redirects. Following would send the request to somebody else, and maybe without encryption.
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &client{address: address, http: &http.Client{Transport: transport, CheckRedirect: stay}}
 }
 
 func (c *client) connect(ctx context.Context, position opendivdb.Position) (connectAnswer, error) {
@@ -123,5 +127,5 @@ func ask[Answer any](ctx context.Context, client *client, path string, message a
 	if err != nil {
 		return answer, fmt.Errorf("asking the main copy: %w", err)
 	}
-	return answer, errors.New("the main copy reports: " + strings.TrimSpace(string(problem)))
+	return answer, errors.New("the main copy reports: " + cmp.Or(strings.TrimSpace(string(problem)), response.Status))
 }

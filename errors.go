@@ -9,6 +9,8 @@ import (
 var (
 	// ErrNotFound reports that a document does not exist.
 	ErrNotFound = storage.ErrNotFound
+	// ErrChanged reports that a document is not the version any more that WriteIfUnchanged was given.
+	ErrChanged = errors.New("document was changed in the meantime")
 	// ErrInvalidName reports a collection name or document ID that is empty, "." or "..", contains a slash, backslash or
 	// zero byte, is too long for the disk, or is reserved.
 	ErrInvalidName = storage.ErrInvalidName
@@ -17,7 +19,7 @@ var (
 	ErrUnreadable = storage.ErrUnreadable
 	// ErrWrongKey reports that a database has documents and none of them can be read with the given key.
 	ErrWrongKey = errors.New("documents cannot be read with this key")
-	// ErrInvalidFilter reports a filter that cannot be applied to a document or at all.
+	// ErrInvalidFilter reports a filter, order, limit or start of a query that cannot be applied to a document or at all.
 	ErrInvalidFilter = errors.New("invalid filter")
 	// ErrReplica reports that a folder belongs to a replica. Only OpenReplica opens it, until Promote is called.
 	ErrReplica = errors.New("folder belongs to a replica")
@@ -30,6 +32,7 @@ var (
 	// ErrIdentity reports that the identity file of a folder is missing, damaged or from another database. It says which
 	// database the folder belongs to, for example after a volume was disconnected.
 	ErrIdentity = errors.New("folder cannot be identified")
-	// ErrSubscriptionClosed reports that Subscription.Unsubscribe or Changes.Stop was called.
+	// ErrSubscriptionClosed reports that Subscription.Unsubscribe or Changes.Stop was called. In the package client, it
+	// reports every end of a subscription, together with the reason.
 	ErrSubscriptionClosed = errors.New("subscription is closed")
 )

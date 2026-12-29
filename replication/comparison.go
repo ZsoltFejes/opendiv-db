@@ -308,8 +308,9 @@ func (c *comparison) findLoss(ctx context.Context, collection string) (string, e
 }
 
 // keptText tells the owner what to do.
-const keptText = "The backup keeps them. If they were lost, copy the files from the folder of the backup to the main copy. " +
-	"If they were deleted on purpose, stop the backup and delete the folder of the collection there"
+const keptText = "The backup keeps them. If they were lost, stop both programs and copy the files that are missing from the " +
+	"backup to the main copy, without replacing any. If they were deleted on purpose, stop the backup and move the folder of the " +
+	"collection out of it"
 
 // finish forgets that documents were kept in collections where nothing is missing any more: either the main copy has them again,
 // or the owner removed them here. Collections that could not be compared stay as they are.

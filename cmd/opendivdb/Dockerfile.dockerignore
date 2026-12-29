@@ -1,0 +1,11 @@
+# Only what is needed to build the program, and its licenses, are sent, so that no database, key or setting can get into the image or the build cache.
+*
+!go.mod
+!go.sum
+!**/*.go
+!cmd/opendivdb/LICENSES.txt
+**/*_test.go
+test/**
+# Tools keep copies of the source in hidden folders, for example other worktrees.
+**/.*
+**/.*/**

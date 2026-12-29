@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -182,5 +183,145 @@ func TestDeletedUnderOneOfTwoSpellings(t *testing.T) {
 		}
 		expectNames(t, changes, "Fruits/apple")
 		changes.Stop()
+	}
+}
+
+// expectWaiting fails the test if a call that sends its error to ended has returned.
+func expectWaiting(t testing.TB, ended <-chan error, when string) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-ended:
+		t.Fatalf("Drained returned %v %s", err, when)
+	default:
+	}
+}
+
+func expectReturned(t testing.TB, ended <-chan error, want error, when string) {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, want) {
+			t.Errorf("Drained returned %v %s, want %v", err, when, want)
+		}
+	default:
+		t.Errorf("Drained still waits %s", when)
+	}
+}
+
+func drain(ctx context.Context, changes *opendivdb.Changes) <-chan error {
+	ended := make(chan error, 1)
+	go func() { ended <- changes.Drained(ctx) }()
+	return ended
+}
+
+func TestDrained(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := open(t, opendivdb.Config{})
+		fruits := database.Collection("Fruits")
+		write(t, fruits, "before", 1)
+		changes := database.WatchChanges()
+		defer changes.Stop()
+		expectReturned(t, drain(t.Context(), changes), nil, "without a change")
+
+		write(t, fruits, "apple", 1)
+		first, second := drain(t.Context(), changes), drain(t.Context(), changes)
+		expectWaiting(t, first, "before Next was called")
+		expectNames(t, changes, "Fruits/apple")
+		expectWaiting(t, first, "before Next was called again")
+		late := drain(t.Context(), changes)
+		expectWaiting(t, late, "before Next was called again")
+
+		// Changes made after the calls do not matter to them, although Next now returns at once.
+		write(t, fruits, "pear", 1)
+		expectNames(t, changes, "Fruits/pear")
+		for _, ended := range []<-chan error{first, second, late} {
+			expectReturned(t, ended, nil, "after Next was called again")
+		}
+		ended := drain(t.Context(), changes)
+		expectWaiting(t, ended, "before Next was called after the second change")
+		waiting, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go changes.Next(waiting)
+		expectReturned(t, ended, nil, "while Next waits for more")
+		expectReturned(t, drain(t.Context(), changes), nil, "although nothing changed since")
+	})
+}
+
+// Whoever calls Next again has dealt with the changes before, even if there is no time left for more.
+func TestDrainedByNextThatEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := open(t, opendivdb.Config{})
+		changes := database.WatchChanges()
+		defer changes.Stop()
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		write(t, database.Collection("Fruits"), "apple", 1)
+		ended := drain(t.Context(), changes)
+		if _, err := changes.Next(cancelled); !errors.Is(err, context.Canceled) {
+			t.Errorf("Next returned %v, want Canceled", err)
+		}
+		expectWaiting(t, ended, "although Next returned no changes")
+		expectNames(t, changes, "Fruits/apple")
+		if _, err := changes.Next(cancelled); !errors.Is(err, context.Canceled) {
+			t.Errorf("Next returned %v, want Canceled", err)
+		}
+		expectReturned(t, ended, nil, "after Next was called again")
+	})
+}
+
+func TestDrainedEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database := open(t, opendivdb.Config{})
+		changes := database.WatchChanges()
+		write(t, database.Collection("Fruits"), "apple", 1)
+		limited, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		started := time.Now()
+		if err := changes.Drained(limited); !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != time.Minute {
+			t.Errorf("Drained returned %v after %v, want DeadlineExceeded after a minute", err, time.Since(started))
+		}
+		ended := drain(t.Context(), changes)
+		expectWaiting(t, ended, "before Next was called")
+		changes.Stop()
+		expectReturned(t, ended, opendivdb.ErrSubscriptionClosed, "after Stop")
+	})
+}
+
+// After Stop, nobody knows what else changed.
+func TestDrainedAfterStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		changes := open(t, opendivdb.Config{}).WatchChanges()
+		changes.Stop()
+		expectReturned(t, drain(t.Context(), changes), opendivdb.ErrSubscriptionClosed, "after Stop")
+	})
+}
+
+// A change that Stop left out must not look like one that Next has returned.
+func TestDrainedWhileStopping(t *testing.T) {
+	database := open(t, opendivdb.Config{})
+	fruits := database.Collection("Fruits")
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 5000 {
+		// With many at once, a change more often comes in the middle of Stop.
+		var watchers [20]*opendivdb.Changes
+		var stopping sync.WaitGroup
+		for index := range watchers {
+			watchers[index] = database.WatchChanges()
+		}
+		for _, changes := range watchers {
+			stopping.Go(changes.Stop)
+		}
+		if err := fruits.Delete("apple"); err != nil {
+			t.Fatal(err)
+		}
+		for _, changes := range watchers {
+			if err := changes.Drained(ended); err == nil {
+				t.Fatal("Drained returned nil although Next has not returned the change")
+			}
+		}
+		stopping.Wait()
 	}
 }
