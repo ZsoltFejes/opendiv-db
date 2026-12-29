@@ -36,8 +36,8 @@ type member struct {
 	lookedAt     datafile.Extent
 	isUnfinished bool
 
-	// isDamaged is true if the file was found damaged and no other one follows it yet. It is guarded by Shelf.structure.
-	isDamaged bool
+	// noSpace is why no other file took the place of this one although something in it is damaged, or nil. It is guarded by Shelf.structure.
+	noSpace *noSpace
 }
 
 func (m *member) info() journal.FileInfo {
@@ -96,7 +96,7 @@ func (s *Shelf) openMember(info journal.FileInfo) (*member, error) {
 	header := record.Header{Kind: record.DataFile, Number: info.Number}
 	copy(header.Salt[:], info.Salt)
 	extent := datafile.Extent{Length: info.Length, Records: info.Records}
-	file, err := datafile.Open(s.disk, s.folder, header, extent, len(info.Damaged) > 0, s.settings.Keys)
+	file, err := datafile.Open(s.dataDisk(), s.folder, header, extent, len(info.Damaged) > 0, s.settings.Keys)
 	if err != nil {
 		return nil, err
 	}

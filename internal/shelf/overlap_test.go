@@ -2,7 +2,11 @@ package shelf_test
 
 import (
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,8 +135,8 @@ func TestFlushAfterFailedOne(t *testing.T) {
 	}
 }
 
-// The drive refuses a flush that closes a data file. Before the collection knows that, Maintain wants to flush the same file. It must not
-// delete the journal, because only that has the writes.
+// The drive refuses a flush that closes a data file. Before the collection knows that, Maintain wants to flush the same file. It must wait
+// for the first flush, and must not delete the journal, because only that has the writes.
 func TestMaintainDuringFailedFlush(t *testing.T) {
 	for seed := range uint64(10) {
 		d := diskOf(t, seed)
@@ -167,5 +171,131 @@ func TestMaintainDuringFailedFlush(t *testing.T) {
 		if got := state(t, open(t, d, plain()), "confirmed"); got != "1" {
 			t.Fatalf("seed %d: the confirmed document is %s", seed, got)
 		}
+	}
+}
+
+// A write fails and cannot be taken back, so it can count later. Its caller must learn that, also if somebody closes the collection just then.
+func TestUncertainWriteWhileClosing(t *testing.T) {
+	d := newDisk(t)
+	hook := &flushHook{Disk: d}
+	settings := sharing(plain())
+	s := open(t, hook, settings)
+	write(t, s, "apple", "1")
+	other := neighbour(t, hook, settings)
+	write(t, other, "pear", "1")
+	var closing sync.WaitGroup
+	hook.after = func(path string) error {
+		if !strings.HasSuffix(path, ".journal") {
+			return nil
+		}
+		hook.after = nil
+		closing.Go(func() { _ = s.Close() }) // It waits for the write.
+		d.SetFailures(1)
+		// The budget is used up, so the write closes the file of the other collection before it returns.
+		hook.before = func(path string) error {
+			if !strings.HasPrefix(path, folder) {
+				closing.Wait()
+			}
+			return nil
+		}
+		return errTest
+	}
+	if _, err := s.Write("apple", []byte("2")); !errors.Is(err, shelf.ErrUnavailable) {
+		t.Errorf("Write returned %v, want ErrUnavailable", err)
+	}
+}
+
+// Somebody reads a document, which loads the index of its data file. Somebody else writes to that file. Writers of other files must not wait
+// for either of them.
+func TestWritersDoNotWaitForIndex(t *testing.T) {
+	d := newDisk(t)
+	hook := &flushHook{Disk: d}
+	s := open(t, hook, splitting())
+	want := split(t, s, 2)
+	check(t, s.Close())
+	s = open(t, hook, splitting())
+	documents, numbers := inFile(s, want), s.DataFiles()
+	first, second := documents[numbers[0]], documents[numbers[1]]
+	write(t, s, second, "1") // Its index is not what this is about.
+	reading, release := make(chan struct{}), make(chan struct{})
+	var reads atomic.Int32
+	hook.reading = func(path string) {
+		if strings.HasSuffix(path, datafile.Name(numbers[0])) && reads.Add(1) == 2 { // The first one reads the header.
+			close(reading)
+			<-release
+		}
+	}
+	var group sync.WaitGroup
+	group.Go(func() { _, err := s.Read(first); check(t, err) })
+	<-reading
+	group.Go(func() { write(t, s, first, "2") })
+	for number := range 20 {
+		if !isDone(func() { write(t, s, second, fmt.Sprint(number)) }) {
+			t.Error("a write waits until the index of another file is loaded")
+			break
+		}
+		time.Sleep(time.Millisecond) // time for the other writer to get to where it waits
+	}
+	close(release)
+	group.Wait()
+	expectStates(t, s, map[string]string{first: "2"})
+}
+
+// Several users work with two collections that share a budget for next to nothing, and the collections are closed and opened meanwhile.
+func TestCollectionsShareABudget(t *testing.T) {
+	t.Parallel()
+	d := newDisk(t)
+	d.SetMeanwhile(takeTurns(d, 0))
+	budget := shelf.NewBudget(300, 1)
+	settings := splitting()
+	settings.Budget, settings.FlushWrites, settings.Limits.Journal = budget, true, 3000
+	folders := [2]string{folder, "db/Other"}
+	var current [2]atomic.Pointer[shelf.Shelf]
+	for index := range current {
+		s, err := shelf.Open(d, folders[index], settings)
+		check(t, err)
+		split(t, s, 8)
+		current[index].Store(s)
+	}
+	var group sync.WaitGroup
+	var isOver atomic.Bool
+	for user := range 10 {
+		group.Go(func() {
+			random := rand.New(rand.NewPCG(5, uint64(user)))
+			for !isOver.Load() {
+				s, id := current[user%2].Load(), fmt.Sprint(random.IntN(30))
+				var err error
+				switch random.IntN(12) {
+				case 0:
+					err = s.Maintain()
+				case 1:
+					err = s.Scan(func() error { return nil }, func(shelf.Document) error { return nil })
+				case 2, 3, 4, 5:
+					_, err = s.Write(id, []byte("x"))
+				default:
+					_, err = s.Read(id)
+				}
+				if err != nil && !errors.Is(err, shelf.ErrClosed) && !errors.Is(err, shelf.ErrNotFound) {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	for opened := range 20 {
+		one := &current[opened%2]
+		check(t, one.Load().Close())
+		s, err := shelf.Open(d, folders[opened%2], settings)
+		check(t, err)
+		one.Store(s)
+		time.Sleep(5 * time.Millisecond)
+	}
+	isOver.Store(true)
+	group.Wait()
+	for index := range current {
+		check(t, current[index].Load().Close())
+	}
+	if known := budget.Files(); known != 0 {
+		t.Errorf("after closing everything, the budget knows %d files", known)
 	}
 }

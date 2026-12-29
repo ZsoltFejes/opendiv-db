@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"path/filepath"
 	"syscall"
@@ -33,7 +32,8 @@ type Content struct {
 }
 
 // Read reads a journal as far as possible. It returns record.ErrDamaged if there is no usable header, and record.ErrWrongKey or
-// record.ErrNewerVersion if this program must not use the file.
+// record.ErrNewerVersion if this program must not use the file. That there is no such file is another error, because the caller found it in
+// the folder. It says nothing about the content if somebody moves the folder away for a moment.
 func Read(d disk.Disk, folder string, number uint64, keys record.Keys) (Content, error) {
 	return ReadPart(d, folder, number, math.MaxInt64, keys)
 }
@@ -72,7 +72,7 @@ func read(d disk.Disk, path string, number uint64, size int64, keys record.Keys)
 func readFile(d disk.Disk, path string, size int64) (stored []byte, complete bool, err error) {
 	file, err := d.Open(path)
 	// Other errors, for example because the program has too many open files, say nothing about the content.
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.EIO) {
+	if errors.Is(err, syscall.EIO) {
 		return nil, false, fmt.Errorf("%w: %w", record.ErrDamaged, err)
 	}
 	if err != nil {

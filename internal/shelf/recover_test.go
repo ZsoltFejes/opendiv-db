@@ -999,3 +999,36 @@ func TestLongestStateCounts(t *testing.T) {
 		}
 	}
 }
+
+// Creating a collection ended early several times in a row, and the power failed, so the journals are empty. No document can be there yet. If
+// the next program is interrupted too while it removes them, the one after it must still be able to create the collection.
+func TestCreationInterruptedAgain(t *testing.T) {
+	for operations := range 12 {
+		for seed := range uint64(200) {
+			d := diskOf(t, seed)
+			check(t, open(t, d, plain()).Close())
+			for _, path := range files(t, d, journal.Suffix) {
+				check(t, d.Remove(path))
+			}
+			check(t, d.FlushFolder(folder))
+			first := d.Content(folder + "/" + datafile.Name(1))
+			d.SetContent(folder+"/"+datafile.Name(1), first[:record.HeaderSize])
+			for _, number := range []uint64{2, 4, 6} {
+				d.SetContent(folder+"/"+journal.Name(number), []byte{})
+			}
+			d.StopAfter(operations)
+			_, _ = shelf.Open(d, folder, plain())
+			if seed%2 == 0 {
+				d.FailPower()
+			} else {
+				d.Restart()
+			}
+			before := files(t, d, "")
+			s, err := shelf.Open(d, folder, plain())
+			if err != nil {
+				t.Fatalf("after %d operations, with the files %v: %v", operations, before, err)
+			}
+			check(t, s.Close())
+		}
+	}
+}

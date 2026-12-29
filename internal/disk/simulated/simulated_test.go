@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -285,6 +286,35 @@ func TestDamage(t *testing.T) {
 	}
 }
 
+// A drive does not write to a bad sector, and a file that was cut gets other ones when it grows again.
+func TestWritingReplacesBadSector(t *testing.T) {
+	for name, test := range map[string]struct {
+		change   func(file disk.File) error
+		from, to int64 // is what cannot be read
+	}{
+		"nothing":             {func(disk.File) error { return nil }, 10, 20},
+		"write before":        {func(file disk.File) error { _, err := file.WriteAt(make([]byte, 10), 0); return err }, 10, 20},
+		"write everything":    {func(file disk.File) error { _, err := file.WriteAt(make([]byte, 30), 0); return err }, 0, 0},
+		"write the beginning": {func(file disk.File) error { _, err := file.WriteAt(make([]byte, 5), 10); return err }, 15, 20},
+		"write the end":       {func(file disk.File) error { _, err := file.WriteAt(make([]byte, 5), 15); return err }, 10, 15},
+		"cut before":          {func(file disk.File) error { return file.Truncate(10) }, 0, 0},
+		"cut in the middle":   {func(file disk.File) error { return file.Truncate(12) }, 10, 12},
+		"cut behind":          {func(file disk.File) error { return file.Truncate(20) }, 10, 20},
+	} {
+		d := newDisk(t, 1)
+		file := create(t, d, "db/file", strings.Repeat("x", 30))
+		d.FailReads("db/file", 10, 20)
+		check(t, test.change(file))
+		check(t, file.Truncate(30)) // It grows again.
+		for place := range int64(30) {
+			_, err := file.ReadAt(make([]byte, 1), place)
+			if isBad := place >= test.from && place < test.to; isBad != errors.Is(err, syscall.EIO) {
+				t.Errorf("%s: reading byte %d returned %v, and it should fail: %t", name, place, err, isBad)
+			}
+		}
+	}
+}
+
 // Both disks go on from the same state, with everything that is not flushed, and know nothing of each other.
 func TestCloneIsIndependent(t *testing.T) {
 	d := newDisk(t, 1)
@@ -402,5 +432,46 @@ func TestFailedFlushDuringFlush(t *testing.T) {
 	}
 	if lost == 0 {
 		t.Error("the content was never lost")
+	}
+}
+
+// A file that is away is there again the next time.
+func TestFilesThatAreAway(t *testing.T) {
+	d := newDisk(t, 1)
+	d.SetContent("file", []byte("content"))
+	d.SetAway(1)
+	if _, err := d.Open("file"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Open returned %v, want ErrNotExist", err)
+	}
+	if err := d.Remove("file"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Remove returned %v, want ErrNotExist", err)
+	}
+	if entries, err := d.Entries(""); err != nil || !slices.ContainsFunc(entries, func(entry disk.Entry) bool { return entry.Name == "file" }) {
+		t.Errorf("the folder has the files %v, %v, want the file that is away too", entries, err)
+	}
+	d.SetAway(0)
+	file, err := d.Open("file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(file.Close(), d.Remove("file")); err != nil {
+		t.Error(err)
+	}
+}
+
+// Nothing is left of a bad sector that was written as a whole, also if somebody reads across its place.
+func TestWrittenBadSectorIsGone(t *testing.T) {
+	d := newDisk(t, 1)
+	d.SetContent("file", make([]byte, 400))
+	d.FailReads("file", 100, 200)
+	file, err := d.Open("file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt(make([]byte, 300), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.ReadAt(make([]byte, 400), 0); err != nil {
+		t.Errorf("reading everything returned %v", err)
 	}
 }

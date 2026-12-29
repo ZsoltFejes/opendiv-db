@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -118,12 +120,20 @@ func Open(d disk.Disk, folder string, settings Settings) (*Shelf, error) {
 		settings.Budget = NewBudget(0, 0)
 	}
 	s := &Shelf{disk: d, folder: folder, settings: settings}
+	isFinished := false
+	defer func() {
+		if !isFinished { // After a panic, somebody can try again.
+			_ = s.release()
+		}
+	}()
 	if err := s.open(); err != nil {
+		isFinished = true
 		return nil, errors.Join(fmt.Errorf("%w: %w", ErrUnavailable, err), s.release())
 	}
 	for _, one := range s.members.Load().sorted {
 		s.settings.Budget.update(s, one.file) // New files have an index.
 	}
+	isFinished = true
 	return s, nil
 }
 
@@ -131,7 +141,8 @@ func (s *Shelf) open() error {
 	var err error
 	s.lock, err = s.disk.Lock(s.lockPath())
 	if errors.Is(err, fs.ErrNotExist) {
-		if err := s.disk.CreateFolder(s.folder); err != nil {
+		// Another program can create the same collection now. The lock decides which of them gets it.
+		if err := s.disk.CreateFolder(s.folder); err != nil && !errors.Is(err, fs.ErrExist) {
 			return fmt.Errorf("creating folder: %w", err)
 		}
 		s.lock, err = s.disk.Lock(s.lockPath())
@@ -173,21 +184,36 @@ func (s *Shelf) findFiles() (foundFiles, error) {
 		if err != nil {
 			continue
 		}
-		// The numbers of files that were set aside are not used again either.
-		s.highest = max(s.highest, number)
 		switch entry.Name {
 		case journal.Name(number):
 			found.journals = append(found.journals, number)
 		case datafile.Name(number):
 			found.data = append(found.data, number)
+		case datafile.Name(number) + damagedSuffix: // Its number is not used again either.
+		default:
+			continue // It belongs to somebody else.
 		}
+		s.highest = max(s.highest, number)
 	}
 	return found, nil
 }
 
-func (s *Shelf) newNumber() uint64 {
+// isInFolder reports whether a file is in the folder. That a file cannot be found when it is opened proves less, because the folder can have
+// been away just then, and that is an error here.
+func (s *Shelf) isInFolder(name string) (bool, error) {
+	entries, err := s.disk.Entries(s.folder)
+	if err != nil {
+		return false, fmt.Errorf("listing files: %w", err)
+	}
+	return slices.ContainsFunc(entries, func(entry disk.Entry) bool { return entry.Name == name }), nil
+}
+
+func (s *Shelf) newNumber() (uint64, error) {
+	if s.highest == math.MaxUint64 {
+		return 0, errors.New("there is no number left for another file")
+	}
 	s.highest++
-	return s.highest
+	return s.highest, nil
 }
 
 // create makes the files of a new collection. Nothing can be confirmed before all of them and their names are on the drive.
@@ -203,7 +229,11 @@ func (s *Shelf) create() error {
 		return err
 	}
 	s.next = 1
-	if s.journal, err = s.createJournal(s.newNumber(), journal.Start{First: s.next, Files: s.list()}, nil); err != nil {
+	number, err := s.newNumber()
+	if err != nil {
+		return err
+	}
+	if s.journal, err = s.createJournal(number, journal.Start{First: s.next, Files: s.list()}, nil); err != nil {
 		return err
 	}
 	return s.flushFolders()
@@ -289,20 +319,21 @@ func (s *Shelf) openEnded(found foundFiles, journals []journal.Content) (isOpen 
 }
 
 // Close flushes everything, so that opening the collection again needs no recovery, and ends its use. It waits for calls that are
-// running, and all later ones return ErrClosed. The files are closed even if it returns an error.
-func (s *Shelf) Close() error {
+// running, and all later ones return ErrClosed. The files are closed even if it returns an error or ends with a panic.
+func (s *Shelf) Close() (err error) {
 	s.structure.Lock()
 	defer s.structure.Unlock()
 	if s.isClosed() {
 		return nil
 	}
+	defer func() { err = errors.Join(err, s.release()) }()
 	// The next program reads the whole journal, so a short one is left for it.
 	hasChanges := func() bool { return !s.isEnded && (s.earlier != 0 || s.changes > 0) }
-	err := s.renewJournal(hasChanges)
+	err = s.renewJournal(hasChanges)
 	if !errors.Is(err, ErrUnavailable) {
 		err = errors.Join(err, s.end())
 	}
-	return errors.Join(err, s.release())
+	return err
 }
 
 // end writes that everything was flushed, as the last record of the journal. If the earlier journal is still there, the next program recovers

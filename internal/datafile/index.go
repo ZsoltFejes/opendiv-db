@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
+	"syscall"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
@@ -110,47 +112,105 @@ func (f *File) Drop() {
 }
 
 // Load reads the index if it is not in memory. It returns record.ErrDamaged if something in the file is not what was written,
-// except for the data of documents, which it does not look at.
+// except for the data of documents, which it does not look at. Writing goes on meanwhile.
 func (f *File) Load() error {
-	f.content.Lock()
-	defer f.content.Unlock()
-	if f.index != nil {
+	f.loading.Lock()
+	defer f.loading.Unlock()
+	extent, isLoaded := f.beginLoading()
+	if isLoaded {
 		return nil
 	}
-	loaded := newIndex()
+	var loaded *index // It stays nil if reading does not end as it should.
+	defer func() { f.endLoading(loaded) }()
+	found := newIndex()
 	if err := f.use(func(file disk.File) error {
-		return f.readHeads(file, f.extent, func(stored record.Stored) { loaded.add(stored, f.follows) })
+		return f.readHeads(&window{file: file, end: extent.Length}, extent, func(stored record.Stored) error {
+			found.add(stored, f.follows)
+			return nil
+		})
 	}); err != nil {
 		return err
 	}
-	f.setIndex(loaded)
+	loaded = found
 	return nil
+}
+
+// beginLoading returns how far the file must be read, because all later records are noted. It is called with loading held.
+func (f *File) beginLoading() (extent Extent, isLoaded bool) {
+	f.content.Lock()
+	defer f.content.Unlock()
+	if f.index != nil {
+		return Extent{}, true
+	}
+	f.isLoading = true
+	return f.extent, false
+}
+
+// endLoading adds the later records to an index and uses it, unless it is nil. Records are only taken back before they are committed, so all
+// of them count. It is called with loading held.
+func (f *File) endLoading(loaded *index) {
+	f.content.Lock()
+	defer f.content.Unlock()
+	if loaded != nil {
+		for _, one := range f.added {
+			loaded.add(one, f.follows)
+		}
+		f.setIndex(loaded)
+	}
+	f.isLoading, f.added = false, nil
 }
 
 // Verify reads the file as Load does, also if the index is in memory, and returns the same errors. It keeps nothing. Writing goes on
 // meanwhile. The file is opened once more for that, because the open one can have been deleted, and nobody would find it later.
-func (f *File) Verify() error {
+//
+// Of the writes behind a number, it reads the content too, and returns those whose content is damaged, without it.
+func (f *File) Verify(after uint64) (damaged []record.Record, err error) {
 	extent := f.Extent()
 	file, err := f.disk.Open(f.path)
 	if err != nil {
-		return describe(f.path, err)
+		return nil, describe(f.path, err)
 	}
+	content := &window{file: file, end: extent.Length}
 	if err = f.examine(file); err == nil {
-		err = f.readHeads(file, extent, func(record.Stored) {})
+		err = f.readHeads(content, extent, func(stored record.Stored) error {
+			if stored.Number <= after {
+				return nil
+			}
+			err := f.verifyBody(content, stored)
+			if errors.Is(err, record.ErrBodyDamaged) {
+				damaged = append(damaged, stored.Record)
+				return nil
+			}
+			return err
+		})
 	}
-	return errors.Join(err, file.Close())
+	if err = errors.Join(err, file.Close()); err != nil {
+		return nil, err
+	}
+	return damaged, nil
 }
 
-// readHeads calls visit with all records up to an extent, without their bodies.
-func (f *File) readHeads(file disk.File, extent Extent, visit func(stored record.Stored)) error {
+// verifyBody returns record.ErrBodyDamaged if the content of a document is not what was written.
+func (f *File) verifyBody(content *window, stored record.Stored) error {
+	encoded, err := content.at(stored.Position, stored.Length)
+	if err != nil {
+		return describe(f.path, err)
+	}
+	_, err = f.codec.Decode(encoded[:stored.Length], stored.Position)
+	return err
+}
+
+// readHeads calls visit with all records up to an extent, without their bodies, and ends with its first error.
+func (f *File) readHeads(content *window, extent Extent, visit func(stored record.Stored) error) error {
 	records := 0
-	content := &window{file: file, end: extent.Length}
 	for position := int64(record.HeaderSize); position < extent.Length; records++ {
 		stored, err := f.readHead(content, position)
 		if err != nil {
 			return err
 		}
-		visit(stored)
+		if err := visit(stored); err != nil {
+			return err
+		}
 		position += stored.Length
 	}
 	if records != extent.Records {
@@ -184,21 +244,37 @@ type window struct {
 	start   int64
 }
 
-// at returns the file from position on, with at least needed bytes unless the file ends before.
+// at returns the file from position on, with at least needed bytes unless the file ends before. Where the drive cannot read a part, there are
+// zeros, which are never a right record.
 func (w *window) at(position, needed int64) ([]byte, error) {
 	needed = min(needed, w.end-position)
 	if position < w.start || position+needed > w.start+int64(len(w.content)) {
-		size := min(max(needed, bufferSize), w.end-position)
-		if int64(cap(w.content)) < size {
-			w.content = make([]byte, size)
-		}
-		w.content, w.start = w.content[:size], position
-		if count, err := w.file.ReadAt(w.content, position); int64(count) < size {
+		if err := w.read(position, min(max(needed, bufferSize), w.end-position)); err != nil {
 			w.content = nil
 			return nil, err
 		}
 	}
 	return w.content[position-w.start:], nil
+}
+
+func (w *window) read(position, size int64) error {
+	if int64(cap(w.content)) < size {
+		w.content = make([]byte, size)
+	}
+	w.content, w.start = w.content[:size], position
+	count, err := w.file.ReadAt(w.content, position)
+	if errors.Is(err, syscall.EIO) {
+		if w.content, _, err = disk.ReadAround(w.file, position, size); err != nil {
+			return err
+		}
+		if count = len(w.content); int64(count) < size {
+			err = io.EOF
+		}
+	}
+	if int64(count) < size {
+		return err
+	}
+	return nil
 }
 
 // withIndex loads the index if necessary and calls use while content is held for reading.
@@ -244,10 +320,11 @@ func (f *File) Read(id string) (record.Stored, State, error) {
 	if err := f.withIndex(func(index *index) { place, state = f.find(index, id) }); err != nil || state != Exists {
 		return record.Stored{}, state, err
 	}
-	content := make([]byte, place.length)
+	var content []byte
 	var readErr error
 	if err := f.use(func(file disk.File) error {
-		if count, err := file.ReadAt(content, place.position); count < len(content) {
+		var err error
+		if content, _, err = disk.ReadAround(file, place.position, int64(place.length)); err != nil {
 			readErr = describe(f.path, err)
 		}
 		return nil

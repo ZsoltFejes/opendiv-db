@@ -226,9 +226,10 @@ func (f failingDisk) Open(path string) (disk.File, error) {
 	return nil, &fs.PathError{Op: "open", Path: path, Err: f.reason}
 }
 
-// Only some reasons for not opening a journal say that its content is gone.
+// Only one reason for not opening a journal says that its content is gone. The caller found the journal in the folder, so if it does not exist,
+// it can be there again in a moment.
 func TestJournalThatCannotBeOpened(t *testing.T) {
-	for reason, isDamage := range map[error]bool{fs.ErrNotExist: true, syscall.EIO: true, syscall.EMFILE: false, fs.ErrPermission: false} {
+	for reason, isDamage := range map[error]bool{fs.ErrNotExist: false, syscall.EIO: true, syscall.EMFILE: false, fs.ErrPermission: false} {
 		_, err := journal.Read(failingDisk{reason: reason}, "db", 3, newKeys(t))
 		if !errors.Is(err, reason) || errors.Is(err, record.ErrDamaged) != isDamage {
 			t.Errorf("after %v, Read returned %v, want that it is damage: %t", reason, err, isDamage)

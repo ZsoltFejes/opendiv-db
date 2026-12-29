@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
@@ -24,8 +25,11 @@ type successor struct {
 
 // createMember creates a data file, flushes it, but not its name, and reads it. It is called with structure held.
 func (s *Shelf) createMember(wanted successor) (*member, error) {
-	number := s.newNumber()
-	file, err := datafile.Create(s.disk, s.folder, number, len(wanted.damaged) > 0, s.settings.Keys)
+	number, err := s.newNumber()
+	if err != nil {
+		return nil, err
+	}
+	file, err := datafile.Create(s.dataDisk(), s.folder, number, len(wanted.damaged) > 0, s.settings.Keys)
 	if err != nil {
 		return nil, err
 	}
@@ -34,9 +38,10 @@ func (s *Shelf) createMember(wanted successor) (*member, error) {
 		err = file.Flush()
 	}
 	if err == nil {
-		if err = file.Verify(); isFileDamage(err) {
+		var unreadable []record.Record
+		if unreadable, err = file.Verify(0); isFileDamage(err) || len(unreadable) > 0 {
 			// The type of this error would say that the file is damaged whose place the new one takes.
-			err = fmt.Errorf("reading a new data file: %v", err)
+			err = fmt.Errorf("reading a new data file: %d documents are damaged, %v", len(unreadable), err)
 		}
 	}
 	if err != nil {
@@ -58,8 +63,10 @@ func (s *Shelf) removeMembers(unused []*member) error {
 // journalNumber returns the number for a new journal of a collection that exists already. The number before it stays unused, because only
 // the journal that is created together with the collection follows its data file. So an empty collection cannot be mixed up with one that
 // lost its documents.
-func (s *Shelf) journalNumber() uint64 {
-	s.newNumber()
+func (s *Shelf) journalNumber() (uint64, error) {
+	if _, err := s.newNumber(); err != nil {
+		return 0, err
+	}
 	return s.newNumber()
 }
 
@@ -84,6 +91,27 @@ func (s *Shelf) createJournal(number uint64, start journal.Start, records []reco
 	return created, nil
 }
 
+// dataDisk is the disk for the data files.
+func (s *Shelf) dataDisk() disk.Disk { return guardedDisk{Disk: s.disk, check: s.checkFolder} }
+
+// guardedDisk opens files only while the folder of the collection is in its place. A data file can be closed and opened many times while the
+// collection is in use, and another program can have put a copy of the folder there meanwhile, with files of the same names.
+type guardedDisk struct {
+	disk.Disk
+	check func() error
+}
+
+func (g guardedDisk) Open(path string) (disk.File, error) {
+	file, err := g.Disk.Open(path)
+	if checkErr := g.check(); checkErr != nil {
+		if err == nil {
+			_ = file.Close() // Nothing was written.
+		}
+		return nil, checkErr // A file that is missing in another folder says nothing about this collection.
+	}
+	return file, err
+}
+
 // removeFiles removes files of a kind, and does not flush that. Those that are gone already are no error.
 func (s *Shelf) removeFiles(name func(number uint64) string, numbers []uint64) error {
 	for _, number := range numbers {
@@ -91,7 +119,14 @@ func (s *Shelf) removeFiles(name func(number uint64) string, numbers []uint64) e
 		if err := s.checkFolder(); err != nil {
 			return err
 		}
-		if err := s.disk.Remove(filepath.Join(s.folder, name(number))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		err := s.disk.Remove(filepath.Join(s.folder, name(number)))
+		if errors.Is(err, fs.ErrNotExist) {
+			if isThere, listErr := s.isInFolder(name(number)); listErr != nil || isThere {
+				return fmt.Errorf("removing file: %w", errors.Join(err, listErr))
+			}
+			continue
+		}
+		if err != nil {
 			return fmt.Errorf("removing file: %w", err)
 		}
 	}
@@ -186,25 +221,26 @@ func sortOut(found []uint64, inUse []journal.FileInfo, records []record.Record) 
 func (s *Shelf) exchange(old *member, created []*member) (isRemovable bool, err error) {
 	s.flushing.Lock()
 	defer s.flushing.Unlock()
-	s.writing.Lock()
-	defer s.writing.Unlock()
-	if err := s.refusal(); err != nil {
-		return true, err
-	}
-	replacement := journal.Replacement{Old: old.file.Header().Number}
-	for _, one := range created {
-		// Nobody writes to this part meanwhile, so the files have all of its writes.
-		one.last, one.read = s.next-1, s.next-1
-		replacement.New = append(replacement.New, one.info())
-	}
-	if err := s.log(journal.ReplacementRecord(s.next, replacement)); err != nil {
-		return s.failure == nil, err
-	}
-	if err := s.flushAll(); err != nil {
-		return false, err
-	}
-	s.use(old, created)
-	return false, nil
+	isRemovable = true
+	err = s.exclusively(func() error {
+		replacement := journal.Replacement{Old: old.file.Header().Number}
+		for _, one := range created {
+			// Nobody writes to this part meanwhile, so the files have all of its writes.
+			one.last, one.read = s.next-1, s.next-1
+			replacement.New = append(replacement.New, one.info())
+		}
+		if err := s.log(journal.ReplacementRecord(s.next, replacement)); err != nil {
+			isRemovable = s.failure == nil
+			return err
+		}
+		isRemovable = false
+		if err := s.flushAll(); err != nil {
+			return err
+		}
+		s.use(old, created)
+		return nil
+	})
+	return isRemovable, err
 }
 
 func closeMembers(files []*member) error {

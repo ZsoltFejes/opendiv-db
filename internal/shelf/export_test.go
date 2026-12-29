@@ -1,9 +1,9 @@
 package shelf
 
 import (
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"slices"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
@@ -171,4 +171,9 @@ func LastReached(journals ...journal.Content) (uint64, error) {
 	}
 	reached, _ := known.latest()
 	return reached.last, nil
+}
+
+// SavedWrite returns the write that a damaged record had, if the journals have only one write, which is not known to be the last one.
+func SavedWrite(saved, damaged record.Record) (record.Record, bool) {
+	return (&savedWrites{all: map[uint64]record.Record{saved.Number: saved}}).of(damaged)
 }

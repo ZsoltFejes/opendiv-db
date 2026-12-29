@@ -68,8 +68,8 @@ func countHandle(file *datafile.File) int64 {
 	return 0
 }
 
-// update must be called after each use of a data file. It can write to other files, so the caller must
-// not hold writing or flushing of any collection.
+// update must be called after each use of a data file. It can write to other files, so the caller must not hold writing or flushing of any
+// collection.
 func (b *Budget) update(owner *Shelf, used *datafile.File) {
 	b.memory.update(owner, used)
 	b.handles.update(owner, used)
@@ -81,8 +81,8 @@ func (b *Budget) forget(closed *datafile.File) {
 	b.handles.forget(closed)
 }
 
-// share is what the files use of one thing. It never waits for a file while it holds its lock, and it never waits for somebody who uses
-// one.
+// share is what the files use of one thing. It never waits for a file while it holds its lock. It does not wait for somebody who uses a file
+// either, except for a flush of the file.
 type share struct {
 	limit int64
 	// weigh returns how much a file uses just now, without waiting.
@@ -116,7 +116,8 @@ func (s *share) update(owner *Shelf, used *datafile.File) {
 	}
 	// Somebody needs these files, and calls update later. Whoever did that already is not counted.
 	var busy map[*datafile.File]uint64
-	for s.used > s.limit {
+	// Others can go on using files as fast as this call gives them up. They give up something on their own then, so this one can end.
+	for rounds := len(s.entries); s.used > s.limit && rounds > 0; rounds-- {
 		oldest := s.oldest(used, busy)
 		if oldest == nil {
 			return

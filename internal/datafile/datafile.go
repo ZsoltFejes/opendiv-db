@@ -47,15 +47,26 @@ type File struct {
 	// isUnsettled says that something can be behind the extent, because a write was neither committed nor discarded.
 	isUnsettled bool
 
-	// content guards what is known about the file. Nobody holds it while the drive works, except to load the index.
+	// loading is held by the one who loads the index. The others wait for that only if they need the index too.
+	loading sync.Mutex
+	// content guards what is known about the file. Nobody holds it while the drive works.
 	content sync.RWMutex
-	extent  Extent
 	follows bool
 	index   *index // nil if it is not loaded
-	// length and memory repeat the length of the extent and the memory of the index for those who must not wait for the lock.
-	length, memory atomic.Int64
+	// isLoading is true while the index is loaded. Then added has the records that were committed since that began, without their bodies.
+	isLoading bool
+	added     []record.Stored
+	// memory repeats the memory of the index for those who must not wait for the lock.
+	memory atomic.Int64
+	// extent changes only with content held too. It has another lock for those who must not wait, which is only held for a moment.
+	extent     Extent
+	extentLock sync.Mutex
 
-	// handle guards file and is held for reading while somebody uses it.
+	// opening is held by the one who opens the file. The others wait for that, but not for those who use the file then.
+	opening sync.Mutex
+	// closing is held by the one who tries to close a file that is retired.
+	closing sync.Mutex
+	// handle guards file and is held for reading while somebody uses it. Whoever gives it back closes a file that is retired.
 	handle sync.RWMutex
 	file   disk.File // nil if it is not open
 	// isOpen and isClosed can be read without the lock. A file that is closed for good is never opened again.
@@ -107,9 +118,7 @@ func Open(d disk.Disk, folder string, header record.Header, extent Extent, follo
 		return nil, err
 	}
 	path := filepath.Join(folder, Name(header.Number))
-	opened := &File{disk: d, path: path, header: header, keys: keys, codec: codec, extent: extent, follows: follows}
-	opened.length.Store(extent.Length)
-	return opened, nil
+	return &File{disk: d, path: path, header: header, keys: keys, codec: codec, extent: extent, follows: follows}, nil
 }
 
 // ReadHeader reads the header of a data file that is in no list. It returns record.ErrDamaged if there is none, and
@@ -137,19 +146,11 @@ func ReadHeader(d disk.Disk, folder string, number uint64, keys record.Keys) (re
 // Header returns the header of the file.
 func (f *File) Header() record.Header { return f.header }
 
-// Extent returns how far the file goes, with everything that was committed.
+// Extent returns how far the file goes, with everything that was committed. It waits for nobody.
 func (f *File) Extent() Extent {
-	f.content.RLock()
-	defer f.content.RUnlock()
+	f.extentLock.Lock()
+	defer f.extentLock.Unlock()
 	return f.extent
-}
-
-// StopFollowing records that the file has everything that is known about its documents.
-func (f *File) StopFollowing() {
-	f.content.Lock()
-	defer f.content.Unlock()
-	f.follows = false
-	f.setIndex(nil)
 }
 
 // setIndex is called with content held.
@@ -183,7 +184,7 @@ func (f *File) use(do func(file disk.File) error) error {
 			defer f.leave()
 			return do(f.file)
 		}
-		f.handle.RUnlock()
+		f.leave()
 		if err := f.open(); err != nil {
 			return err
 		}
@@ -193,18 +194,21 @@ func (f *File) use(do func(file disk.File) error) error {
 // leave ends one use of the open file. The last one closes a file that is retired.
 func (f *File) leave() {
 	f.handle.RUnlock()
+	f.closeRetired()
+}
+
+// closeRetired is called by whoever gave back handle, because Retire does not wait for them.
+func (f *File) closeRetired() {
 	if f.isRetired.Load() {
-		_ = f.tryClose() // The user got what it needed.
+		_ = f.tryClose() // Everybody got what they needed.
 	}
 }
 
+// open opens the file unless it is open. Afterwards, somebody else can have closed it again.
 func (f *File) open() error {
-	f.handle.Lock()
-	defer f.handle.Unlock()
-	if f.isClosed.Load() {
-		return f.closedError()
-	}
-	if f.file != nil {
+	f.opening.Lock()
+	defer f.opening.Unlock()
+	if f.isOpen.Load() {
 		return nil
 	}
 	opened, err := f.disk.Open(f.path)
@@ -217,6 +221,12 @@ func (f *File) open() error {
 	if err := f.examine(opened); err != nil {
 		return errors.Join(err, opened.Close())
 	}
+	// Nobody uses a file that is not open, so this waits only for a moment.
+	f.handle.Lock()
+	defer f.handle.Unlock()
+	if f.isClosed.Load() {
+		return errors.Join(f.closedError(), opened.Close())
+	}
 	f.setFile(opened)
 	return nil
 }
@@ -225,11 +235,12 @@ func (f *File) open() error {
 // a file that got shorter would leave a gap, and documents would be missing in another file. If only the header is damaged, nothing else
 // is lost, because its content is known.
 func (f *File) examine(opened disk.File) error {
+	length := f.Extent().Length // Others can write meanwhile, so the size must be the newer of the two.
 	size, err := opened.Size()
 	if err != nil {
 		return describe(f.path, err)
 	}
-	if length := f.length.Load(); size < length {
+	if size < length {
 		return fmt.Errorf("%w: %s has %d bytes and not %d", record.ErrDamaged, f.path, size, length)
 	}
 	content, _, err := disk.ReadAround(opened, 0, record.HeaderSize)
@@ -284,22 +295,28 @@ func (f *File) writeAt(encoded []byte, position int64) error {
 	})
 }
 
-// Commit makes a written record a part of the file.
-func (f *File) Commit(written record.Stored) {
+// Commit makes written records a part of the file.
+func (f *File) Commit(written ...record.Stored) {
 	f.content.Lock()
 	defer f.content.Unlock()
-	f.add(written)
+	for _, one := range written {
+		f.add(one)
+	}
 }
 
 // add is called with content held.
 func (f *File) add(written record.Stored) {
 	f.isUnsettled = false
+	f.extentLock.Lock()
 	f.extent.Length += written.Length
 	f.extent.Records++
-	f.length.Store(f.extent.Length)
+	f.extentLock.Unlock()
 	if f.index != nil {
 		f.index.add(written, f.follows)
 		f.memory.Store(f.index.memory)
+	} else if f.isLoading {
+		written.Body = nil
+		f.added = append(f.added, written)
 	}
 }
 
@@ -337,11 +354,7 @@ func (f *File) Append(records ...record.Record) error {
 		if err := f.writeAt(encoded, position); err != nil {
 			return err
 		}
-		f.content.Lock()
-		for _, one := range written {
-			f.add(one)
-		}
-		f.content.Unlock()
+		f.Commit(written...)
 	}
 	return nil
 }
@@ -361,9 +374,16 @@ func (f *File) flush(file disk.File) error {
 		return f.failure
 	}
 	written := f.written.Load()
-	if err := file.Flush(); err != nil {
-		f.failure = fmt.Errorf("flushing %s: %w", f.path, err)
-		return f.failure
+	if written == f.flushed.Load() {
+		return nil // Somebody else flushed it meanwhile.
+	}
+	f.failure = fmt.Errorf("a panic interrupted flushing %s", f.path) // It stays only then.
+	err := file.Flush()
+	if err != nil {
+		err = fmt.Errorf("flushing %s: %w", f.path, err)
+	}
+	if f.failure = err; err != nil {
+		return err
 	}
 	f.flushed.Store(written)
 	return nil
@@ -378,6 +398,7 @@ func (f *File) CloseHandle() (closed bool, err error) {
 	if !f.handle.TryLock() {
 		return false, nil
 	}
+	defer f.closeRetired()
 	defer f.handle.Unlock()
 	if f.file == nil || f.written.Load() != f.flushed.Load() {
 		return false, nil
@@ -406,6 +427,9 @@ func (f *File) Retire() error {
 
 // tryClose closes the file unless somebody uses it just now.
 func (f *File) tryClose() error {
+	// Two at the same time could each find that the other one has the lock, and nobody would close the file.
+	f.closing.Lock()
+	defer f.closing.Unlock()
 	if !f.handle.TryLock() {
 		return nil
 	}

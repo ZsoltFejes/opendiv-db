@@ -318,9 +318,10 @@ func TestDamageOfOnlyCopyIsNoticed(t *testing.T) {
 	}
 }
 
-// A recovery was interrupted while it copied writes, and then the power failure took the last of them from the journal they came from.
-// The next recovery could copy fewer. When it removed the older journals, another power failure brought the first copy back.
-func TestInterruptedCopyIsNoDamage(t *testing.T) {
+// afterRecoveries returns a collection with one confirmed write, and the journals of two attempts to recover it. The starts of the journals say
+// how many more writes each attempt copied, and none of these is there. The second attempt was complete if it copied no more.
+func afterRecoveries(t *testing.T, first, second uint64) *simulated.Disk {
+	t.Helper()
 	d := newDisk(t)
 	s := open(t, d, flushing())
 	write(t, s, "apple", "1")
@@ -331,22 +332,59 @@ func TestInterruptedCopyIsNoDamage(t *testing.T) {
 	for _, path := range files(t, d, ".journal") {
 		d.SetContent(path, nil)
 	}
-	for number, start := range map[uint64]journal.Start{
-		8: {First: 1, Files: list, Copied: last + 3},
-		9: {First: 1, Files: list, Copied: last},
-	} {
+	for number, more := range map[uint64]uint64{8: first, 9: second} {
+		start := journal.Start{First: 1, Files: list, Copied: last + more}
 		created, err := journal.Create(d, folder, number, encryption.Plain{}, start)
 		check(t, err)
 		for _, one := range records {
 			check(t, created.Write(one))
 			created.Commit()
 		}
-		if start.Copied == last {
+		if number == 9 && more == 0 {
 			check(t, created.Write(journal.RepeatedStart(start, last)))
 			created.Commit()
 		}
 		check(t, created.Close())
 	}
+	return d
+}
+
+// A recovery was interrupted while it copied writes, and then the power failure took the last of them from the journal they came from.
+// The next recovery could copy fewer. When it removed the older journals, another power failure brought the first copy back.
+func TestInterruptedCopyIsNoDamage(t *testing.T) {
+	expect(t, open(t, afterRecoveries(t, 3, 0), plain()), map[string]string{"apple": "1"})
+}
+
+// The same happens after one more attempt, of which the power failures left a journal without a start. It is no damaged one that had the
+// missing writes, because the last attempt found fewer.
+func TestInterruptedCopiesAreNoDamage(t *testing.T) {
+	d := afterRecoveries(t, 3, 0)
+	d.SetContent(folder+"/"+journal.Name(7), make([]byte, 100))
+	expect(t, open(t, d, plain()), map[string]string{"apple": "1"})
+}
+
+// The journal that cannot be read is the damaged one from which the writes were copied. Only the start of the last attempt says that some
+// are missing.
+func TestLastCopyShowsDamage(t *testing.T) {
+	d := afterRecoveries(t, 0, 3)
+	d.SetContent(folder+"/"+journal.Name(7), make([]byte, 100))
+	expectRefused(t, d, plain(), record.ErrDamaged)
+}
+
+// The earlier of two journals is damaged, and the later one can be read. A recovery that was interrupted had copied a write that was not
+// confirmed, and a power failure took it from the later journal. So the start of the copy says more than there must be.
+func TestCopyOfUnconfirmedWriteIsNoDamage(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, flushing())
+	write(t, s, "apple", "1")
+	d.Restart()
+	s = open(t, d, flushing())
+	last, number, list := s.LastWrite(), s.JournalNumber(), onlyJournal(t, d).Start.Files
+	d.Restart()
+	d.SetContent(folder+"/"+journal.Name(number-1), make([]byte, 100))
+	interrupted, err := journal.Create(d, folder, number+2, encryption.Plain{}, journal.Start{First: 1, Files: list, Copied: last + 1})
+	check(t, err)
+	check(t, interrupted.Close())
 	expect(t, open(t, d, plain()), map[string]string{"apple": "1"})
 }
 

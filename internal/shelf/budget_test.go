@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
@@ -553,4 +554,81 @@ func TestNewJournalNeedsFewFiles(t *testing.T) {
 		t.Errorf("%d data files were open at the same time, and %d are now, want at most 3 and 2", d.most, d.open)
 	}
 	expect(t, s, want)
+}
+
+// Others use each file again as soon as it was given up. Whoever just used a file must not do that work for ever.
+func TestBudgetGivesUpAfterAWhile(t *testing.T) {
+	d := newDisk(t)
+	const count, most = 5, 100
+	calls, isNested := 0, false
+	var limited *shelf.Share
+	limited = shelf.NewShare(1, func(*datafile.File) int64 {
+		if calls > most {
+			return 0 // This ends the test.
+		}
+		return 1
+	}, func(file *datafile.File) error {
+		if calls++; !isNested {
+			isNested = true
+			limited.Update(file)
+			isNested = false
+		}
+		return nil
+	})
+	check(t, d.CreateFolder(folder))
+	for number := range uint64(count) {
+		file, err := datafile.Create(d, folder, number, false, plain().Keys)
+		check(t, err)
+		calls = 0
+		if limited.Update(file); calls > most {
+			t.Fatalf("with %d files, one update gave up more than %d", number+1, most)
+		}
+	}
+}
+
+// Somebody moves the folder of a running program away and puts a copy in its place, which another program uses. A file that the budget closed
+// must not be opened in the copy.
+func TestClosedFileInReplacedFolder(t *testing.T) {
+	d := newDisk(t)
+	settings := splitting()
+	settings.Budget = shelf.NewBudget(0, 1)
+	counted := &dataDisk{Disk: d}
+	s := open(t, counted, settings)
+	want := split(t, s, 2)
+	check(t, s.Close())
+	s = open(t, counted, settings)
+	documents, numbers := inFile(s, want), s.DataFiles()
+	write(t, s, documents[numbers[0]], "0")
+	write(t, s, documents[numbers[1]], "0") // This closes the first file.
+	check(t, s.Flush())
+	copied := allFiles(t, d)
+	check(t, d.Rename(folder, "db/Old"))
+	check(t, d.CreateFolder(folder))
+	for path, content := range copied {
+		if !strings.HasSuffix(path, shelf.LockName) {
+			d.SetContent(path, []byte(content))
+		}
+	}
+	other := open(t, d, plain())
+	id := documents[numbers[0]]
+	write(t, other, id, "of the other program")
+	check(t, other.Flush())
+	before := allFiles(t, d)
+	if _, err := s.Write(id, []byte("of the first program")); err == nil || errors.Is(err, shelf.ErrUnreadable) {
+		t.Errorf("Write returned %v, want an error that is not about damage", err)
+	}
+	if document, err := s.Read(id); err == nil || errors.Is(err, shelf.ErrUnreadable) || errors.Is(err, shelf.ErrNotFound) {
+		t.Errorf("Read returned %q, %v, want an error that is not about damage", document.Data, err)
+	}
+	if !maps.Equal(allFiles(t, d), before) {
+		t.Error("the files of the other program were changed")
+	}
+	expectStates(t, other, map[string]string{id: "of the other program"})
+	check(t, d.Remove(folder+"/"+datafile.Name(numbers[0])))
+	if _, err := s.Read(id); err == nil || errors.Is(err, shelf.ErrUnreadable) {
+		t.Errorf("without the file, Read returned %v, want an error that is not about damage", err)
+	}
+	if counted.open != 1 {
+		t.Errorf("%d data files are open, want only that of the last write", counted.open)
+	}
 }

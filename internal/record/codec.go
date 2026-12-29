@@ -19,8 +19,8 @@ const (
 
 	// FrameSize is the size of the beginning of each record, which has the size of the rest.
 	FrameSize = 16
-	// LargestBody is the size of the largest body that a record can have.
-	LargestBody = 1 << 30
+	// largestBody is the size of the largest body that a record can have.
+	largestBody = 1 << 30
 
 	// placeSize is the size of the kind and number of the file and the position.
 	placeSize = 1 + 8 + 8
@@ -66,8 +66,8 @@ func checksum(first, second []byte) uint32 {
 
 // Append appends the record to target, for writing it at position.
 func (c *Codec) Append(target []byte, position int64, record Record) ([]byte, error) {
-	if len(record.Body) > LargestBody {
-		return nil, fmt.Errorf("the content has %d bytes, and at most %d are possible", len(record.Body), LargestBody)
+	if len(record.Body) > largestBody {
+		return nil, fmt.Errorf("the content has %d bytes, and at most %d are possible", len(record.Body), largestBody)
 	}
 	overhead := c.cipher.Overhead()
 	written := head{Record: record, hasBody: len(record.Body) > 0}

@@ -63,15 +63,24 @@ func newPast(journals []journal.Content) (*past, error) {
 	return p, nil
 }
 
-// copied returns the last write that the journals must have because recovery copied it. While an older journal can be read, the copies in
-// the next one can be incomplete, because recovery was interrupted. If the older one cannot be read, it was damaged, and the writes that
-// it had are missing.
-func copied(journals []journal.Content) uint64 {
-	first := slices.IndexFunc(journals, func(content journal.Content) bool { return content.Start != nil })
-	if first < 0 || first == 0 && len(journals) > 1 {
-		return 0
+// copied returns the last write that the journals must have because an interrupted recovery began to copy it. That matters only if none of
+// the journals from which it copied can be read, because then they were damaged, and the writes that they had are missing. If one of them can
+// be read, what that says about itself counts, because a power failure can have taken writes away after they were copied. For the same
+// reason, the last of several interrupted recoveries counts.
+//
+// So there is a limit. If the power fails, and the last writes of a journal are damaged too, that can go unnoticed. It looks the same as if
+// they had never been on the drive.
+func copied(journals []journal.Content) (last uint64) {
+	for _, content := range journals {
+		switch {
+		case content.Start == nil:
+		case content.Proven >= content.Start.Copied:
+			return 0
+		default:
+			last = content.Start.Copied
+		}
 	}
-	return journals[first].Start.Copied
+	return last
 }
 
 func (p *past) describe(files []journal.FileInfo) {

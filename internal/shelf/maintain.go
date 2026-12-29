@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
@@ -57,14 +58,23 @@ func (l Limits) divide(divided part.Part, usage datafile.Usage) []part.Part {
 // Maintain does one round of work: it starts a new journal if the current one is long, looks at the data files that grew, and splits or
 // cleans those that need it. It goes on with the other files after an error. Then it tries the same file again only when that grew once
 // more, or when it is called for another reason. If one round was not enough, it calls Settings.NeedsWork.
-func (s *Shelf) Maintain() error {
+//
+// After a panic, nobody knows what was done already, so the collection cannot be changed any more until it is opened again.
+func (s *Shelf) Maintain() (err error) {
+	defer func() {
+		if cause := recover(); cause != nil {
+			refusal := s.refuse(fmt.Errorf("panic: %v", cause))
+			err = fmt.Errorf("%w\nThe panic was: %v\n%s", refusal, cause, debug.Stack())
+		}
+	}()
+	return s.maintainAll()
+}
+
+func (s *Shelf) maintainAll() error {
 	var problems []error
-	s.structure.Lock()
-	s.forgetClosed()
-	if err := s.renewJournal(s.isJournalDue); err != nil {
+	if err := s.maintainJournal(); err != nil {
 		problems = append(problems, err)
 	}
-	s.structure.Unlock()
 	hasMore := false
 	_, refusal := s.lastWrite()
 	for _, one := range s.members.Load().sorted {
@@ -85,6 +95,13 @@ func (s *Shelf) Maintain() error {
 		s.announceWork()
 	}
 	return errors.Join(problems...)
+}
+
+func (s *Shelf) maintainJournal() error {
+	s.structure.Lock()
+	defer s.structure.Unlock()
+	s.forgetClosed()
+	return s.renewJournal(s.isJournalDue)
 }
 
 // announceWork is called without any lock.
@@ -118,13 +135,13 @@ func (s *Shelf) maintain(one *member) (hasMore bool, err error) {
 func (s *Shelf) renew(one *member) (created []*member, err error) {
 	usage, err := one.file.Measure()
 	if isFileDamage(err) {
-		return s.startFollower(one)
+		return s.mustFollow(one, err)
 	}
 	if err != nil {
 		return nil, err
 	}
 	var wanted []successor
-	inJournals := sync.OnceValues(func() (map[string]record.Record, error) { return s.lastWrites(one) })
+	inJournals := sync.OnceValues(func() (*savedWrites, error) { return s.savedWrites(one) })
 	for _, half := range s.settings.Limits.divide(one.part, usage) {
 		wanted = append(wanted, successor{part: half, damaged: one.damaged, fill: copyOf(one.file, half, inJournals)})
 	}
@@ -138,40 +155,57 @@ func (s *Shelf) renew(one *member) (created []*member, err error) {
 	}
 	created, err = s.replace(one, wanted)
 	if isFileDamage(err) { // The index was loaded before the file was damaged.
-		return s.startFollower(one)
+		return s.mustFollow(one, err)
 	}
 	return created, err
 }
 
-// lastWrites returns the last write of each document of a data file that the journals have. It is called with structure and the gate of the
-// file held.
-func (s *Shelf) lastWrites(of *member) (map[string]record.Record, error) {
+// savedWrites is what the journals have of the documents of a data file.
+type savedWrites struct {
+	// last has the last write of each document. A document is not there if a later write can be missing.
+	last map[string]record.Record
+	// all has every write by its number.
+	all map[uint64]record.Record
+}
+
+// savedWrites is called with structure and the gate of the file held.
+func (s *Shelf) savedWrites(of *member) (*savedWrites, error) {
 	last, size := s.committed()
 	known, err := s.readPast(size)
 	if err != nil {
 		return nil, err
 	}
-	writes := make(map[string]record.Record)
+	saved := &savedWrites{last: make(map[string]record.Record), all: known.writes}
 	for _, found := range known.writesOf(of.part, last) {
-		writes[found.ID] = found
+		saved.last[found.ID] = found
 	}
-	return writes, nil
+	return saved, nil
+}
+
+// of returns the write that a damaged record had. If the record still has its number, that says which one it was, also if others are
+// missing in the journals.
+func (w *savedWrites) of(damaged record.Record) (found record.Record, isKnown bool) {
+	if same, isKnown := w.all[damaged.Number]; isKnown && same.ID == damaged.ID && (damaged.Time.IsZero() || same.Time.Equal(damaged.Time)) {
+		return same, true
+	}
+	found, isKnown = w.last[damaged.ID]
+	return found, isKnown
 }
 
 // copyOf returns a function that copies the last record of each document of a part to another file. It takes those that are damaged from the
 // journals, which inJournals reads.
-func copyOf(source *datafile.File, wanted part.Part, inJournals func() (map[string]record.Record, error)) func(target *datafile.File) error {
+func copyOf(source *datafile.File, wanted part.Part, inJournals func() (*savedWrites, error)) func(target *datafile.File) error {
 	return func(target *datafile.File) error {
 		var waiting []record.Record
 		size := 0
 		isWanted := func(id string) bool { return wanted.Covers(part.Hash(id)) }
 		err := source.EachOf(isWanted, func(stored record.Stored, err error) error {
 			if errors.Is(err, record.ErrBodyDamaged) {
-				writes, err := inJournals()
+				saved, err := inJournals()
 				if err != nil {
 					return err
 				}
-				if known, isKnown := writes[stored.ID]; isKnown {
+				if known, isKnown := saved.of(stored.Record); isKnown {
 					stored.Record = known
 				} else if stored.Kind == record.Document {
 					// Without this record, the document would look as if it had been deleted.

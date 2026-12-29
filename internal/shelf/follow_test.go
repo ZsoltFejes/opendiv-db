@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
@@ -420,6 +424,7 @@ func encodedHeader(d *simulated.Disk, number uint64) (record.Header, error) {
 func TestNoFollowerInAnotherFolder(t *testing.T) {
 	d := damaged(t)
 	s := open(t, d, plain())
+	write(t, s, "new", "2") // The data file stays open.
 	check(t, d.Rename(folder, "db/Old"))
 	check(t, d.CreateFolder(folder))
 	write(t, open(t, d, plain()), "old", "of another collection")
@@ -488,6 +493,37 @@ func TestNoSpaceIsFoundOutFirst(t *testing.T) {
 	if after := d.BytesRead(path); after != before {
 		t.Errorf("Read read %d bytes of the journal", after-before)
 	}
+}
+
+// crowdedDisk has no place for the names of new files, which says nothing about the free space.
+type crowdedDisk struct {
+	disk.Disk
+	isCrowded bool
+}
+
+func (c *crowdedDisk) Create(path string) (disk.File, error) {
+	if c.isCrowded {
+		return nil, &fs.PathError{Op: "create", Path: path, Err: syscall.ENOSPC}
+	}
+	return c.Disk.Create(path)
+}
+
+func (c *crowdedDisk) Free(string) (int64, error) { return 1000, nil }
+
+// The free space does not show when there can be new files again, so it is tried from time to time.
+func TestFollowerIsTriedAgainAfterAWhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		crowded := &crowdedDisk{Disk: damaged(t)}
+		s := open(t, crowded, plain())
+		crowded.isCrowded = true
+		if err := s.Delete("old"); !errors.Is(err, syscall.ENOSPC) {
+			t.Errorf("Delete returned %v, want ENOSPC", err)
+		}
+		crowded.isCrowded = false
+		time.Sleep(time.Minute)
+		check(t, s.Delete("old"))
+		expectStates(t, s, map[string]string{"old": "missing"})
+	})
 }
 
 // Both the journal and the data file are damaged while the program runs. New writes must go on, because the next recovery can do no

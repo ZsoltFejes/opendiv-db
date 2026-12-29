@@ -27,7 +27,8 @@ func (f systemFile) Size() (int64, error) {
 	return info.Size(), nil
 }
 
-// Flush also makes the drive write its cache, on macOS too.
+// Flush also makes the drive write its cache. On macOS, some file systems cannot do that, for example those of other computers. There, the
+// content is only handed to the drive.
 func (f systemFile) Flush() error { return f.Sync() }
 
 func openFile(path string, flags int) (File, error) {
@@ -133,5 +134,5 @@ func OpenFileLimit() (uint64, error) {
 	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
 		return 0, fmt.Errorf("reading the limit for open files: %w", err)
 	}
-	return limit.Cur, nil
+	return uint64(limit.Cur), nil
 }

@@ -291,8 +291,20 @@ func TestFullDriveNeverBlocks(t *testing.T) {
 			}
 		}
 	}
-	for _, isDamaged := range []bool{false, true} {
-		for space := int64(0); space < 15_000; space += 500 {
+	fill := func(s *shelf.Shelf, want map[string]string) {
+		// A write that fails can make space for the next one, because it finishes a new journal and deletes the earlier one.
+		for number, failed := 0, 0; failed < 5; number++ {
+			if _, err := s.Write("1", []byte(fmt.Sprint(number))); err != nil {
+				failed++
+				continue
+			}
+			want["1"], failed = fmt.Sprint(number), 0
+		}
+	}
+	// Left is what is free when there is no space for anything that is necessary. A damaged file is followed by one with a header and some
+	// writes, for which the journal needs a record too.
+	each := func(t *testing.T, isDamaged bool, left int64) {
+		for space := int64(0); space < 20_000; space += 500 {
 			d := newDisk(t)
 			s, want := twoHalves(t, &flushHook{Disk: d})
 			if isDamaged {
@@ -304,13 +316,9 @@ func TestFullDriveNeverBlocks(t *testing.T) {
 			if err := s.Maintain(); err != nil && !errors.Is(err, syscall.ENOSPC) {
 				t.Fatalf("Maintain returned %v, want ENOSPC", err)
 			}
-			for number := 0; ; number++ { // until the drive is full
-				if _, err := s.Write("1", []byte(fmt.Sprint(number))); err != nil {
-					break
-				}
-				want["1"] = fmt.Sprint(number)
-			}
-			d.SetSpace(used(t, d))
+			fill(s, want)
+			d.SetSpace(used(t, d) + left)
+			fill(s, want)
 			if len(files(t, d, ".journal")) == 2 {
 				stuck++
 			}
@@ -318,7 +326,7 @@ func TestFullDriveNeverBlocks(t *testing.T) {
 			before := bytesRead(t, d)
 			fail(t, s, 100)
 			if read := bytesRead(t, d) - before; read > 10_000 {
-				t.Errorf("damage %t, space for %d bytes: 100 failed writes read %d bytes", isDamaged, space, read)
+				t.Errorf("space for %d bytes: 100 failed writes read %d bytes", space, read)
 			}
 			d.SetSpace(-1)
 			write(t, s, "1", "again")
@@ -331,6 +339,11 @@ func TestFullDriveNeverBlocks(t *testing.T) {
 			expectStates(t, s, want)
 			d.Restart()
 			expectStates(t, open(t, d, plain()), want)
+		}
+	}
+	for _, isDamaged := range []bool{false, true} {
+		for _, left := range []int64{0, 100, 200, 400, 1000, 4000, 5000, 6000} {
+			t.Run(fmt.Sprintf("damage %t, %d bytes left", isDamaged, left), func(t *testing.T) { each(t, isDamaged, left) })
 		}
 	}
 	if stuck < 5 {
@@ -621,6 +634,28 @@ type removeHook struct {
 }
 
 func (h *removeHook) Remove(path string) error { return h.remove(path) }
+
+// Others put another collection in the place of this one, while everything of this one is on the drive. A new data file must not be created
+// in the folder of the other collection, where nobody would remove it.
+func TestNoNewDataFileInReplacedFolder(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, splitting())
+	for number := range 5 {
+		write(t, s, fmt.Sprint(number), "1")
+	}
+	check(t, s.Flush())
+	check(t, d.Rename(folder, "db/Old"))
+	other := open(t, d, plain())
+	write(t, other, "other", "1")
+	check(t, other.Close())
+	before := allFiles(t, d)
+	if err := s.Maintain(); err == nil {
+		t.Error("Maintain returned no error")
+	}
+	if after := allFiles(t, d); !maps.Equal(after, before) {
+		t.Errorf("the other collection has the files %v, want %v", slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
+	}
+}
 
 // Others put another collection in the place of this one. It has files with the same names, and they must stay as they are.
 func TestNoNewJournalInReplacedFolder(t *testing.T) {

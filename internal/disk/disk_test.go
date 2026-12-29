@@ -5,9 +5,13 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math"
 	"math/rand/v2"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
@@ -159,6 +163,44 @@ func TestMissing(t *testing.T) {
 }
 
 // A file that is open can still be used after its name is gone.
+// The free space of a real drive is compared with what another program says, and others can use some of it meanwhile.
+func TestFree(t *testing.T) {
+	folder := t.TempDir()
+	output, err := exec.Command("df", "-P", "-k", folder).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	kilobytes, err := strconv.ParseInt(strings.Fields(lines[len(lines)-1])[3], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := kilobytes << 10
+	if free, err := (disk.System{}).Free(folder); err != nil || free < want-want/10 || free > want+want/10 {
+		t.Errorf("Free returned %d, %v, and df says %d", free, err, want)
+	}
+
+	d := simulated.New(rand.New(rand.NewPCG(1, 1)))
+	if err := d.CreateFolder("db"); err != nil {
+		t.Fatal(err)
+	}
+	create(t, d, "db/file", "12345")
+	if free, err := d.Free("db"); err != nil || free != math.MaxInt64 {
+		t.Errorf("without a limit, Free returned %d, %v", free, err)
+	}
+	for space, want := range map[int64]int64{15: 10, 5: 0, 3: 0} {
+		d.SetSpace(space)
+		if free, err := d.Free("db"); err != nil || free != want {
+			t.Errorf("with space for %d bytes, Free returned %d, %v, want %d", space, free, err, want)
+		}
+	}
+	onEachDisk(t, func(t *testing.T, d disk.Disk, folder string) {
+		if _, err := d.Free(filepath.Join(folder, "missing")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Free of a missing folder returned %v, want ErrNotExist", err)
+		}
+	})
+}
+
 func TestRemovedFileStaysOpen(t *testing.T) {
 	onEachDisk(t, func(t *testing.T, d disk.Disk, folder string) {
 		file := create(t, d, filepath.Join(folder, "file"), "content")

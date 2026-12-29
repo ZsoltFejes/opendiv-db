@@ -28,6 +28,8 @@ type writers struct {
 	confirmed int
 	// problem is the first error that must not happen.
 	problem error
+	// isClosed says that one of the users closed the collection.
+	isClosed bool
 }
 
 type counter struct {
@@ -91,6 +93,9 @@ func (w *writers) fail(err error) {
 
 // isEnd reports whether an error means that nothing can be changed any more. The error must come from what the simulation does.
 func (w *writers) isEnd(name string, err error) bool {
+	if errors.Is(err, shelf.ErrClosed) && w.isClosing() {
+		return true
+	}
 	if !isExpected(err) {
 		w.fail(fmt.Errorf("%s returned %w", name, err))
 		return true
@@ -98,9 +103,27 @@ func (w *writers) isEnd(name string, err error) bool {
 	return errors.Is(err, shelf.ErrUnavailable) || errors.Is(err, simulated.ErrStopped)
 }
 
+func (w *writers) isClosing() bool {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	return w.isClosed
+}
+
+// close closes the collection while the others use it. Everything that was announced before must be on the drive then.
+func (w *writers) close(s *shelf.Shelf) error {
+	w.mutex.Lock()
+	w.isClosed = true
+	w.mutex.Unlock()
+	err := s.Close()
+	if err == nil {
+		w.confirm(w.announced())
+	}
+	return err
+}
+
 // use lets all writers work until the program is stopped or each has written enough. One more flushes meanwhile, and one lets the shelf
-// split and clean its files.
-func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *replacements) {
+// split and clean its files, and closes it after some rounds if rounds is not negative.
+func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *crashes, rounds int) {
 	var group sync.WaitGroup
 	for user := range writerCount {
 		group.Go(func() {
@@ -111,6 +134,9 @@ func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *r
 				value := max(values[id], state[id]) + 1
 				w.attempt(id, value)
 				if _, err := s.Write(id, []byte(fmt.Sprint(value))); err != nil {
+					if errors.Is(err, shelf.ErrClosed) {
+						w.retract(id)
+					}
 					if w.isEnd("Write", err) {
 						return
 					}
@@ -137,7 +163,15 @@ func (w *writers) use(s *shelf.Shelf, state map[string]int, seed uint64, work *r
 	})
 	group.Go(func() {
 		journal := s.JournalNumber()
-		for range 40 {
+		for round := range 40 {
+			if round == rounds {
+				if err := w.close(s); err == nil {
+					work.closes.Add(1)
+				} else {
+					w.isEnd("Close", err)
+				}
+				return
+			}
 			work.countJournal(s, &journal)
 			if err := work.maintain(s); err != nil && w.isEnd("Maintain", err) {
 				return
@@ -260,9 +294,15 @@ func TestCrashesWithManyWriters(t *testing.T) {
 			}
 			w.disk.StopAfter(w.random.IntN(800))
 			w.disk.SetMeanwhile(takeTurns(w.disk, failures))
+			rounds := []int{-1, -1}
+			for index := range crowds { // While others use the disk, nobody else may use its random numbers.
+				if w.random.IntN(4) == 0 {
+					rounds[index] = w.random.IntN(40)
+				}
+			}
 			var group sync.WaitGroup
 			for index, one := range crowds {
-				group.Go(func() { one.users.use(one.shelf, one.state, seed+phase+uint64(index)<<32, w.work) })
+				group.Go(func() { one.users.use(one.shelf, one.state, seed+phase+uint64(index)<<32, &count, rounds[index]) })
 			}
 			group.Wait()
 			w.disk.SetMeanwhile(nil)

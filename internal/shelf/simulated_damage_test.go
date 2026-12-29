@@ -28,15 +28,74 @@ type damages struct {
 // hit is what damaged one place on the drive.
 type hit struct {
 	path, what string
+	// isOpened says that a program could open the collection since then.
+	isOpened bool
 	// before is the content of a file that is missing or cannot be read. It can come back.
 	before []byte
 	// isByte says that only one byte was changed.
 	isByte bool
 	// mustOpen says that the collection must open, because the data files have everything.
 	mustOpen bool
+	// isOver says that the damaged journal was replaced by a later one, so it excuses nothing any more.
+	isOver bool
 }
 
-func (h hit) isInJournal() bool { return strings.HasSuffix(h.path, journal.Suffix) }
+func (h hit) isInJournal() bool { return strings.HasSuffix(h.path, journal.Suffix) && !h.isOver }
+
+// journals returns the paths of the journals.
+func (w *world) journals() (paths []string, err error) {
+	entries, err := w.disk.Entries(folder)
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name, journal.Suffix) {
+			paths = append(paths, folder+"/"+entry.Name)
+		}
+	}
+	return paths, err
+}
+
+// noteReplaced notes that the damage of a journal is over. After a program could open the collection, its new journal has everything that the
+// earlier ones had. While the program runs that was there at the time of the damage, this is so when all earlier journals are gone. If the
+// damaged journal itself is missing, nobody can see when it would have gone.
+func (w *world) noteReplaced(damage *hit) error {
+	journals, err := w.journals()
+	if err != nil || !damage.isInJournal() || damage.what == missingFile && !damage.isOpened || len(journals) == 0 {
+		return err
+	}
+	isEarlier := func(path string) bool { return slices.Contains(w.earlier, path) }
+	if damage.isOver = !slices.ContainsFunc(journals, isEarlier); damage.isOver {
+		damage.mustOpen = false
+	}
+	return nil
+}
+
+const missingFile = "missing file"
+
+// keepJournaled notes that all confirmed writes that the journals have must stay readable, because a data file is damaged.
+func (w *world) keepJournaled() error {
+	paths, err := w.journals()
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		var number uint64
+		if _, err := fmt.Sscanf(path, folder+"/%d", &number); err != nil {
+			return err
+		}
+		content, err := journal.Read(w.disk, folder, number, w.settings.Keys)
+		if errors.Is(err, record.ErrDamaged) {
+			continue // It was never complete.
+		}
+		if err != nil {
+			return err
+		}
+		for _, one := range content.Records {
+			if (one.Kind == record.Document || one.Kind == record.Deletion) && one.Number <= w.history.numbers[w.history.confirmed] {
+				w.journaled = append(w.journaled, one.ID)
+			}
+		}
+	}
+	return nil
+}
 
 // bringBack makes the file readable again, as it was.
 func (h hit) bringBack(d *simulated.Disk) {
@@ -67,8 +126,10 @@ func (w *world) anyFile() (path string, content []byte, err error) {
 
 // damage changes one place on the drive.
 func (w *world) damage() (hit, error) {
-	w.noteDamage()
 	path, content, err := w.anyFile()
+	if err == nil {
+		err = w.noteDamage(path)
+	}
 	if err != nil {
 		return hit{}, err
 	}
@@ -79,7 +140,7 @@ func (w *world) damage() (hit, error) {
 	switch w.random.IntN(6) {
 	case 0:
 		w.disk.SetContent(path, nil)
-		return hit{path: path, what: "missing file", before: content}, nil
+		return hit{path: path, what: missingFile, before: content}, nil
 	case 1:
 		w.disk.SetContent(path, content[:place])
 		return hit{path: path, what: fmt.Sprintf("cut at %d of %d", place, len(content))}, nil
@@ -105,8 +166,10 @@ func (w *world) damage() (hit, error) {
 
 // cutBehindRecord cuts a file where a record ends. What is left looks as if nothing was missing.
 func (w *world) cutBehindRecord() (hit, error) {
-	w.noteDamage()
 	path, content, err := w.anyFile()
+	if err == nil {
+		err = w.noteDamage(path)
+	}
 	if err != nil {
 		return hit{}, err
 	}
@@ -195,20 +258,26 @@ type ending struct {
 	isFlushed bool
 }
 
-// interruptOpen opens the collection and ends the program at some time, or soon after it. The drive can be full, or fail.
+// interruptOpen opens the collection and ends the program at some time, or soon after it. The drive can be full, or fail, or files are away
+// for a moment.
 func (w *world) interruptOpen() (isPowerFailure bool, err error) {
+	canBeAway := false
 	switch w.random.IntN(8) {
 	case 0:
 		w.disk.SetFailures(0.1)
 	case 1:
 		w.limitSpace(w.random.IntN(20_000))
+	case 2:
+		canBeAway = true
+		w.disk.SetAway(0.1)
 	default:
 		w.disk.StopAfter(w.random.IntN(50))
 	}
 	_, err = w.start()
 	w.disk.SetFailures(0)
+	w.disk.SetAway(0)
 	w.disk.SetSpace(-1)
-	if err != nil && !isExpected(err) && !errors.Is(err, record.ErrDamaged) {
+	if err != nil && !isExpected(err) && !canBeAway && !errors.Is(err, record.ErrDamaged) {
 		return false, fmt.Errorf("does not open: %w", err)
 	}
 	isPowerFailure = w.random.IntN(2) == 0
@@ -254,6 +323,9 @@ func damageRound(seed uint64, count *damages) error {
 			return fmt.Errorf("%s in %s: %w", damage.what, damage.path, err)
 		}
 		damage.before = nil // The program can have changed the file meanwhile.
+		if err = w.noteReplaced(&damage); err != nil {
+			return err
+		}
 	} else if damage, last, err = w.damageAfterEnd(s, count); err != nil {
 		return err
 	}
@@ -291,9 +363,14 @@ func damageRound(seed uint64, count *damages) error {
 	return nil
 }
 
-// noteDamage notes that all changes of documents from now on must stay readable.
-func (w *world) noteDamage() {
-	w.history.damagedAt, w.written = len(w.history.states)-1, map[string]bool{}
+// noteDamage is called before a file is damaged. It notes what must stay readable: all changes of documents from now on, and if it is a data
+// file, what the journals have.
+func (w *world) noteDamage(path string) (err error) {
+	w.history.damagedAt, w.written, w.journaled = len(w.history.states)-1, map[string]bool{}, nil
+	if w.earlier, err = w.journals(); err != nil || strings.HasSuffix(path, journal.Suffix) {
+		return err
+	}
+	return w.keepJournaled()
 }
 
 // useUnnoticed lets a program use a collection in which something is damaged, and ends it. The drive can fail or be full meanwhile.
@@ -340,7 +417,10 @@ func (w *world) goOnUnnoticed(count *damages, damage *hit, last *ending) (isUsab
 		if *last, err = w.useUnnoticed(s, count); err != nil {
 			return false, fmt.Errorf("without looking for the damage: %w", err)
 		}
-		damage.mustOpen = damage.mustOpen && !last.isPowerFailure
+		damage.mustOpen, damage.isOpened = damage.mustOpen && !last.isPowerFailure, true
+		if err := w.noteReplaced(damage); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
@@ -487,7 +567,7 @@ func (w *world) prepare() (*shelf.Shelf, error) {
 			}
 		}
 		w.disk.Restart()
-		w.history.begin(w.history.last())
+		w.history.goOnFrom(len(w.history.states) - 1)
 	}
 }
 
@@ -521,8 +601,14 @@ func (w *world) goOnFrom(count *damages, index int, damage hit, isPowerFailure b
 		// Only the journal had the last confirmed writes. This is the case that no design with one flush can notice.
 		count.silent.Add(1)
 	}
-	maps.Copy(w.written, w.history.changed(w.history.damagedAt, index))
-	w.history.begin(w.history.states[index])
+	last := index
+	if isPowerFailure && damage.isInJournal() {
+		// The power failure can take a write that was not confirmed out of the middle of the journal. If the journal before that is damaged,
+		// nobody can say any more that only this is missing, and documents are unreadable.
+		last = min(index, w.history.confirmed)
+	}
+	maps.Copy(w.written, w.history.changed(w.history.damagedAt, last))
+	w.history.goOnFrom(index)
 	return nil
 }
 
@@ -553,6 +639,22 @@ func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*o
 	for id := range w.written {
 		if known.unreadable[id] {
 			return nil, fmt.Errorf("%s was written after the damage, and it is unreadable", id)
+		}
+	}
+	if isLater := func(id string) bool { return known.unreadable[id] }; slices.ContainsFunc(w.journaled, isLater) {
+		// Only a journal can be read that has the document. The document moves to a data file before the journal goes away.
+		if err := s.Close(); err != nil {
+			return nil, fmt.Errorf("closing after the damage: %w", err)
+		}
+		w.disk.Restart()
+		if s, err = w.start(); err != nil {
+			return nil, fmt.Errorf("does not open after closing: %w", err)
+		}
+		if known, err = readAll(s); err != nil {
+			return nil, err
+		}
+		if index := slices.IndexFunc(w.journaled, isLater); index >= 0 {
+			return nil, fmt.Errorf("%s was in a journal when a data file was damaged, and it is unreadable", w.journaled[index])
 		}
 	}
 	return &opened{shelf: s, known: known}, nil
@@ -602,7 +704,7 @@ func (w *world) goOn(o *opened, times int) error {
 				return fmt.Errorf("%s was written, but it is unreadable", id)
 			}
 		}
-		w.history.begin(w.history.states[index])
+		w.history.goOnFrom(index)
 		o.known = later
 	}
 	return nil

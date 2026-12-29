@@ -79,6 +79,11 @@ func (h *history) begin(state map[string]string) {
 	*h = history{states: []map[string]string{state}, numbers: []uint64{0}}
 }
 
+// goOnFrom does the same for one of the known states.
+func (h *history) goOnFrom(index int) {
+	*h = history{states: []map[string]string{h.states[index]}, numbers: []uint64{h.numbers[index]}}
+}
+
 // observe notes what the shelf knows to be flushed. It must be right even if the program is stopped just now.
 func (h *history) observe(s *shelf.Shelf) {
 	for flushed := s.LastFlushed(); h.confirmed < h.done && h.numbers[h.confirmed+1] <= flushed; {
@@ -88,7 +93,7 @@ func (h *history) observe(s *shelf.Shelf) {
 
 // at returns the last write that counts after opening the shelf again, whose last change has this number.
 func (h *history) at(last uint64) (index int) {
-	for index = len(h.states) - 1; h.numbers[index] > last; index-- {
+	for index = len(h.states) - 1; index > 0 && h.numbers[index] > last; index-- {
 	}
 	return index
 }
@@ -209,8 +214,12 @@ type world struct {
 	// hasWork says that the shelf asked for Maintain, and work counts what that did.
 	hasWork bool
 	work    *replacements
+	// earlier are the journals that were there when something was damaged.
+	earlier []string
 	// written has the documents that were changed after something was damaged, by programs that ended already.
 	written map[string]bool
+	// journaled are the documents with a confirmed write that a journal had when a data file was damaged.
+	journaled []string
 }
 
 // replacements counts the data files and journals that took the place of others while programs ran.
@@ -462,22 +471,32 @@ func (w *world) open(count *crashes, isPowerFailure *bool) (opened *shelf.Shelf,
 
 // openAll does the same for all collections of a program, which start opens.
 func (w *world) openAll(count *crashes, isPowerFailure *bool, start func() error) error {
+	// Sometimes, many attempts end early, one after the other. Then there are leftovers of several of them at the same time.
+	attempts, isStopped := 5, func() bool { return w.random.IntN(3) == 0 }
+	if w.random.IntN(8) == 0 {
+		attempts, isStopped = 12, func() bool { return w.random.IntN(6) > 0 }
+	}
 	for attempt := 0; ; attempt++ {
-		if attempt < 5 && w.random.IntN(3) == 0 {
+		if attempt < attempts && isStopped() {
 			w.disk.StopAfter(w.random.IntN(60))
 		}
-		if attempt < 5 && w.random.IntN(8) == 0 {
+		if attempt < attempts && w.random.IntN(8) == 0 {
 			w.limitSpace(w.random.IntN(20_000))
+		}
+		canBeAway := attempt < attempts && w.random.IntN(6) == 0
+		if canBeAway {
+			w.disk.SetAway(0.1)
 		}
 		err := start()
 		w.disk.SetSpace(-1)
-		if attempt >= 5 {
+		w.disk.SetAway(0)
+		if attempt >= attempts {
 			w.disk.SetFailures(0)
 		}
 		if err == nil {
 			return nil
 		}
-		if !errors.Is(err, shelf.ErrUnavailable) || !isExpected(err) {
+		if !errors.Is(err, shelf.ErrUnavailable) || !isExpected(err) && !canBeAway {
 			return fmt.Errorf("does not open: %w", err)
 		}
 		count.interruptedOpens.Add(1)
@@ -613,6 +632,6 @@ func (w *world) checkAfterCrash(count *crashes, s *shelf.Shelf, isPowerFailure b
 	if s.LastFlushed() != s.LastWrite() {
 		return fmt.Errorf("after opening, write %d is the last one and %d the last flushed one", s.LastWrite(), s.LastFlushed())
 	}
-	w.history.begin(w.history.states[index])
+	w.history.goOnFrom(index)
 	return nil
 }

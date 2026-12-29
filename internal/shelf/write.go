@@ -12,8 +12,9 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
 
-// Write stores a document with the current time and returns that. If it returns ErrUnavailable, the write can count after opening the
-// collection again, because the drive refused to flush it, or to take it back after another error.
+// Write stores a document with the current time and returns that. The caller checks the ID, because every one is possible here. If it
+// returns ErrUnavailable, the write can count after opening the collection again, because the drive refused to flush it, or to take it back
+// after another error.
 func (s *Shelf) Write(id string, data []byte) (time.Time, error) {
 	written, _, err := s.change(id, func(*datafile.File) (record.Record, action, error) {
 		return record.Record{Kind: record.Document, ID: id, Body: data}, stamp, nil
@@ -21,8 +22,8 @@ func (s *Shelf) Write(id string, data []byte) (time.Time, error) {
 	return written.Time, err
 }
 
-// Store stores a document with its own time. It reports false if the collection has exactly this version already. After ErrUnavailable,
-// the same is true as for Write.
+// Store stores a document with its own time. The caller checks the ID, because every one is possible here. It reports false if the
+// collection has exactly this version already. After ErrUnavailable, the same is true as for Write.
 func (s *Shelf) Store(document Document) (changed bool, err error) {
 	_, changed, err = s.change(document.ID, func(file *datafile.File) (record.Record, action, error) {
 		wanted := record.Record{Kind: record.Document, ID: document.ID, Time: document.Time, Body: document.Data}
@@ -75,23 +76,17 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 		if err != nil {
 			return record.Record{}, false, err
 		}
-		target.gate.Lock()
-		if !s.isCurrent(target) {
-			target.gate.Unlock()
-			continue
-		}
-		written, number, err := s.changeIn(target, prepare)
-		hasWork = target.hasGrown(s.settings.Limits) || hasWork
-		target.gate.Unlock()
+		done, err := s.changeIn(target, prepare)
 		s.settings.Budget.update(s, target.file)
-		if err != nil && !s.isCurrent(target) {
-			continue // The file was closed meanwhile.
+		if err != nil && !errors.Is(err, ErrUnavailable) && !s.isCurrent(target) {
+			continue // Other files have its documents now, or the collection was closed.
 		}
+		hasWork = hasWork || done.hasGrown
 		if attempt.follow(s, target, err) {
 			continue
 		}
 		if err == nil && s.settings.FlushWrites {
-			err = s.waitFor(number)
+			err = s.waitFor(done.number)
 		}
 		if err != nil {
 			return record.Record{}, false, fmt.Errorf("changing document %s: %w", id, attempt.explain(s, target, id, err))
@@ -99,24 +94,49 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 		if hasWork {
 			s.announceWork()
 		}
-		return written, written.Kind != 0, nil
+		return done.written, done.written.Kind != 0, nil
 	}
 }
 
-// changeIn returns the number of the last write that the result depends on. It is called with the gate of the file held.
-func (s *Shelf) changeIn(target *member, prepare func(file *datafile.File) (record.Record, action, error)) (written record.Record, number uint64, err error) {
-	if number, err = s.lastWrite(); err != nil {
-		return record.Record{}, 0, err
+// errReplaced reports that the caller must look for the data file again.
+var errReplaced = errors.New("the data file is no longer in use")
+
+// change is what one attempt to change a document did.
+type change struct {
+	written record.Record
+	// number is that of the last write that the result depends on.
+	number uint64
+	// hasGrown is true if the data file grew so much that it can need work.
+	hasGrown bool
+}
+
+// changeIn changes a document in the data file that has its part.
+func (s *Shelf) changeIn(target *member, prepare func(file *datafile.File) (record.Record, action, error)) (change, error) {
+	target.gate.Lock()
+	defer target.gate.Unlock()
+	if !s.isCurrent(target) {
+		return change{}, errReplaced
+	}
+	number, err := s.lastWrite()
+	if err != nil {
+		return change{}, err
 	}
 	prepared, action, err := prepare(target.file)
 	if err != nil {
-		return record.Record{}, 0, err
+		return change{}, err
 	}
-	if action == skip {
-		return record.Record{}, number, nil
+	done := change{number: number}
+	if action != skip {
+		if err := s.exclusively(func() (err error) {
+			done.written, err = s.append(target.file, prepared, action == stamp)
+			return err
+		}); err != nil {
+			return change{}, err
+		}
+		done.number = done.written.Number
 	}
-	written, err = s.append(target.file, prepared, action == stamp)
-	return written, written.Number, err
+	done.hasGrown = target.hasGrown(s.settings.Limits)
+	return done, nil
 }
 
 // lastWrite returns an error if nothing can be changed.
@@ -124,6 +144,39 @@ func (s *Shelf) lastWrite() (uint64, error) {
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	return s.next - 1, s.refusal()
+}
+
+// exclusively calls do with writing held, unless nothing can be changed any more. After a panic, the files can have a part of a change, so
+// nothing can be changed until the collection is opened again.
+func (s *Shelf) exclusively(do func() error) error {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	if err := s.refusal(); err != nil {
+		return err
+	}
+	isFinished := false
+	defer func() {
+		if !isFinished {
+			s.fail(errors.New("a panic interrupted a change"))
+		}
+	}()
+	err := do()
+	isFinished = true
+	return err
+}
+
+// guarded calls do without writing held. After a panic, nobody knows what was done already, so nothing can be changed until the collection is
+// opened again.
+func (s *Shelf) guarded(do func() error) error {
+	isFinished := false
+	defer func() {
+		if !isFinished {
+			_ = s.refuse(errors.New("a panic interrupted work on the files"))
+		}
+	}()
+	err := do()
+	isFinished = true
+	return err
 }
 
 // refusal is called with writing held.
@@ -134,13 +187,8 @@ func (s *Shelf) refusal() error {
 	return s.failure
 }
 
-// append writes a record to its data file and to the journal, or to none of them.
+// append writes a record to its data file and to the journal, or to none of them. It is called with writing held.
 func (s *Shelf) append(target *datafile.File, added record.Record, isStamped bool) (record.Record, error) {
-	s.writing.Lock()
-	defer s.writing.Unlock()
-	if err := s.refusal(); err != nil {
-		return record.Record{}, err
-	}
 	if isStamped {
 		added.Time = s.now()
 	}
@@ -212,7 +260,8 @@ func (s *Shelf) log(added record.Record) error {
 	return nil
 }
 
-// now returns the time of a write. It is never before that of an earlier one, even if somebody changes the clock.
+// now returns the time of a write. It is never before that of another one since the collection was opened, even if somebody changes the
+// clock.
 func (s *Shelf) now() time.Time {
 	if now := time.Now().UTC(); now.After(s.lastTime) {
 		s.lastTime = now
@@ -245,7 +294,7 @@ func (s *Shelf) waitFor(number uint64) error {
 	target, current := s.next-1, s.journal
 	s.isFlushNeeded = false
 	s.writing.Unlock()
-	err := s.flushJournal(current)
+	err := s.guarded(func() error { return s.flushJournal(current) })
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	if err != nil {

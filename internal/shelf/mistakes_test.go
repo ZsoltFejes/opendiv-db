@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"math/rand/v2"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -403,6 +404,7 @@ func TestLaterWritesKnowOfTheReplacement(t *testing.T) {
 		}
 		return nil
 	}
+	d.SetContent(files(t, d, ".data")[0], nil)
 	check(t, s.Follow()())
 	check(t, <-written)
 	check(t, s.Flush())
@@ -991,14 +993,14 @@ func TestCutJournalWithoutWritesIsNoNewCollection(t *testing.T) {
 func TestConfirmedWriteHasNoGapBefore(t *testing.T) {
 	t.Parallel()
 	const writerCount, writeCount = 16, 30
-	most := 0
+	most, started := 0, 0
 	for seed := range uint64(20) {
 		d := newDisk(t).Clone(rand.New(rand.NewPCG(seed, 9)))
 		var flushes atomic.Int64
 		hook := &flushHook{Disk: d, before: func(path string) error {
 			if strings.HasSuffix(path, journal.Suffix) {
 				flushes.Add(1)
-				time.Sleep(20 * time.Microsecond) // Others come while the drive works.
+				time.Sleep(2 * time.Millisecond) // Others come while the drive works.
 			}
 			return nil
 		}}
@@ -1006,7 +1008,7 @@ func TestConfirmedWriteHasNoGapBefore(t *testing.T) {
 		settings.Limits.Journal = 5000
 		s := open(t, hook, settings)
 		var group sync.WaitGroup
-		var confirmed, journals [writerCount]int
+		var confirmed [writerCount]int
 		d.StopAfter(200 + int(seed)*40)
 		for user := range writerCount {
 			group.Go(func() {
@@ -1018,7 +1020,6 @@ func TestConfirmedWriteHasNoGapBefore(t *testing.T) {
 						return
 					}
 					confirmed[user] = number
-					journals[user] = int(flushes.Load())
 				}
 			})
 		}
@@ -1029,6 +1030,15 @@ func TestConfirmedWriteHasNoGapBefore(t *testing.T) {
 		}
 		most = max(most, count/max(1, int(flushes.Load())))
 		d.FailPower()
+		var newest uint64
+		for _, path := range files(t, d, journal.Suffix) {
+			var number uint64
+			if _, err := fmt.Sscanf(filepath.Base(path), "%d", &number); err != nil {
+				t.Fatal(err)
+			}
+			newest = max(newest, number)
+		}
+		started += int(newest-2) / 2 // The first journal has the number 2, and each new one leaves one out.
 		s = open(t, d, plain())
 		for user, wanted := range confirmed {
 			var got int
@@ -1041,6 +1051,9 @@ func TestConfirmedWriteHasNoGapBefore(t *testing.T) {
 	}
 	if most < 2 {
 		t.Errorf("there was a flush for each write, want fewer for %d writers", writerCount)
+	}
+	if started < 20 {
+		t.Errorf("only %d new journals started meanwhile", started)
 	}
 }
 

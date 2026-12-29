@@ -349,3 +349,67 @@ func TestManyUsers(t *testing.T) {
 	}
 	check(t, s.Close())
 }
+
+// lateDisk lets another program create the folder at the same moment.
+type lateDisk struct {
+	disk.Disk
+	other func()
+}
+
+func (l *lateDisk) CreateFolder(path string) error {
+	if do := l.other; do != nil {
+		l.other = nil
+		do()
+	}
+	return l.Disk.CreateFolder(path)
+}
+
+func TestTwoProgramsCreateTheSameCollection(t *testing.T) {
+	d := newDisk(t)
+	other := make(chan *shelf.Shelf, 1)
+	_, err := shelf.Open(&lateDisk{Disk: d, other: func() { other <- open(t, d, plain()) }}, folder, plain())
+	if !errors.Is(err, disk.ErrInUse) {
+		t.Errorf("Open returned %v, want ErrInUse", err)
+	}
+	write(t, <-other, "apple", "1")
+	// If the other one has ended already, its collection is opened.
+	d = newDisk(t)
+	s, err := shelf.Open(&lateDisk{Disk: d, other: func() {
+		s := open(t, d, plain())
+		write(t, s, "apple", "1")
+		check(t, s.Close())
+	}}, folder, plain())
+	check(t, err)
+	expect(t, s, map[string]string{"apple": "1"})
+}
+
+// Files of others can have any name. If a name of the library itself has the highest number, there is none for the next file.
+func TestHighestNumber(t *testing.T) {
+	const highest = "18446744073709551615"
+	for name, isEnd := range map[string]bool{
+		highest + ".txt": false, highest: false, highest + ".data.copy": false, "+1.data": false, highest + ".data.damaged": true,
+	} {
+		d := newDisk(t)
+		s := open(t, d, plain())
+		write(t, s, "apple", "1")
+		check(t, s.Close())
+		d.SetContent(folder+"/"+name, []byte("x"))
+		s = open(t, d, plain())
+		write(t, s, "pear", "1")
+		d.Restart()
+		before := allFiles(t, d)
+		if isEnd {
+			if _, err := shelf.Open(d, folder, plain()); !errors.Is(err, shelf.ErrUnavailable) || !strings.Contains(err.Error(), "number") {
+				t.Errorf("with %s, Open returned %v, want ErrUnavailable because there are no more numbers", name, err)
+			}
+			if !maps.Equal(allFiles(t, d), before) {
+				t.Errorf("with %s, Open changed the files", name)
+			}
+			continue
+		}
+		for range 2 {
+			expect(t, open(t, d, plain()), map[string]string{"apple": "1", "pear": "1"})
+			d.Restart()
+		}
+	}
+}

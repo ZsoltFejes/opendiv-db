@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"path"
 	"slices"
@@ -36,9 +37,9 @@ type Disk struct {
 	program    int
 	operations int
 	// left is the number of operations until the program is stopped, or negative.
-	left     int
-	failures float64
-	space    int64
+	left           int
+	failures, away float64
+	space          int64
 	// meanwhile can be nil.
 	meanwhile func()
 }
@@ -159,6 +160,22 @@ func (d *Disk) SetFailures(share float64) {
 	d.failures = share
 }
 
+// SetAway sets the share of attempts to open or remove a file that do not find it, although it is there. This is what a program sees if
+// somebody moves the folder away and back.
+func (d *Disk) SetAway(share float64) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.away = share
+}
+
+// findFile is find for the operations that SetAway is about.
+func (d *Disk) findFile(operation, targetPath string) (*node, error) {
+	if d.away > 0 && d.random.Float64() < d.away {
+		return nil, &fs.PathError{Op: operation, Path: targetPath, Err: fs.ErrNotExist}
+	}
+	return d.find(targetPath)
+}
+
 // SetSpace limits the size of all files together. A negative number is no limit.
 func (d *Disk) SetSpace(size int64) {
 	d.mutex.Lock()
@@ -167,7 +184,8 @@ func (d *Disk) SetSpace(size int64) {
 }
 
 // SetMeanwhile sets what others do while an operation runs, or nil. It is called in the middle of each write, cut and flush of a file, and
-// once more after a flush, before its caller learns the result. A flush does not have what is written while it runs.
+// after a file was opened or read, or its size was found out, or it was flushed, before the caller learns the result. A flush does not have
+// what is written while it runs.
 func (d *Disk) SetMeanwhile(do func()) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -184,7 +202,9 @@ func (d *Disk) letOthers() {
 	}
 }
 
-// FailReads makes a part of a file unreadable, like a bad sector.
+// FailReads makes a part of a file unreadable, like a bad sector. What is written there can be read again, because a drive puts another
+// sector in the place of a bad one then. If the file is cut, the part behind the cut does not belong to it any more, and when it grows again,
+// it gets other sectors. A power failure that takes the write or the cut back does not bring the bad sector back.
 func (d *Disk) FailReads(filePath string, from, to int64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -379,12 +399,13 @@ func (d *Disk) CreateFolder(folderPath string) error {
 
 // Open opens a file.
 func (d *Disk) Open(filePath string) (disk.File, error) {
+	defer d.letOthers()
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.left == 0 {
 		return nil, ErrStopped
 	}
-	found, err := d.find(filePath)
+	found, err := d.findFile("open", filePath)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +422,7 @@ func (d *Disk) Remove(targetPath string) error {
 	if err := d.step(); err != nil {
 		return err
 	}
-	found, err := d.find(targetPath)
+	found, err := d.findFile("remove", targetPath)
 	if err != nil {
 		return err
 	}
@@ -520,6 +541,22 @@ func (l *lock) Close() error {
 	return nil
 }
 
+// Free returns how much is left of the space that SetSpace set, for the whole disk.
+func (d *Disk) Free(folderPath string) (int64, error) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.left == 0 {
+		return 0, ErrStopped
+	}
+	if _, err := d.find(folderPath); err != nil {
+		return 0, err
+	}
+	if d.space < 0 {
+		return math.MaxInt64, nil
+	}
+	return max(0, d.space-d.top.size()), nil
+}
+
 // InPlace reports whether filePath still leads to the locked file.
 func (d *Disk) InPlace(filePath string, held disk.Lock) (bool, error) {
 	d.mutex.Lock()
@@ -557,12 +594,14 @@ func (f *file) usable() error {
 }
 
 func (f *file) ReadAt(target []byte, offset int64) (int, error) {
+	defer f.disk.letOthers()
 	f.disk.mutex.Lock()
 	defer f.disk.mutex.Unlock()
 	if err := f.usable(); err != nil {
 		return 0, err
 	}
-	if end := offset + int64(len(target)); offset < f.node.unreadableTo && end > f.node.unreadableFrom {
+	from, to := f.node.unreadableFrom, f.node.unreadableTo
+	if end := offset + int64(len(target)); from < to && offset < to && end > from {
 		return 0, syscall.EIO
 	}
 	if offset >= int64(len(f.node.content)) {
@@ -577,8 +616,25 @@ func (f *file) ReadAt(target []byte, offset int64) (int, error) {
 }
 
 func (f *file) change(change change) {
+	f.node.replaceSectors(change)
 	f.node.content = change.apply(f.node.content)
 	f.node.pending = append(f.node.pending, change)
+}
+
+// replaceSectors makes the part of a file readable that is written or cut off. Of the unreadable part, what is before the change stays, or
+// if there is nothing, what is behind it.
+func (n *node) replaceSectors(change change) {
+	start, end := int64(change.offset), int64(change.offset+len(change.data))
+	if change.truncate {
+		end = math.MaxInt64
+	}
+	switch {
+	case end <= n.unreadableFrom || start >= n.unreadableTo:
+	case start > n.unreadableFrom:
+		n.unreadableTo = start
+	default:
+		n.unreadableFrom = min(end, n.unreadableTo)
+	}
 }
 
 func (f *file) WriteAt(data []byte, offset int64) (int, error) {
@@ -629,6 +685,7 @@ func (f *file) Truncate(length int64) error {
 }
 
 func (f *file) Size() (int64, error) {
+	defer f.disk.letOthers()
 	f.disk.mutex.Lock()
 	defer f.disk.mutex.Unlock()
 	return int64(len(f.node.content)), f.usable()

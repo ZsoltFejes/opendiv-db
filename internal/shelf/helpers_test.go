@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
@@ -32,6 +33,21 @@ func TestMain(m *testing.M) {
 		debug.SetMemoryLimit(200 << 20)
 	}
 	m.Run()
+}
+
+// isDone reports whether a function returns, and does not wait for something that never happens.
+func isDone(do func()) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		do()
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(10 * time.Second):
+		return false
+	}
 }
 
 func check(t testing.TB, err error) {
@@ -114,8 +130,8 @@ type flushHook struct {
 	before  func(path string) error
 	flushed func(path string) error
 	after   func(path string) error
-	// writing and cutting are called before a file is changed, and failed after a flush that failed.
-	writing, cutting, failed func(path string)
+	// reading, writing and cutting are called before that is done, and failed after a flush that failed.
+	reading, writing, cutting, failed func(path string)
 	// size is called with the size of a file before the shelf learns it.
 	size func(path string, size int64) int64
 }
@@ -163,6 +179,13 @@ func (f hookedFile) Truncate(length int64) error {
 		f.hook.cutting(f.path)
 	}
 	return f.File.Truncate(length)
+}
+
+func (f hookedFile) ReadAt(target []byte, offset int64) (int, error) {
+	if f.hook.reading != nil {
+		f.hook.reading(f.path)
+	}
+	return f.File.ReadAt(target, offset)
 }
 
 func (f hookedFile) WriteAt(data []byte, offset int64) (int, error) {

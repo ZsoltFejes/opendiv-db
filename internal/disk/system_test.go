@@ -3,6 +3,7 @@ package disk_test
 import (
 	"bufio"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -14,19 +15,24 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 )
 
-// lockPath makes the test program lock a file and wait until it is killed.
+// lockPath makes the test program lock a file and wait until its input ends or it is killed.
 const lockPath = "OPENDIVDB_TEST_LOCK"
 
 // limitFiles makes a test change how many files its program can open.
 const limitFiles = "OPENDIVDB_TEST_LIMIT_FILES"
 
+// held is the lock of the other program. Without it, the file would be closed as soon as nobody uses it any more.
+var held disk.Lock
+
 func TestMain(m *testing.M) {
 	if path := os.Getenv(lockPath); path != "" {
-		if _, err := (disk.System{}).Lock(path); err != nil {
+		var err error
+		if held, err = (disk.System{}).Lock(path); err != nil {
 			os.Exit(1)
 		}
 		os.Stdout.WriteString("locked\n")
-		select {}
+		_, _ = io.Copy(io.Discard, os.Stdin) // If nothing could ever wake it up, Go would end the program.
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
@@ -37,6 +43,9 @@ func TestLockEndsWithItsProgram(t *testing.T) {
 	program.Env = append(os.Environ(), lockPath+"="+path)
 	output, err := program.StdoutPipe()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := program.StdinPipe(); err != nil { // Wait closes it.
 		t.Fatal(err)
 	}
 	if err := program.Start(); err != nil {

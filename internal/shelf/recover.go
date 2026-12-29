@@ -1,6 +1,7 @@
 package shelf
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -135,18 +136,18 @@ func (r *recovery) readDataFiles(isWhole bool) (hasNew bool, err error) {
 // data files together can be larger than the memory.
 func (r *recovery) readDataFile(number uint64, position int64, neededFrom uint64) error {
 	file, err := r.openDataFile(number)
-	if errors.Is(err, record.ErrDamaged) {
-		r.unreadable[number] = true
-		return nil
+	if err := r.unlessDamaged(number, err); err != nil {
+		return err
 	}
 	if err != nil {
-		return err
+		r.unreadable[number] = true
+		return nil
 	}
 	records, isComplete, err := file.Search(position)
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
-	if err != nil && !errors.Is(err, record.ErrDamaged) {
+	if err := r.unlessDamaged(number, err); err != nil {
 		return err
 	}
 	if !isComplete {
@@ -175,6 +176,19 @@ func (r *recovery) readDataFile(number uint64, position int64, neededFrom uint64
 	return nil
 }
 
+// unlessDamaged returns an error of a data file, or nil if it says that the file is damaged. A file that was in the folder when recovery
+// began and is not found now can be there again in a moment, so that is no damage. If no journal describes the file, nobody needs it. It is
+// set aside then, because it can be a link that leads to nothing, and that must not stop the collection.
+func (r *recovery) unlessDamaged(number uint64, err error) error {
+	if errors.Is(err, fs.ErrNotExist) && slices.Contains(r.data, number) && r.past.isPartOf(number) {
+		return awayError(number)
+	}
+	if errors.Is(err, record.ErrDamaged) {
+		return nil
+	}
+	return err
+}
+
 // openDataFile opens a data file only for reading. Its header is needed if no journal has its salt.
 func (r *recovery) openDataFile(number uint64) (*datafile.File, error) {
 	s := r.shelf
@@ -187,7 +201,7 @@ func (r *recovery) openDataFile(number uint64) (*datafile.File, error) {
 			return nil, err
 		}
 	}
-	return datafile.Open(s.disk, s.folder, header, datafile.Extent{}, false, s.settings.Keys)
+	return datafile.Open(s.dataDisk(), s.folder, header, datafile.Extent{}, false, s.settings.Keys)
 }
 
 // checkNeverUsed returns an error if there can be a document although there is no list of the data files.
@@ -210,8 +224,7 @@ func (r *recovery) checkNeverUsed() error {
 	}
 	// The journal that is created together with the collection comes directly after its data file. It is only removed when a later journal is
 	// complete and on the drive, so if it is there, nothing that is missing in the others was ever used.
-	isFirst := func(number uint64) bool { return slices.Contains(r.data, number-1) }
-	hasContent = hasContent || len(r.journals) > 0 && !slices.ContainsFunc(r.journals, isFirst)
+	hasContent = hasContent || len(r.journals) > 0 && !slices.ContainsFunc(r.journals, r.isBehindDataFile)
 	for _, number := range r.journals {
 		size, err := r.sizeOf(journal.Name(number))
 		if err != nil {
@@ -224,6 +237,8 @@ func (r *recovery) checkNeverUsed() error {
 	}
 	return nil
 }
+
+func (r *recovery) isBehindDataFile(number uint64) bool { return slices.Contains(r.data, number-1) }
 
 func (r *recovery) sizeOf(name string) (int64, error) {
 	file, err := r.shelf.disk.Open(filepath.Join(r.shelf.folder, name))
@@ -245,7 +260,16 @@ func (r *recovery) isWithoutRecords(number uint64) (bool, error) {
 
 // startAgain removes what is left over from creating the collection, and creates it.
 func (r *recovery) startAgain() error {
-	if err := r.shelf.removeFiles(journal.Name, r.journals); err != nil {
+	// If this is interrupted, checkNeverUsed must still find a journal directly behind its data file, or none at all.
+	others := slices.DeleteFunc(slices.Clone(r.journals), r.isBehindDataFile)
+	if err := r.shelf.removeFiles(journal.Name, others); err != nil {
+		return err
+	}
+	if err := r.shelf.flushFolder(); err != nil {
+		return err
+	}
+	first := slices.DeleteFunc(slices.Clone(r.journals), func(number uint64) bool { return slices.Contains(others, number) })
+	if err := r.shelf.removeFiles(journal.Name, first); err != nil {
 		return err
 	}
 	// After a power failure, a removed journal can be back, also one that the last program removed. The files that it names must be there
@@ -273,11 +297,11 @@ func (r *recovery) openMembers() error {
 	}
 	s.members.Store(newMembers(files)) // From here on, release closes them.
 	for _, one := range files {
+		number := one.file.Header().Number
 		_, err := one.size() // Opening a file that is too short is an error.
-		if err != nil && !errors.Is(err, record.ErrDamaged) {
+		if err := r.unlessDamaged(number, err); err != nil {
 			return err
 		}
-		number := one.file.Header().Number
 		r.damaged[one] = err != nil || !r.past.reaches(one.last, r.state) || r.past.damaged[number]
 		if r.damaged[one] && !slices.Contains(r.state.start.Damaged, number) {
 			// Until another file follows it, only the start of the new journal says so, even if the file can be read again.
@@ -305,7 +329,11 @@ func (r *recovery) keepWrites() error {
 	if err := s.flushFolders(); err != nil {
 		return err
 	}
-	created, err := s.createJournal(s.journalNumber(), r.state.start, records)
+	number, err := s.journalNumber()
+	if err != nil {
+		return err
+	}
+	created, err := s.createJournal(number, r.state.start, records)
 	if err != nil {
 		return err
 	}
@@ -364,7 +392,7 @@ func (r *recovery) completeFiles() error {
 			}
 			one = follower
 		} else if err := completeFile(one, writes[one]); err != nil {
-			return err
+			return cmp.Or(r.unlessDamaged(one.file.Header().Number, err), err)
 		}
 		// This flushes the file. It is opened again when it is needed.
 		if _, err := one.file.CloseHandle(); err != nil {
@@ -373,7 +401,9 @@ func (r *recovery) completeFiles() error {
 		one.flushed, one.last = one.file.Extent(), r.state.last
 		if _, isUnread := writes[one]; !isUnread {
 			one.read = one.last
-		} // Otherwise the file is read before the next journal takes the place of the new one. Now, that would make opening slow.
+		} else {
+			one.read = 0 // The file is read before the next journal takes the place of the new one. Now, that would make opening slow.
+		}
 	}
 	// The journal must never name a file that can still get lost.
 	return s.flushFolder()

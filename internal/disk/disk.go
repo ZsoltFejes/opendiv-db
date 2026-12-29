@@ -52,6 +52,8 @@ type Disk interface {
 	// FlushFolder waits until the names in a folder are on the drive. Unlike with files, a call that succeeds after a failed one
 	// covers everything, because a file system that cannot write its own journal accepts no more changes.
 	FlushFolder(path string) error
+	// Free returns how many bytes can still be written to files in a folder. That can be too much, for example if there is another limit.
+	Free(folder string) (int64, error)
 	// Lock locks a file and creates it if necessary. It returns ErrInUse if somebody holds the lock. The file stays when the
 	// lock is closed, because removing it could take it away from the next one.
 	Lock(path string) (Lock, error)
