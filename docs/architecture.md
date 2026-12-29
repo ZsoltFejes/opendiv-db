@@ -2,6 +2,10 @@
 
 This page says which parts opendiv-db has, what each is responsible for, how a write, a read and a query go through them, and why it was built that way. The bytes on the drive are described in [storage.md](storage.md), encryption in [encryption.md](encryption.md), and the live backup in [replication.md](replication.md).
 
+Decisions about how it behaves, and the reasons, are in [adr](adr):
+
+- [Collection names are unique](adr/0001-collection-names-are-unique.md)
+
 ## The parts
 
 ```
