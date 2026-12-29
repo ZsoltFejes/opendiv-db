@@ -141,8 +141,8 @@ func (s *Shelf) exchangeJournals() error {
 // finishJournal makes sure that the data files need nothing from the earlier journal, and deletes it. It is called with structure held.
 func (s *Shelf) finishJournal() error {
 	if !s.isListed {
-		for one := s.nextUnsettled(); one != nil; one = s.nextUnsettled() {
-			if err := s.settle(one); err != nil {
+		for one := s.nextUnconfirmed(); one != nil; one = s.nextUnconfirmed() {
+			if err := s.confirm(one); err != nil {
 				return fmt.Errorf("data file %d: %w", one.file.Header().Number, err)
 			}
 		}
@@ -163,8 +163,8 @@ func (s *Shelf) finishJournal() error {
 	return nil
 }
 
-// nextUnsettled returns a data file for which the earlier journal is needed, or nil. New files have all of its changes on the drive.
-func (s *Shelf) nextUnsettled() *member {
+// nextUnconfirmed returns a data file for which the earlier journal is needed, or nil. New files have all of its changes on the drive.
+func (s *Shelf) nextUnconfirmed() *member {
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	for _, one := range s.members.Load().sorted {
@@ -175,9 +175,9 @@ func (s *Shelf) nextUnsettled() *member {
 	return nil
 }
 
-// settle flushes a data file and reads it, with the content of the documents that it got since it was read the last time. If something is
+// confirm flushes a data file and reads it, with the content of the documents that it got since it was read the last time. If something is
 // damaged, another file takes its place as long as the journals have what is missing.
-func (s *Shelf) settle(one *member) error {
+func (s *Shelf) confirm(one *member) error {
 	// Each write that fails on a full drive would read the whole file otherwise. So a file that is healthy again can be refused too, for up
 	// to a minute, if nobody read it meanwhile.
 	if err := s.stillFull(one); err != nil {

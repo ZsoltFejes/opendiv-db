@@ -120,16 +120,20 @@ func (s *Shelf) removeFiles(name func(number uint64) string, numbers []uint64) e
 		if err := s.checkFolder(); err != nil {
 			return err
 		}
-		err := s.disk.Remove(filepath.Join(s.folder, name(number)))
-		if errors.Is(err, fs.ErrNotExist) {
-			if isThere, listErr := s.isInFolder(name(number)); listErr != nil || isThere {
-				return fmt.Errorf("removing file: %w", errors.Join(err, listErr))
-			}
-			continue
-		}
-		if err != nil {
+		if err := s.unlessGone(name(number), s.disk.Remove(filepath.Join(s.folder, name(number)))); err != nil {
 			return fmt.Errorf("removing file: %w", err)
 		}
+	}
+	return nil
+}
+
+// unlessGone returns the error of an attempt to remove or rename a file, or nil if there is no such file in the folder any more.
+func (s *Shelf) unlessGone(name string, err error) error {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if isThere, listErr := s.isInFolder(name); listErr != nil || isThere {
+		return errors.Join(err, listErr)
 	}
 	return nil
 }

@@ -192,12 +192,12 @@ func (s *Shelf) findFiles() (foundFiles, error) {
 		if err != nil {
 			continue
 		}
-		switch entry.Name {
-		case journal.Name(number):
+		switch {
+		case entry.Name == journal.Name(number):
 			found.journals = append(found.journals, number)
-		case datafile.Name(number):
+		case entry.Name == datafile.Name(number):
 			found.data = append(found.data, number)
-		case datafile.Name(number) + damagedSuffix: // Its number is not used again either.
+		case isAside(entry.Name, number): // Its number is not used again either.
 		default:
 			continue // It belongs to somebody else.
 		}

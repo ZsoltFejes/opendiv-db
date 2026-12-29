@@ -82,7 +82,7 @@ func (c *client) list(ctx context.Context, collection string, after opendivdb.Pl
 	}
 	// Otherwise, the next request would be the same again, or an earlier one.
 	hasProgress := cmp.Or(cmp.Compare(answer.Through.Hash, after.Hash), cmp.Compare(answer.Through.ID, after.ID)) > 0
-	isUseful := answer.Problem != "" || answer.End || hasProgress
+	isUseful := answer.Problem != "" || answer.IsGone || answer.End || hasProgress
 	if answer.After != after || answer.Count != len(answer.Entries)+len(answer.Damage) || !isUseful {
 		return listAnswer{}, errWrongAnswer
 	}

@@ -31,7 +31,8 @@ type shortFingerprint [sha256.Size / 2]byte
 // changes are copied in between.
 //
 // First it reads which documents the backup has. Then it goes through the lists of the main copy and fetches what is missing or
-// different. In the end it settles what to do with the documents that were in no list.
+// different. Then it settles what to do with the documents that were in no list. In the end, the damaged parts of the backup are repaired of
+// which it has every document again.
 type comparison struct {
 	follower *follower
 	// worked is how long all steps took together, without the time in between and without interruptions.
@@ -50,6 +51,7 @@ type comparison struct {
 	// uncounted are those where a whole part is damaged. The backup knows only some of their documents, so a loss of any size can look
 	// small.
 	uncounted map[string]bool
+	repairs   *repairs
 
 	// unread are the collections of the backup that were not read completely. The first was read up to readThrough.
 	unread      []string
@@ -61,16 +63,23 @@ type comparison struct {
 	// count, so that they cannot hide the loss of others.
 	counts map[string]int
 
-	// unlisted are the collections of the main copy that were not listed completely. The first was listed up to listedThrough.
+	// named are the collections that the main copy had at the beginning, also those that it cannot use. unlisted are those of them that were
+	// not listed completely. The first was listed up to listedThrough.
+	named         []string
 	unlisted      []string
 	listedThrough opendivdb.Place
-	// wanted are the documents to fetch before the next part of the list.
-	wanted []wantedDocument
+	// wanted are the documents to fetch before the next part of the list. removedSince are those that the backup removed since the main copy
+	// listed them, so they need not be fetched any more.
+	wanted       []wantedDocument
+	removedSince map[opendivdb.DocumentName]bool
 
 	// unsettled are the collections with documents that were in no list, and missing are those of the first collection that the
 	// main copy does not have.
 	unsettled []string
 	missing   []string
+	// loss describes what was lost of the first of them, whose files were read again up to checkedThrough.
+	loss           string
+	checkedThrough opendivdb.Place
 }
 
 func newComparison(follower *follower) *comparison {
@@ -82,6 +91,9 @@ func newComparison(follower *follower) *comparison {
 		gone:      make(map[string]bool),
 		damaged:   make(map[string]bool),
 		uncounted: make(map[string]bool),
+		repairs:   newRepairs(),
+
+		removedSince: make(map[opendivdb.DocumentName]bool),
 	}
 	created.next = created.findOwnCollections
 	follower.board.startRound()
@@ -126,6 +138,9 @@ func (c *comparison) readOwnDocuments(context.Context) error {
 			if isDamage && damage.ID == "" {
 				c.uncounted[collection] = true
 				c.follower.reportOwnDamage(damage)
+				if c.readThrough == (opendivdb.Place{}) || c.readThrough.Hash < damage.First {
+					c.beginDamagedPart(damage)
+				}
 				continue
 			}
 			// The time starts with the first document, because finding those of a large collection can take longer.
@@ -151,6 +166,18 @@ func (c *comparison) readOwnDocuments(context.Context) error {
 	return nil
 }
 
+// beginDamagedPart is called before any document of a damaged part is read. A document that a change brought before can be lost since then. It
+// counts as unreadable until it is read, so that it is fetched otherwise.
+func (c *comparison) beginDamagedPart(damage *opendivdb.DamageError) {
+	c.repairs.begin(damage)
+	own := c.own[damage.Collection]
+	for id := range own {
+		if isInPart(opendivdb.DocumentName{Collection: damage.Collection, ID: id}, damage) {
+			own[id] = shortFingerprint{}
+		}
+	}
+}
+
 func shorten(long [sha256.Size]byte) shortFingerprint {
 	return shortFingerprint(long[:len(shortFingerprint{})])
 }
@@ -160,7 +187,7 @@ func (c *comparison) findCollections(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.unlisted = answer.Names
+	c.named, c.unlisted = answer.Names, answer.Names
 	c.next = c.listOrFetch
 	return nil
 }
@@ -195,12 +222,18 @@ func (c *comparison) list(ctx context.Context) error {
 		c.finishList()
 		return nil
 	}
+	clear(c.removedSince) // Nothing is wanted now, and the next list does not have these documents, or they are there again.
 	answer, err := c.follower.client.list(ctx, collection, c.listedThrough)
 	if err != nil {
 		return err
 	}
 	if answer.Problem != "" {
 		c.skip(collection, errors.New(answer.Problem))
+		c.finishList()
+		return nil
+	}
+	if answer.IsGone {
+		c.gone[collection] = true
 		c.finishList()
 		return nil
 	}
@@ -218,6 +251,7 @@ func (c *comparison) list(ctx context.Context) error {
 	}
 	c.listedThrough = answer.Through
 	if answer.End {
+		c.repairs.listed[collection] = true
 		c.finishList()
 	}
 	return nil
@@ -228,18 +262,44 @@ func (c *comparison) finishList() {
 }
 
 func (c *comparison) fetch(ctx context.Context) error {
-	answer, err := c.follower.client.fetch(ctx, c.wanted[:min(len(c.wanted), mostWanted)])
+	asked := c.nextWanted()
+	if len(asked) == 0 {
+		return nil
+	}
+	answer, err := c.follower.client.fetch(ctx, asked)
 	if err != nil {
 		return err
 	}
 	count := len(answer.Items)
-	// What disappeared since the list was made may be a loss, so removeMissing decides about it.
-	present := slices.DeleteFunc(answer.Items, c.isMissing)
+	// What disappeared since the list was made may be a loss, so removeMissing decides about it. If the backup does not know the document, there
+	// is nothing to remove, but it can have been in a damaged part.
+	present := slices.DeleteFunc(answer.Items, func(item item) bool {
+		if !c.isMissing(item) {
+			return false
+		}
+		c.repairs.doubt(opendivdb.DocumentName{Collection: item.Collection, ID: item.ID})
+		return true
+	})
 	if err := c.follower.apply(ctx, present, answer.Position); err != nil {
 		return err
 	}
 	c.wanted = c.wanted[count:]
 	return nil
+}
+
+// nextWanted returns the first documents to fetch, and drops those before and among them that were removed since they were listed. It looks at
+// no others, because both the wanted and the removed ones can be many.
+func (c *comparison) nextWanted() []wantedDocument {
+	seen := 0
+	next := make([]wantedDocument, 0, min(len(c.wanted), mostWanted))
+	for ; seen < len(c.wanted) && len(next) < mostWanted; seen++ {
+		if wanted := c.wanted[seen]; !c.removedSince[opendivdb.DocumentName(wanted)] {
+			next = append(next, wanted)
+		}
+	}
+	c.wanted = c.wanted[seen-len(next):]
+	copy(c.wanted, next)
+	return next
 }
 
 // settle finds out which documents of a collection the main copy does not have, among those that were in no list.
@@ -311,16 +371,57 @@ func (c *comparison) removeMissing(ctx context.Context) error {
 		if err := c.follower.replica.Keep(collection); err != nil {
 			return err
 		}
-		c.skip(collection, errors.New(loss+". "+keptText))
-	} else {
-		for _, id := range c.missing {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := c.follower.remove(opendivdb.DocumentName{Collection: collection, ID: id}); err != nil {
-				return err
-			}
+		c.loss, c.checkedThrough, c.next = loss, opendivdb.Place{}, c.reportLoss
+		return nil
+	}
+	for _, id := range c.missing {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		if err := c.follower.remove(opendivdb.DocumentName{Collection: collection, ID: id}); err != nil {
+			return err
+		}
+	}
+	c.unsettled, c.next = c.unsettled[1:], c.settle
+	return nil
+}
+
+// reportLoss says what is missing and what to do about it. That depends on whether the files of the backup are damaged, which can have
+// happened after the comparison read them. So it reads them again, in steps as before.
+func (c *comparison) reportLoss(context.Context) error {
+	collection := c.unsettled[0]
+	started := time.Time{}
+	for document, err := range c.follower.Database().Collection(collection).AllAfter(c.checkedThrough) {
+		if c.uncounted[collection] || c.skipped[collection] {
+			break
+		}
+		damage, isDamage := errors.AsType[*opendivdb.DamageError](err)
+		switch {
+		case errors.Is(err, opendivdb.ErrClosed):
+			return err
+		case isDamage && damage.ID == "":
+			c.uncounted[collection] = true
+			c.follower.reportOwnDamage(damage)
+			continue
+		case isDamage:
+			document.ID = damage.ID
+		case err != nil:
+			c.skip(collection, fmt.Errorf("in the backup: %w", err))
+			continue
+		}
+		if started.IsZero() {
+			started = time.Now()
+		} else if time.Since(started) > c.follower.readTime {
+			return nil
+		}
+		c.checkedThrough = opendivdb.PlaceOf(document.ID)
+	}
+	if !c.skipped[collection] {
+		advice := keptText
+		if c.uncounted[collection] {
+			advice = keptDamageText
+		}
+		c.skip(collection, fmt.Errorf("%s. The backup keeps them. %s", c.loss, advice))
 	}
 	c.unsettled, c.next = c.unsettled[1:], c.settle
 	return nil
@@ -350,15 +451,64 @@ func (c *comparison) findLoss(ctx context.Context, collection string) (string, e
 	return "", nil
 }
 
-// keptText tells the owner what to do.
-const keptText = "The backup keeps them. If they were lost, stop both programs, move the folder of the collection out of the main " +
-	"copy if it is still there, and put a copy of the folder from the backup in its place. Both need the same encryption key for " +
-	"that. If they were deleted on purpose, stop the backup and move the folder of the collection out of it"
+const (
+	// keptText tells the owner what to do about documents that the backup keeps.
+	keptText = "If they were lost, stop both programs, move the folder of the collection out of the main " +
+		"copy if it is still there, and put a copy of the folder from the backup in its place. Both need the same encryption key for " +
+		"that. If they were deleted on purpose, stop the backup and move the folder of the collection out of it"
+	// keptDamageText does the same if a part of the collection is damaged in the backup. A copy of its folder would bring the damage to
+	// the main copy.
+	keptDamageText = "The backup does not repair its damaged part of the collection, because that can have the only copy of something that " +
+		"the main copy lost. If documents were lost, write them to the main copy again, for example those that the backup can still read. " +
+		"When the main copy has everything that you need, stop the backup, move the folder of the collection out of it, and start it again. " +
+		"It then copies what the main copy has of the collection"
+)
 
-// finish forgets that documents were kept in collections where nothing is missing any more: either the main copy has them again,
-// or the owner removed them here. Collections that could not be compared completely stay as they are.
+// repair ends the damage of all parts of the backup that are complete again. While it keeps documents of a collection, a damaged part can have
+// the only copy of others that are missing on the main copy, and nobody knows of them. Only the owner can end that.
+//
+// Nothing is known to be missing if the backup can read no document of a collection that the main copy does not have. Everything can be lost
+// there, and this must not be forgotten when somebody creates the collection again. So the backup keeps that too. A collection that was
+// skipped can be damaged without anybody having seen it.
+func (c *comparison) repair() error {
+	for _, collections := range []map[string]bool{c.uncounted, c.skipped} {
+		for collection := range collections {
+			if slices.Contains(c.named, collection) && !c.gone[collection] {
+				continue
+			}
+			if err := c.follower.replica.Keep(collection); err != nil {
+				return err
+			}
+		}
+	}
+	kept := c.follower.replica.Kept()
+	for _, part := range c.repairs.complete() {
+		if c.skipped[part.Collection] || c.gone[part.Collection] || slices.Contains(kept, part.Collection) {
+			continue
+		}
+		if err := c.follower.settle(part); err != nil {
+			return err
+		}
+	}
+	for _, collection := range kept {
+		if c.uncounted[collection] && !c.skipped[collection] {
+			c.follower.board.reportNotCopied(aboutCollection(collection),
+				errors.New("in the backup: the collection, or documents of it, were missing on the main copy, and a part of it is damaged. "+keptDamageText))
+		}
+	}
+	return nil
+}
+
+// finish repairs what is damaged in the backup, and forgets that documents were kept in collections where nothing is missing any more: either
+// the main copy has them again, or the owner removed them here. Collections that could not be compared completely stay as they are.
 func (c *comparison) finish() error {
+	if len(c.repairs.parts) > 0 && c.follower.behind {
+		return nil // The next changes can say that something of a damaged part is missing.
+	}
 	if _, err := c.follower.skipRefusing(); err != nil {
+		return err
+	}
+	if err := c.repair(); err != nil {
 		return err
 	}
 	for _, collection := range c.follower.replica.Kept() {
@@ -376,6 +526,7 @@ func (c *comparison) finish() error {
 
 // stored is told about each document that the backup stored.
 func (c *comparison) stored(document opendivdb.Document) {
+	c.repairs.trust(opendivdb.DocumentName{Collection: document.Collection, ID: document.ID})
 	if c.skipped[document.Collection] {
 		return
 	}
@@ -394,5 +545,9 @@ func (c *comparison) stored(document opendivdb.Document) {
 
 // removed is told about each document that the backup removed.
 func (c *comparison) removed(name opendivdb.DocumentName) {
+	c.repairs.trust(name)
+	if len(c.wanted) > 0 {
+		c.removedSince[name] = true
+	}
 	delete(c.own[name.Collection], name.ID)
 }

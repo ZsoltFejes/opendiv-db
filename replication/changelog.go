@@ -8,9 +8,9 @@ import (
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
-// changeLog numbers changes in their order. It has each document once, with the number of its latest change, and forgets the
-// oldest changes when there are too many, and all when a collection arrives. While somebody waits until a backup has reached a number, documents can be in it
-// more than once, see hold. It is safe for concurrent use.
+// changeLog numbers changes in their order. It has each document once, with the number of its latest change, and forgets the oldest changes
+// when there are too many, and all when a collection arrives. While somebody waits until a backup has reached a number, documents can be in
+// it more than once, see hold. It is safe for concurrent use.
 type changeLog struct {
 	limit int
 

@@ -166,6 +166,12 @@ func (s *Shelf) renew(one *member) (created []*member, err error) {
 	if len(wanted) == 0 {
 		return nil, nil
 	}
+	return s.takeOver(one, wanted)
+}
+
+// takeOver puts copies in the place of a data file that is not known to be damaged. If it turns out to be, another file follows it instead.
+// It returns the new files. It is called with structure and the gate of the file held.
+func (s *Shelf) takeOver(one *member, wanted []successor) (created []*member, err error) {
 	// From now on, the file is there for what the journal can lose, so all of it must be on the drive. After a failed flush, nobody knows
 	// that, and another one proves nothing.
 	if err := one.file.Flush(); err != nil {

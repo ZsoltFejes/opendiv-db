@@ -76,7 +76,8 @@ type listRequest struct {
 // that. Damage says which documents and ranges cannot be read. A range is in each answer that has a part of it. Count is the
 // number of entries and damages, so that a missing one is noticed.
 //
-// Problem says why the collection cannot be read, or is empty. With a problem, the answer has nothing else.
+// Problem says why the collection cannot be read, or is empty. IsGone says that there is no such collection. With either, the answer has
+// nothing else, so nobody can take it for the end of a list.
 type listAnswer struct {
 	After, Through opendivdb.Place
 	End            bool
@@ -84,6 +85,7 @@ type listAnswer struct {
 	Entries        []listEntry
 	Damage         []problem
 	Problem        string
+	IsGone         bool
 }
 
 type listEntry struct {

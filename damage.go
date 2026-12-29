@@ -19,8 +19,23 @@ type DamageError struct {
 
 	// files are the numbers of the damaged files, if more than one document is affected.
 	files []uint64
+	// isInUse says that no other file has taken the place of the last of the damaged files yet.
+	isInUse bool
 	// reason can be nil.
 	reason error
+}
+
+// newDamageError returns an error of the storage as one of this package.
+func newDamageError(collection string, damage *shelf.DamageError) *DamageError {
+	return &DamageError{
+		Collection: collection, ID: damage.ID, First: damage.First, Last: damage.Last,
+		files: damage.Files, isInUse: damage.IsInUse, reason: damage.Reason,
+	}
+}
+
+// stored returns the error of the storage from which this one was made.
+func (e *DamageError) stored() *shelf.DamageError {
+	return &shelf.DamageError{ID: e.ID, First: e.First, Last: e.Last, Files: e.files, IsInUse: e.isInUse, Reason: e.reason}
 }
 
 func (e *DamageError) Error() string {
@@ -68,9 +83,7 @@ func explain(collection string, err error) error {
 	case err == nil:
 		return nil
 	case errors.As(err, &damage):
-		return &DamageError{
-			Collection: collection, ID: damage.ID, First: damage.First, Last: damage.Last, files: damage.Files, reason: damage.Reason,
-		}
+		return newDamageError(collection, damage)
 	case errors.As(err, &occupied):
 		return fmt.Errorf("collection %q: %w", collection, &OccupiedError{Collection: occupied.Collection})
 	case errors.Is(err, shelf.ErrClosed):

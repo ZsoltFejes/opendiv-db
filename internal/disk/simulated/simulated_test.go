@@ -446,6 +446,9 @@ func TestFilesThatAreAway(t *testing.T) {
 	if err := d.Remove("file"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Remove returned %v, want ErrNotExist", err)
 	}
+	if err := d.Rename("file", "other"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Rename returned %v, want ErrNotExist", err)
+	}
 	if entries, err := d.Entries(""); err != nil || !slices.ContainsFunc(entries, func(entry disk.Entry) bool { return entry.Name == "file" }) {
 		t.Errorf("the folder has the files %v, %v, want the file that is away too", entries, err)
 	}

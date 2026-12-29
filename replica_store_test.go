@@ -236,6 +236,68 @@ func TestDamagedFileInReplica(t *testing.T) {
 	}
 }
 
+// damageOf returns the damage of the only collection with a damaged part.
+func damageOf(t testing.TB, replica *opendivdb.Replica, collection string) *opendivdb.DamageError {
+	t.Helper()
+	for _, err := range replica.Database().Collection(collection).All() {
+		if damage, isDamage := errors.AsType[*opendivdb.DamageError](err); isDamage && damage.ID == "" {
+			return damage
+		}
+	}
+	t.Fatalf("no part of %s is damaged", collection)
+	return nil
+}
+
+func TestSettle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := opendivdb.Config{Path: t.TempDir()}
+		replica := openReplica(t, config)
+		apple := newDocument("Fruits", "apple", `1`)
+		store(t, replica, apple)
+		store(t, replica, newDocument("Fruits", "pear", `1`))
+		closeNow(t, replica)
+		damaged(config, "Fruits").DataFiles(t)
+		replica = openReplica(t, config)
+		damage := damageOf(t, replica, "Fruits")
+		store(t, replica, apple)
+		subscription := subscribe(t, replica.Database().Collection("Fruits"))
+		if _, err := subscription.Next(t.Context()); !errors.Is(err, opendivdb.ErrUnreadable) {
+			t.Errorf("Next returned %v, want ErrUnreadable", err)
+		}
+		if err := replica.Settle(damage); err != nil {
+			t.Fatal(err)
+		}
+		expectResult(t, subscription, "apple") // Nothing else would tell it that there is a result now.
+		for range 2 {
+			expectDocument(t, replica.Database(), apple)
+			expectMissing(t, replica.Database(), "Fruits", "pear")
+			replica = openReplicaAgain(t, replica, config)
+		}
+	})
+}
+
+// Only a damage that somebody found in this replica says which files are damaged.
+func TestSettleRefusesOtherDamage(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	replica := openReplica(t, config)
+	store(t, replica, newDocument("Fruits", "apple", `1`))
+	closeNow(t, replica)
+	damaged(config, "Fruits").DataFiles(t)
+	replica = openReplica(t, config)
+	damage := damageOf(t, replica, "Fruits")
+	other := &opendivdb.DamageError{Collection: "Fruits", First: damage.First, Last: damage.Last}
+	err := replica.Settle(other)
+	if found, isDamage := errors.AsType[*opendivdb.DamageError](err); !isDamage || found.Collection != "Fruits" || found.Last != damage.Last {
+		t.Errorf("Settle returned %v, want the damage of Fruits", err)
+	}
+	if _, err := replica.Database().Collection("Fruits").Document("apple"); !errors.Is(err, opendivdb.ErrUnreadable) {
+		t.Errorf("Document returned %v, want ErrUnreadable", err)
+	}
+	if err := replica.Settle(&opendivdb.DamageError{Collection: "Herbs"}); !errors.Is(err, opendivdb.ErrNotFound) {
+		t.Errorf("without the collection, Settle returned %v, want ErrNotFound", err)
+	}
+}
+
 func TestReplicaChecksItsFolder(t *testing.T) {
 	folder := t.TempDir()
 	replica := openReplica(t, opendivdb.Config{Path: folder})
@@ -250,6 +312,9 @@ func TestReplicaChecksItsFolder(t *testing.T) {
 	}
 	if err := replica.Remove("Fruits", "apple"); !errors.Is(err, opendivdb.ErrIdentity) {
 		t.Errorf("Remove returned %v, want ErrIdentity", err)
+	}
+	if err := replica.Settle(&opendivdb.DamageError{Collection: "Fruits"}); !errors.Is(err, opendivdb.ErrIdentity) {
+		t.Errorf("Settle returned %v, want ErrIdentity", err)
 	}
 	expectUnchanged(t, folder, before)
 }

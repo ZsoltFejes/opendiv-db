@@ -178,8 +178,16 @@ func (f *follower) applyItem(item item) error {
 func (f *follower) reportDamage(name opendivdb.DocumentName, found problem) {
 	reason := found.inCollection(name.Collection)
 	about := aboutDocument(name)
-	if damage, isDamage := errors.AsType[*opendivdb.DamageError](reason); isDamage {
+	damage, isDamage := errors.AsType[*opendivdb.DamageError](reason)
+	if isDamage {
 		about = aboutDamage(damage, false)
+	}
+	if f.comparison != nil {
+		if isDamage && damage.ID == "" {
+			f.comparison.repairs.unreadable = append(f.comparison.repairs.unreadable, damage)
+		} else {
+			f.comparison.repairs.doubt(name)
+		}
 	}
 	f.board.reportNotCopied(about, reason)
 }
@@ -187,6 +195,24 @@ func (f *follower) reportDamage(name opendivdb.DocumentName, found problem) {
 // reportOwnDamage reports that the backup cannot read a part of a collection.
 func (f *follower) reportOwnDamage(damage *opendivdb.DamageError) {
 	f.board.reportNotCopied(aboutDamage(damage, true), fmt.Errorf("in the backup: %w", damage))
+}
+
+// settle ends the damage of a part of the backup that has every document again. If that is not possible, the damage is still reported, and the
+// next comparison tries again.
+func (f *follower) settle(part *opendivdb.DamageError) error {
+	err := f.replica.Settle(part)
+	left, isDamage := errors.AsType[*opendivdb.DamageError](err)
+	switch {
+	case err == nil:
+		f.board.reportRepaired(part)
+	case errors.Is(err, opendivdb.ErrIdentity) || errors.Is(err, opendivdb.ErrClosed):
+		return err
+	case isDamage:
+		f.reportOwnDamage(left)
+	default: // Everything else goes on, also if there is no space for this.
+		f.board.reportNotCopied(aboutRepair(part.Collection), fmt.Errorf("in the backup: a damaged part of the collection could not be repaired: %w", err))
+	}
+	return nil
 }
 
 func (f *follower) remove(name opendivdb.DocumentName) error {
@@ -236,6 +262,9 @@ func (f *follower) reportUnchanged(name opendivdb.DocumentName, err error) error
 	refusing, refusalErr := f.skipRefusing()
 	if refusalErr != nil {
 		return refusalErr
+	}
+	if f.comparison != nil {
+		f.comparison.repairs.doubt(name)
 	}
 	damage, isDamage := errors.AsType[*opendivdb.DamageError](err)
 	isFull := errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)

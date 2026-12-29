@@ -120,7 +120,7 @@ func (l *statusLog) addConnection(status replication.Status, now time.Time) {
 			l.interruptions++
 			l.notUpToDate = now
 		}
-		l.connection = connection{problem: status.Problem.Error()}
+		l.connection = connection{problem: textWithoutPaths(status.Problem)}
 	case status.Connected:
 		l.connection = connection{works: true}
 	}
@@ -194,7 +194,7 @@ const (
 // reasonFor leaves out why something is not readable, because that can have a part of the content in it. Whoever reads the documents
 // there gets the whole error. The reasons come from the main copy as text.
 func reasonFor(document replication.NotCopied) string {
-	reason, unreadable := document.Reason.Error(), opendivdb.ErrUnreadable.Error()
+	reason, unreadable := textWithoutPaths(document.Reason), opendivdb.ErrUnreadable.Error()
 	if !strings.Contains(reason, unreadable) {
 		return reason
 	}
@@ -227,7 +227,7 @@ func (l *statusLog) addUpToDate(status replication.Status, now time.Time) {
 	}
 	attributes := []any{"for", now.Sub(l.upToDate).Round(time.Second)}
 	if status.Problem != nil {
-		attributes = append(attributes, "problem", status.Problem)
+		attributes = append(attributes, "problem", textWithoutPaths(status.Problem))
 	}
 	l.log.Warn("not up to date for more than an hour", attributes...)
 	l.warned, l.notUpToDate, l.saysUpToDate = now, now, false

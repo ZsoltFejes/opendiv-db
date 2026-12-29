@@ -14,9 +14,6 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
 
-// damagedSuffix is added to the names of files that are in no list and cannot be read completely.
-const damagedSuffix = ".damaged"
-
 // recovery brings a collection that was not closed back to the state after its last write that can be found.
 type recovery struct {
 	shelf    *Shelf
@@ -470,9 +467,8 @@ func (r *recovery) removeLeftovers() error {
 			}
 			continue
 		}
-		path := filepath.Join(s.folder, datafile.Name(number))
-		if err := s.disk.Rename(path, path+damagedSuffix); err != nil {
-			return fmt.Errorf("setting a file aside: %w", err)
+		if err := s.setAside(number); err != nil {
+			return err
 		}
 	}
 	return s.flushFolder()

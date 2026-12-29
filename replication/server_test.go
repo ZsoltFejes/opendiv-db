@@ -356,7 +356,7 @@ func TestListParts(t *testing.T) {
 		if damaged != 1 {
 			t.Errorf("%d documents are listed as damaged, want 1", damaged)
 		}
-		if answer, err := client.list(t.Context(), "Vegetables", opendivdb.Place{}); err != nil || !answer.End || answer.Count != 0 {
+		if answer, err := client.list(t.Context(), "Vegetables", opendivdb.Place{}); err != nil || !answer.IsGone || answer.End || answer.Count != 0 {
 			t.Errorf("a missing collection is listed as %+v, %v", answer, err)
 		}
 	})
@@ -493,7 +493,7 @@ func TestFetchTellsReasonsApart(t *testing.T) {
 		if list, err := client.list(t.Context(), "Secret", opendivdb.Place{}); err != nil || list.Problem == "" {
 			t.Errorf("a collection that cannot be read is listed as %+v, %v", list, err)
 		}
-		if list, err := client.list(t.Context(), "fruits", opendivdb.Place{}); err != nil || list.Count != 0 || !list.End || list.Problem != "" {
+		if list, err := client.list(t.Context(), "fruits", opendivdb.Place{}); err != nil || list.Count != 0 || !list.IsGone || list.End || list.Problem != "" {
 			t.Errorf("a collection with another spelling is listed as %+v, %v", list, err)
 		}
 	})

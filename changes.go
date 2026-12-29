@@ -49,8 +49,8 @@ func (c *changeNotices) unwatch(watcher *Changes) {
 	delete(c.watchers, watcher)
 }
 
-// announce is called for each change before the call that made it returns, and with a name without an ID for a collection that arrived. The storage calls it with a lock held, so it never waits and never
-// uses the storage.
+// announce is called for each change before the call that made it returns, and with a name without an ID for a collection that arrived or
+// whose damage was settled. The storage calls it with a lock held, so it never waits and never uses the storage.
 func (c *changeNotices) announce(name DocumentName) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()

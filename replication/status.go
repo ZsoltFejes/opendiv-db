@@ -30,7 +30,9 @@ type Status struct {
 
 // NotCopied is a document that could not be copied. The backup keeps the version that it had. If ID is empty, it is a whole
 // collection, or only a part of it if Reason is an opendivdb.DamageError. Reason says if that part is damaged in the backup and
-// not on the main copy. The backup then has all documents of the main copy again, but cannot know what else it lost.
+// not on the main copy. The backup repairs that itself at the end of a comparison, as soon as it has everything again that the main copy has
+// there. If it cannot do that because it keeps documents that are missing on the main copy, there is another entry for the whole collection,
+// which says what to do.
 type NotCopied struct {
 	Collection, ID string
 	Reason         error
@@ -53,12 +55,21 @@ type subject struct {
 	first, last uint64
 	// inBackup says that a part is damaged in the backup and not on the main copy.
 	inBackup bool
+	// isRepair says that this is about why a damaged part of the collection could not be repaired in the backup.
+	isRepair bool
 }
 
 func aboutDocument(name opendivdb.DocumentName) subject { return subject{DocumentName: name} }
 
 func aboutCollection(name string) subject {
 	return subject{DocumentName: opendivdb.DocumentName{Collection: name}}
+}
+
+// aboutRepair is one subject for all parts of a collection, and another one than the collection, which can have a more important reason.
+func aboutRepair(collection string) subject {
+	about := aboutCollection(collection)
+	about.isRepair = true
+	return about
 }
 
 func aboutDamage(damage *opendivdb.DamageError, inBackup bool) subject {
@@ -70,14 +81,19 @@ func aboutDamage(damage *opendivdb.DamageError, inBackup bool) subject {
 }
 
 func compareSubjects(one, other subject) int {
-	order := cmp.Or(
+	return cmp.Or(
 		cmp.Compare(one.Collection, other.Collection), cmp.Compare(one.ID, other.ID),
 		cmp.Compare(one.first, other.first), cmp.Compare(one.last, other.last),
+		compareFlags(one.inBackup, other.inBackup), compareFlags(one.isRepair, other.isRepair),
 	)
+}
+
+// compareFlags sorts what has a flag behind what does not.
+func compareFlags(one, other bool) int {
 	switch {
-	case order != 0 || one.inBackup == other.inBackup:
-		return order
-	case one.inBackup:
+	case one == other:
+		return 0
+	case one:
 		return 1
 	}
 	return -1
@@ -130,6 +146,15 @@ func (b *statusBoard) reportSame(name opendivdb.DocumentName) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	delete(b.notCopied, aboutDocument(name))
+}
+
+// reportRepaired records that a part of a collection is no longer damaged in the backup. It can have been reported in smaller parts too.
+func (b *statusBoard) reportRepaired(part *opendivdb.DamageError) {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	maps.DeleteFunc(b.notCopied, func(about subject, _ report) bool {
+		return about.inBackup && about.Collection == part.Collection && about.first >= part.First && about.last <= part.Last
+	})
 }
 
 // startRound is called when a comparison starts.

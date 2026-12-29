@@ -227,6 +227,28 @@ func (r *Replica) Remove(collection, id string) error {
 	return r.database.repository.removeCopy(collection, id)
 }
 
+// Settle says that the replica has every document again that belongs to a damaged part of a collection: each one that the main copy has there
+// was stored after All or AllAfter had returned the damage, or was returned behind it. From then on, whatever the replica does not have there
+// counts as deleted. The damaged files stay in the folder with another name, and nothing reads them any more.
+//
+// Settle returns a DamageError and changes nothing if there is another damage in this part by now, or if the damaged file was still in use
+// when the damage was returned, for example because the drive was full. What was stored meanwhile can be lost again then. After any other
+// error, the damage can be settled in a part of the range. The damage of a single document needs no Settle, because storing or removing the
+// document ends it.
+//
+// It must not be called while the damaged part can have the only copy of something, see Keep.
+func (r *Replica) Settle(damage *DamageError) error {
+	end, err := r.database.repository.beginInPlace()
+	if err != nil {
+		return err
+	}
+	defer end()
+	if err := r.check(); err != nil {
+		return err
+	}
+	return r.database.repository.settle(damage)
+}
+
 // Promote turns the folder of a replica into an ordinary database, which programs can open with Open and write to. It returns ErrInUse if the
 // replica is open, and ErrNotReplica for every other folder.
 func Promote(path string) error {

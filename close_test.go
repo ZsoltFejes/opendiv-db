@@ -108,6 +108,7 @@ func TestCloseReplica(t *testing.T) {
 		"Follow":   func() error { return replica.Follow("main", opendivdb.Position{Run: "first", Count: 1}) },
 		"Keep":     func() error { return replica.Keep("Fruits") },
 		"Release":  func() error { return replica.Release("Fruits") },
+		"Settle":   func() error { return replica.Settle(&opendivdb.DamageError{Collection: "Fruits"}) },
 		"Check":    replica.Check,
 		"Document": func() error { _, err := replica.Database().Collection("Fruits").Document("apple"); return err },
 	} {

@@ -286,6 +286,20 @@ func (r *repository) removeCopy(collection, id string) error {
 	return err
 }
 
+// settle ends the damage of a part of a collection. It tells the listeners, because a query that failed has a result now although no document
+// changed. It is called while a call of the lifetime is running.
+func (r *repository) settle(damage *DamageError) error {
+	opened, err := r.folder.Collection(damage.Collection)
+	if err != nil {
+		return explain(damage.Collection, err)
+	}
+	if err := opened.Settle(damage.stored()); err != nil {
+		return explain(damage.Collection, err)
+	}
+	r.changes.announce(DocumentName{Collection: damage.Collection})
+	return nil
+}
+
 // list returns all documents of a collection in the order of their IDs. It asks ended before each document, and returns its error if there
 // is one.
 func (r *repository) list(collection string, ended func() error) ([]Document, error) {

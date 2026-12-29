@@ -300,8 +300,13 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 		}
 	}
 	damaged, _ = damagedCollections(t, both.backup.Database())
+	for _, collection := range damaged {
+		if !slices.Contains(kept, collection) {
+			t.Errorf("the backup did not repair %s", collection)
+		}
+	}
 	reopenBackup(func() {
-		for _, collection := range append(damaged, kept...) {
+		for _, collection := range kept {
 			removeFolder(t, both.backupFolder, collection)
 		}
 	})

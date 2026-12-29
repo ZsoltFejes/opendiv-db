@@ -391,33 +391,6 @@ func TestClosedMainCopyDeletesNothing(t *testing.T) {
 	}
 }
 
-func TestDamageInBackupStopsNothingElse(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 30)
-		both.whileBackupIsClosed(t, func() {
-			testdamage.Collection{Folder: filepath.Join(both.backupFolder, "Fruits")}.DataFiles(t)
-		})
-		write(t, both.database, "Herbs", "basil", 1)
-		write(t, both.database, "Fruits", "new", 1)
-		both.start(t)
-		for range 2 {
-			synctest.Wait()
-			contents := contentsOf(t, both.backup.Database())
-			for name, want := range contentsOf(t, both.database) {
-				if contents[name] != want {
-					t.Errorf("%s is %q in the backup, want %q", name, contents[name], want)
-				}
-			}
-			expectOneReport(t, both.backup, "Fruits", "in the backup: ")
-			if status := both.backup.Status(); status.UpToDate.IsZero() || !errors.Is(status.NotCopied[0].Reason, opendivdb.ErrUnreadable) {
-				t.Errorf("the status is %+v", status)
-			}
-			time.Sleep(11 * time.Minute)
-		}
-	})
-}
-
 // The backup reads its documents in parts, and each part must get behind the damaged ones.
 func TestDamagedDocumentsInBackup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

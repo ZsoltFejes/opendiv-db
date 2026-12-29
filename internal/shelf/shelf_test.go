@@ -388,6 +388,7 @@ func TestHighestNumber(t *testing.T) {
 	const highest = "18446744073709551615"
 	for name, isEnd := range map[string]bool{
 		highest + ".txt": false, highest: false, highest + ".data.copy": false, "+1.data": false, highest + ".data.damaged": true,
+		highest + ".data.2.damaged": true, highest + ".text.damaged": false,
 	} {
 		d := newDisk(t)
 		s := open(t, d, plain())

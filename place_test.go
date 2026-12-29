@@ -169,6 +169,7 @@ func TestFolderReplacedByItsCopy(t *testing.T) {
 		"Replica.Follow":  func() error { return replica.Follow("main", Position{Run: "run", Count: 2}) },
 		"Replica.Keep":    func() error { return replica.Keep("Fruits") },
 		"Replica.Release": func() error { return replica.Release("Fruits") },
+		"Replica.Settle":  func() error { return replica.Settle(&DamageError{Collection: "Fruits"}) },
 		"Replica.Store":   func() error { return replica.Store(document) },
 		"Replica.Remove":  func() error { return replica.Remove("Fruits", "apple") },
 	} {

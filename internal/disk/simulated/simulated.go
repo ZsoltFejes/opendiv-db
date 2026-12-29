@@ -160,8 +160,8 @@ func (d *Disk) SetFailures(share float64) {
 	d.failures = share
 }
 
-// SetAway sets the share of attempts to open or remove a file that do not find it, although it is there. This is what a program sees if
-// somebody moves the folder away and back.
+// SetAway sets the share of attempts to open, remove or rename a file that do not find it, although it is there. This is what a program
+// sees if somebody moves the folder away and back.
 func (d *Disk) SetAway(share float64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -444,7 +444,7 @@ func (d *Disk) Rename(from, to string) error {
 	if err := d.step(); err != nil {
 		return err
 	}
-	moved, err := d.find(from)
+	moved, err := d.findFile("rename", from)
 	if err != nil {
 		return err
 	}

@@ -592,6 +592,9 @@ func (w *world) checkFiles(s *shelf.Shelf, damaged ...string) error {
 	journals := 0
 	for _, entry := range entries {
 		switch {
+		case strings.HasSuffix(entry.Name, setAsideSuffix):
+			// A damaged file gets this name before it leaves the list.
+			delete(needed, strings.TrimSuffix(entry.Name, ".damaged"))
 		case strings.HasSuffix(entry.Name, journal.Suffix):
 			journals++
 		case strings.HasSuffix(entry.Name, datafile.Suffix):

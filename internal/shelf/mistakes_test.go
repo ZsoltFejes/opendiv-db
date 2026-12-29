@@ -830,6 +830,24 @@ func TestLeftoverThatCannotBeOpenedIsSetAside(t *testing.T) {
 	}
 }
 
+// The name that such a file gets can be taken by an earlier one, or by several.
+func TestLeftoverReplacesNoFileAside(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "apple", "1")
+	d.Restart()
+	path := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "apple", Body: []byte("1")})
+	want := map[string][]byte{".damaged": []byte("first"), ".2.damaged": []byte("second"), ".3.damaged": d.Content(path)}
+	d.SetContent(path+".damaged", want[".damaged"])
+	d.SetContent(path+".2.damaged", want[".2.damaged"])
+	open(t, badFile{d, path, syscall.EIO}, plain())
+	for ending, content := range want {
+		if after := d.Content(path + ending); !bytes.Equal(after, content) {
+			t.Errorf("the file with %s has %d bytes, want %d", ending, len(after), len(content))
+		}
+	}
+}
+
 // One of two journals cannot be opened. If the other one has everything, the collection can be used. A journal that is the only one must
 // stay, because the next attempt to open it can succeed.
 func TestJournalThatCannotBeOpenedIsDamaged(t *testing.T) {

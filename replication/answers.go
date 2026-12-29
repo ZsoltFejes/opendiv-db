@@ -238,7 +238,7 @@ func (s *session) listAfter(ctx context.Context, name string, after opendivdb.Pl
 	collection := s.database.Collection(name)
 	err := collection.Check()
 	if errors.Is(err, opendivdb.ErrNotFound) {
-		return listAnswer{After: after, Through: after, End: true}, nil
+		return listAnswer{After: after, Through: after, IsGone: true}, nil
 	}
 	if err != nil {
 		return unlisted(after, err)

@@ -86,8 +86,9 @@ func (c *Changes) counted() (added, finished uint64, progress <-chan struct{}) {
 // afterwards gets this change or a later one, and ErrNotFound if it was deleted. A call of Delete counts as a change even if there was no such
 // document.
 //
-// A name without an ID says that a collection can be used now and could not before, for example because its volume was not there. Nobody
-// announced the documents in it, so each of them can be new or different. A collection that a write created is not announced.
+// A name without an ID says that a collection, or a part of it, can be used now and could not before, for example because its volume was not
+// there, or because Replica.Settle ended a damage. Nobody announced the documents in it, so each of them can be new or different. A collection
+// that a write created is not announced.
 //
 // Next returns the error of ctx when ctx ends, ErrSubscriptionClosed after Stop, and ErrClosed after the database was closed.
 func (c *Changes) Next(ctx context.Context) ([]DocumentName, error) {
