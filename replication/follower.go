@@ -72,7 +72,7 @@ func (f *follower) follow(ctx context.Context) error {
 // The backup may then have the only copy of some documents. source is empty for a new backup.
 func checkMainCopy(source string, answer connectAnswer) error {
 	const choices = "To keep the documents of the backup, make it the main copy with opendivdb.Promote. " +
-		"To follow the main copy as it is now, start the backup with an empty folder"
+		"To follow the main copy as it is now, move the folder of the backup away and start it with an empty one"
 	switch {
 	case source == "":
 		return nil

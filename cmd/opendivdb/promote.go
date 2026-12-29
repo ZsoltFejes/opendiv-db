@@ -18,7 +18,8 @@ What to do next:
 1. Make sure that the old main copy does not start again. Otherwise there are two databases that differ.
 2. Start the database: opendivdb serve --config %q
 3. Let the applications connect to this system. They must trust its certificate, which can be another one than before.
-4. For a backup, start "opendivdb backup" on another system with an empty folder.
+4. For a backup, start "opendivdb backup" on another system. If there is a folder of the database already, move it away first,
+   and keep it until you have checked the documents here.
 `
 
 // promoteCommand cannot notice a backup that still runs, so its text says what happens then.
