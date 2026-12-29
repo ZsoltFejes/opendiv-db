@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	// stoppingTime is for the requests in progress and the backup together. Docker kills a program after 10 seconds.
+	// stoppingTime is for the requests in progress and the backup together. Whatever stops the program, for example Docker, must
+	// give it 10 seconds before it kills it.
 	stoppingTime = 9 * time.Second
 	// longestBackupWait is how much of it the backup gets at most.
 	longestBackupWait = 4 * time.Second

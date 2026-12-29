@@ -1,12 +1,16 @@
 //go:build docker
 
-// Package standalone tests the program opendivdb in containers of its own image, with clients outside of them.
+// Package standalone tests the program opendivdb in containers of its own image, with clients outside of them. The first run
+// downloads the image of Go and can need more than the usual time limit:
+//
+//	go test -tags docker -count 1 -timeout 30m ./test/standalone
 package standalone
 
 import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
 	"os"
@@ -23,12 +27,10 @@ import (
 )
 
 const (
-	// longestBuild is for the image, whose first build downloads the image of Go.
-	longestBuild = 10 * time.Minute
-	// longestWait is for everything else. It is long, because the computer can be busy.
+	// longestWait is for everything except for building the image. It is long, because the computer can be busy.
 	longestWait = time.Minute
-	// secondsToStop is after how long docker stop kills a program. The program needs up to 9 seconds. Without this option, some
-	// installations of Docker wait for less, although its documentation says 10.
+	// secondsToStop is after how long docker stop kills a program. The program needs up to 9 seconds, and what Docker does without
+	// this option depends on its settings.
 	secondsToStop = "10"
 	testVersion   = "1.2.3-test"
 	// testContent is in documents and must never be in a log.
@@ -44,15 +46,30 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	flag.Parse() // longestBuild needs the time limit.
 	os.Exit(runTests(m))
+}
+
+// longestBuild returns a time for building the image that ends before the time limit of the tests, because go test would end
+// them without an explanation.
+func longestBuild() time.Duration {
+	limit, isKnown := flag.Lookup("test.timeout").Value.(flag.Getter).Get().(time.Duration)
+	if !isKnown || limit == 0 {
+		return time.Hour
+	}
+	return limit * 4 / 5
 }
 
 // runTests builds the image, and removes it after the tests.
 func runTests(m *testing.M) int {
-	output, err := tryDocker(longestBuild, "build", "--quiet", "--tag", run, "--build-arg", "VERSION="+testVersion,
+	output, err := tryDocker(longestBuild(), "build", "--quiet", "--tag", run, "--build-arg", "VERSION="+testVersion,
 		"--file", "../../cmd/opendivdb/Dockerfile", "../..")
 	if err != nil {
 		fmt.Printf("docker build: %v\n%s\n", err, output)
+		if errors.Is(err, context.DeadlineExceeded) {
+			fmt.Println("If the download is slow, use the option -timeout 30m.")
+		}
+		_, _ = tryDocker(longestWait, "image", "rm", run) // Usually there is none, but Docker can have finished it meanwhile.
 		return 1
 	}
 	code := m.Run()
@@ -73,7 +90,13 @@ func runTests(m *testing.M) int {
 func tryDocker(limit time.Duration, arguments ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "docker", arguments...).CombinedOutput()
+	command := exec.CommandContext(ctx, "docker", arguments...)
+	// docker starts other programs, which can keep its output open after it was killed.
+	command.WaitDelay = 5 * time.Second
+	output, err := command.CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("not finished after %v: %w", limit, ctx.Err())
+	}
 	return strings.TrimSpace(string(output)), err
 }
 
@@ -85,14 +108,16 @@ type environment struct {
 	secrets       map[string]string
 	secretsFolder string
 	containers    []string
-	volumes       []string
+	// started has the containers that docker run could start, so they have a log.
+	started map[string]bool
+	volumes []string
 	// logs are those of all containers that were removed.
 	logs strings.Builder
 }
 
 func newEnvironment(t *testing.T) *environment {
 	t.Helper()
-	e := &environment{T: t, prefix: run + "-" + strings.ToLower(rand.Text()[:6]) + "-", secrets: make(map[string]string), secretsFolder: t.TempDir()}
+	e := &environment{T: t, prefix: run + "-" + strings.ToLower(rand.Text()[:6]) + "-", secrets: make(map[string]string), secretsFolder: t.TempDir(), started: make(map[string]bool)}
 	for _, name := range []string{"password", "encryption_key", "salt", "backup_key"} {
 		e.secrets[name] = rand.Text()
 		e.writeFile(filepath.Join(e.secretsFolder, name), e.secrets[name]+"\n")
@@ -128,16 +153,26 @@ func (e *environment) cleanUp() {
 	}
 }
 
+// docker returns what a command of Docker prints. If that is the log of a container, only withoutSecrets of it can be shown.
 func (e *environment) docker(arguments ...string) string {
 	e.Helper()
 	output, err := tryDocker(longestWait, arguments...)
 	if err != nil {
-		e.Fatalf("docker %s: %v\n%s", strings.Join(arguments, " "), err, output)
+		e.Fatalf("docker %s: %v\n%s", strings.Join(arguments, " "), err, e.withoutSecrets(output))
 	}
 	return output
 }
 
-// system is a computer for the program: its volume, and its settings, which are the same for all commands.
+// withoutSecrets makes a text of a container fit to be shown.
+func (e *environment) withoutSecrets(text string) string {
+	for name, value := range e.secrets {
+		text = strings.ReplaceAll(text, value, "(the "+name+")")
+	}
+	return text
+}
+
+// system is a computer for the program: its volume, and its settings, which are the same for all commands. If volume is empty,
+// containers are started without one.
 type system struct {
 	volume         string
 	settingsFolder string
@@ -158,10 +193,17 @@ backup:
   key_file: "/run/secrets/backup_key"
 `
 
+func (e *environment) newSystemWithoutVolume() system {
+	e.Helper()
+	created := system{settingsFolder: e.TempDir()}
+	e.writeFile(filepath.Join(created.settingsFolder, "opendivdb.yml"), settings)
+	return created
+}
+
 func (e *environment) newSystem(name string) system {
 	e.Helper()
-	created := system{volume: e.prefix + name, settingsFolder: e.TempDir()}
-	e.writeFile(filepath.Join(created.settingsFolder, "opendivdb.yml"), settings)
+	created := e.newSystemWithoutVolume()
+	created.volume = e.prefix + name
 	e.volumes = append(e.volumes, created.volume)
 	e.docker("volume", "create", "--label", label, created.volume)
 	return created
@@ -175,11 +217,23 @@ func (e *environment) start(name string, on system, command string, options ...s
 	arguments := []string{"run", "--detach", "--name", e.prefix + name, "--label", label,
 		"--network", e.prefix + "network", "--network-alias", name,
 		"--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--stop-timeout", secondsToStop,
-		"--volume", on.volume + ":/data",
 		"--volume", on.settingsFolder + ":/etc/opendivdb:ro",
 		"--volume", e.secretsFolder + ":/run/secrets:ro"}
+	if on.volume != "" {
+		arguments = append(arguments, "--volume", on.volume+":/data")
+	}
 	arguments = append(arguments, options...)
 	e.docker(append(arguments, run, command, "--config", "/etc/opendivdb/opendivdb.yml")...)
+	e.started[name] = true
+}
+
+// dataVolume returns the volume of a container, which Docker created if the test did not. It then belongs to the test too.
+func (e *environment) dataVolume(name string) (string, error) {
+	volume, err := tryDocker(longestWait, "inspect", "--format", `{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}`, e.prefix+name)
+	if err == nil && volume != "" && !slices.Contains(e.volumes, volume) {
+		e.volumes = append(e.volumes, volume)
+	}
+	return volume, err
 }
 
 // serve runs the database, waits until clients can connect, and returns the address for them. publish is where Docker offers
@@ -188,24 +242,36 @@ func (e *environment) serve(name string, on system, publish string) (address str
 	e.Helper()
 	e.start(name, on, "serve", "--publish", publish+":7500")
 	e.waitFor(name, `msg="clients can connect"`)
+	return e.address(name)
+}
+
+// address returns where clients outside of Docker reach a container.
+func (e *environment) address(name string) string {
+	e.Helper()
 	return e.docker("port", e.prefix+name, "7500/tcp")
 }
 
-// remove removes a container, also if it runs, and keeps its log.
+// remove removes a container, also if it runs, and keeps its log. Its volume stays, also if Docker created it.
 func (e *environment) remove(name string) {
 	e.Helper()
 	e.containers = slices.DeleteFunc(e.containers, func(other string) bool { return other == name })
-	log, _ := tryDocker(longestWait, "logs", "--timestamps", e.prefix+name) // docker run can have failed.
+	log, err := tryDocker(longestWait, "logs", "--timestamps", e.prefix+name)
+	if err != nil && e.started[name] {
+		e.Errorf("reading the log of %s: %v\n%s", name, err, e.withoutSecrets(log))
+	}
 	for secret, value := range e.secrets {
 		if strings.Contains(log, value) {
 			e.Errorf("the log of %s contains the %s", name, secret)
-			log = strings.ReplaceAll(log, value, "(removed)")
 		}
 	}
 	if strings.Contains(log, testContent) {
 		e.Errorf("the log of %s contains the content of a document", name)
 	}
-	fmt.Fprintf(&e.logs, "--- %s\n%s\n", name, log)
+	fmt.Fprintf(&e.logs, "--- %s\n%s\n", name, e.withoutSecrets(log))
+	if _, err := e.dataVolume(name); err != nil && e.started[name] {
+		e.Errorf("looking for the volume of %s: %v", name, err)
+	}
+	delete(e.started, name)
 	if output, err := tryDocker(longestWait, "rm", "--force", e.prefix+name); err != nil {
 		e.Errorf("removing %s: %v\n%s", name, err, output)
 	}
@@ -214,19 +280,29 @@ func (e *environment) remove(name string) {
 // waitFor waits until a container writes a line with all the texts.
 func (e *environment) waitFor(name string, texts ...string) {
 	e.Helper()
+	e.waitForLines(name, 1, texts...)
+}
+
+// waitForLines waits until the log of a container has count lines with all the texts. It keeps its log when it is started again.
+func (e *environment) waitForLines(name string, count int, texts ...string) {
+	e.Helper()
 	for deadline := time.Now().Add(longestWait); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		// This comes first, so that the log of a container that has ended is complete.
 		isRunning := e.docker("inspect", "--format", "{{.State.Running}}", e.prefix+name) == "true"
+		found := 0
 		for line := range strings.Lines(e.docker("logs", e.prefix+name)) {
 			if !slices.ContainsFunc(texts, func(text string) bool { return !strings.Contains(line, text) }) {
-				return
+				found++
 			}
 		}
+		if found >= count {
+			return
+		}
 		if !isRunning {
-			e.Fatalf("%s ended before it wrote %q", name, texts)
+			e.Fatalf("%s ended before it wrote %q %d times", name, texts, count)
 		}
 	}
-	e.Fatalf("%s did not write %q", name, texts)
+	e.Fatalf("%s did not write %q %d times", name, texts, count)
 }
 
 func (e *environment) exitCode(name string) string {
@@ -247,20 +323,19 @@ func (e *environment) stop(name string, lastLine ...string) {
 	last := e.docker("logs", "--tail", "1", e.prefix+name)
 	for _, text := range lastLine {
 		if !strings.Contains(last, text) {
-			e.Errorf("the last line of %s is %q, want %q in it", name, last, text)
+			e.Errorf("the last line of %s is %q, want %q in it", name, e.withoutSecrets(last), text)
 		}
 	}
 	e.remove(name)
 }
 
-// kill ends the program without giving it a chance to do anything, and removes the container.
+// kill ends the program without giving it a chance to do anything. The container stays.
 func (e *environment) kill(name string) {
 	e.Helper()
 	e.docker("kill", e.prefix+name)
 	if code := e.exitCode(name); code != "137" {
 		e.Errorf("%s ended with exit code %s instead of being killed", name, code)
 	}
-	e.remove(name)
 }
 
 // promote makes the backup on a system an ordinary database, in a container only for this.
@@ -306,6 +381,26 @@ func (e *environment) write(database *client.Database, collection, id, value str
 	defer cancel()
 	if _, err := database.Collection(collection).Write(ctx, id, value); err != nil {
 		e.Fatal(err)
+	}
+}
+
+func (e *environment) delete(database *client.Database, collection, id string) {
+	e.Helper()
+	ctx, cancel := context.WithTimeout(e.Context(), longestWait)
+	defer cancel()
+	if err := database.Collection(collection).Delete(ctx, id); err != nil {
+		e.Fatal(err)
+	}
+}
+
+// expectDocument expects a document whose value is a text.
+func (e *environment) expectDocument(database *client.Database, collection, id, value string) {
+	e.Helper()
+	ctx, cancel := context.WithTimeout(e.Context(), longestWait)
+	defer cancel()
+	document, err := database.Collection(collection).Document(ctx, id)
+	if err != nil || string(document.Data) != `"`+value+`"` {
+		e.Errorf("%s/%s is %s, %v, want %q", collection, id, document.Data, err, value)
 	}
 }
 
@@ -370,9 +465,7 @@ func TestClientsSeeChangesOfEachOther(t *testing.T) {
 	e.write(clients[1], "Room", "second", testContent)
 	e.write(clients[1], "Room", "first", testContent+" changed")
 	e.waitForResult(subscriptions[0], map[string]string{"first": testContent + " changed", "second": testContent})
-	if err := clients[0].Collection("Room").Delete(t.Context(), "first"); err != nil {
-		t.Fatal(err)
-	}
+	e.delete(clients[0], "Room", "first")
 	for _, subscription := range subscriptions {
 		e.waitForResult(subscription, map[string]string{"second": testContent})
 	}
@@ -395,7 +488,10 @@ func TestServerIsKilledAndStartedAgain(t *testing.T) {
 	}
 
 	e.kill("main")
-	if _, err := clients[0].Collection("Room").Document(t.Context(), "before"); err == nil {
+	e.remove("main")
+	ctx, cancel := context.WithTimeout(t.Context(), longestWait)
+	defer cancel()
+	if _, err := clients[0].Collection("Room").Document(ctx, "before"); err == nil {
 		t.Error("something still answers after the server was killed")
 	}
 	e.serve("main", main, address)
@@ -407,6 +503,69 @@ func TestServerIsKilledAndStartedAgain(t *testing.T) {
 			e.waitForResult(subscription, want)
 		}
 	}
+}
+
+// Somebody who forgets the volume must not lose the database with the container.
+func TestStartWithoutVolume(t *testing.T) {
+	e := newEnvironment(t)
+	main := e.newSystemWithoutVolume()
+	address := e.serve("main", main, anyPort)
+	certificateFile := e.certificate("main")
+	e.write(e.connect(address, certificateFile)[0], "Room", "first", testContent)
+	volume, err := e.dataVolume("main")
+	if err != nil || volume == "" {
+		t.Fatalf("the data is in the volume %q, %v, want one that Docker created", volume, err)
+	}
+	e.remove("main")
+
+	main.volume = volume
+	address = e.serve("again", main, anyPort)
+	e.expectDocument(e.connect(address, certificateFile)[0], "Room", "first", testContent)
+}
+
+func TestContainerIsRestarted(t *testing.T) {
+	e := newEnvironment(t)
+	address := e.serve("main", e.newSystem("main"), anyPort)
+	certificateFile := e.certificate("main")
+	e.write(e.connect(address, certificateFile)[0], "Room", "first", testContent)
+	e.docker("restart", e.prefix+"main")
+	e.waitForLines("main", 2, `msg="clients can connect"`)
+	// Docker can have chosen another port.
+	e.expectDocument(e.connect(e.address("main"), certificateFile)[0], "Room", "first", testContent)
+}
+
+// The backup compares both copies after each start, so it must have everything that was confirmed before when it is up to date
+// for the first time after it.
+func TestBackupIsKilledAndStartedAgain(t *testing.T) {
+	e := newEnvironment(t)
+	main, other := e.newSystem("main"), e.newSystem("other")
+	database := e.connect(e.serve("main", main, anyPort), e.certificate("main"))[0]
+	changes := make(histories)
+	write := func(number int, value string) {
+		e.write(database, "Room", fmt.Sprint(number), value)
+		changes.record("Room", fmt.Sprint(number), `"`+value+`"`, nil)
+	}
+	for number := range 30 {
+		write(number, testContent)
+	}
+	e.start("backup", other, "backup")
+	e.waitFor("backup", "up to date for the first time since the start", "not_copied=0")
+
+	e.kill("backup")
+	for number := range 10 {
+		write(number, testContent+" changed")
+		e.delete(database, "Room", fmt.Sprint(10+number))
+		changes.record("Room", fmt.Sprint(10+number), "", nil)
+		write(30+number, testContent)
+	}
+	e.docker("start", e.prefix+"backup")
+	e.waitForLines("backup", 2, "up to date for the first time since the start", "not_copied=0")
+	e.kill("main")
+	e.stop("backup", "msg=stopping")
+
+	e.promote(other)
+	promoted := e.connect(e.serve("promoted", other, anyPort), e.certificate("promoted"))
+	e.expectDocuments(promoted[0], changes, (*history).possible)
 }
 
 // history has all values that a document had or can have had, from first to last. "" means that there was none.
@@ -561,6 +720,7 @@ func TestMainCopyIsLost(t *testing.T) {
 
 	wait := e.startChanging(clients)
 	e.kill("main")
+	e.remove("main")
 	changes := wait()
 	e.docker("volume", "rm", main.volume)
 	e.waitFor("backup", "nothing can be copied at the moment")

@@ -15,6 +15,9 @@ FROM scratch
 COPY --from=build /opendivdb /opendivdb
 # A new volume takes over the owner of the folder that it is mounted on.
 COPY --from=build --chown=1000:1000 /data /data
+# Without a volume, the database and the certificate would be lost with the container, for example in an update, and nothing would
+# say so. Because of this line, Docker creates a volume if none is given. It has no name, so one with a name is easier to find.
+VOLUME /data
 # There are no names of users in this image. Kubernetes also needs a number to see that it is not root.
 USER 1000:1000
 ENTRYPOINT ["/opendivdb"]

@@ -3,9 +3,13 @@
 #
 #   build.sh VERSION FOLDER
 #
-# FOLDER must be empty or not exist yet. To check the files: shasum -a 256 -c checksums.txt, or sha256sum -c checksums.txt
+# FOLDER must be empty or not exist yet. The programs contain the commit and whether files were changed since, so programs for
+# others are built from a checkout without changes. To check the files: shasum -a 256 -c checksums.txt, or sha256sum -c checksums.txt
 set -euo pipefail
 export LC_ALL=C
+# The settings of whoever builds must not change the programs. An empty GOFLAGS would not replace one from "go env -w", so it has
+# an option that is used anyway.
+export CGO_ENABLED=0 GOFLAGS=-trimpath GOAMD64=v1 GOARM64=v8.0
 
 fail() {
 	echo "build.sh: $1" >&2
@@ -32,10 +36,15 @@ content=$(ls -A "$folder")
 trap 'rm -f "$folder"/opendivdb-* "$folder/checksums.txt"' EXIT
 
 cd "$(dirname "$0")"
+go version
+# This file makes a FOLDER in the checkout count as a change, which it is for Go too, unless Git ignores it.
+: >"$folder/checksums.txt"
+if changes=$(git status --porcelain 2>/dev/null) && [ -n "$changes" ]; then
+	echo "build.sh: warning: the checkout has changes that are not committed, or FOLDER is in it. The programs will say so" >&2
+fi
 for system in linux darwin; do
 	for processor in amd64 arm64; do
-		CGO_ENABLED=0 GOOS=$system GOARCH=$processor \
-			go build -trimpath -ldflags "-X main.version=$version" -o "$folder/opendivdb-$system-$processor" .
+		GOOS=$system GOARCH=$processor go build -trimpath -ldflags "-X main.version=$version" -o "$folder/opendivdb-$system-$processor" .
 	done
 done
 

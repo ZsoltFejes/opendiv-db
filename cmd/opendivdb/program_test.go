@@ -24,7 +24,7 @@ import (
 const (
 	// longestWait is for lines and for the end of a program. It is long, because the computer can be busy with other tests.
 	longestWait = time.Minute
-	// longestStop is after how long Docker kills a program.
+	// longestStop is how much time the program may need to stop. Its users have to allow it that much.
 	longestStop = 10 * time.Second
 	// testContent is in documents and must never be in a log.
 	testContent = "content-of-a-document"
@@ -213,14 +213,14 @@ func (p *program) expectEnd(code int) {
 	}
 }
 
-// stop ends the program like Docker does, and expects that it ends in time and without an error.
+// stop ends the program with the signal that Docker sends, and expects that it ends in time and without an error.
 func (p *program) stop() {
 	p.Helper()
 	started := time.Now()
 	p.send(syscall.SIGTERM)
 	p.expectEnd(0)
 	if took := time.Since(started); took > longestStop {
-		p.Errorf("the program needed %v to stop, and Docker kills it after %v", took, longestStop)
+		p.Errorf("the program needed %v to stop, want at most %v", took, longestStop)
 	}
 }
 
