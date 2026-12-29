@@ -1,0 +1,110 @@
+# Architecture
+
+This page says which parts opendiv-db has, what each is responsible for, how a write, a read and a query go through them, and why it was built that way. The bytes on the drive are described in [storage.md](storage.md), encryption in [encryption.md](encryption.md), and the live backup in [replication.md](replication.md).
+
+## The parts
+
+```
+cmd/opendivdb                    the program: settings, log, signals
+   │           │
+   ▼           ▼
+server      replication          a database for other programs, and a live backup of it
+   │           │
+   ▼           ▼
+opendivdb                        the public API: Database, Collection, Query, Subscription
+   │
+   ▼
+internal/folder                  the folder of a database: its lock, and which collections there are
+   │
+   ▼
+internal/shelf                   one collection: data files and a journal that agree
+   │           │
+   ▼           ▼
+datafile    journal              files with documents, and files with the latest changes
+   │           │                 (both use both of the following)
+   ▼           ▼
+record      disk                 headers and records with checksums, and the operations of the file system
+```
+
+Each part knows only those below it. The packages `client` and `server` do not know each other. Both use `internal/protocol`, which has the messages between them.
+
+| Part | Responsible for |
+|---|---|
+| `opendivdb` (the top folder) | Documents with JSON, queries, subscriptions, change notices, and when work in the background is done |
+| `internal/folder` | Which collections exist, opening them, similar names, volumes that come and go |
+| `internal/shelf` | That a confirmed write survives, recovery, splitting, cleaning, and what to do about damage |
+| `internal/datafile` | One data file: adding records, and an index that says where each document is |
+| `internal/journal` | One journal: adding records, and the list of the data files |
+| `internal/record` | The format of headers and records |
+| `internal/encryption` | A key for each file, or none |
+| `internal/disk` | Files, folders, locks and flushes |
+| `internal/part` | Which hash belongs to which data file |
+| `internal/names` | Which names are the same for some disks |
+| `internal/identity` | The file that says which database a folder is, and how far a backup has got |
+
+`internal/shelf` and everything below it know nothing about the content of documents or the names of collections. They store bytes with an ID and a time.
+
+## The way of a write
+
+`Collection.Write` turns the value into JSON and checks the ID. `internal/folder` finds the open collection, or creates it. Then `internal/shelf` does this:
+
+1. The hash of the ID says which data file has the document.
+2. It takes the lock of this data file. Others can write to other data files meanwhile.
+3. `WriteIfUnchanged` compares the stored version now, so nobody can change it in between.
+4. For a moment, it takes the lock of the journal. The write gets the next number and the current time, and goes to the end of the data file and of the journal. If one of the two fails, both are cut back.
+5. The index of the data file points to the new version. From now on, everybody reads it, and those who wait for changes are told.
+6. With `FlushWrites`, the writer waits until the journal is on the drive. One flush counts for everybody who waits at that time.
+
+Without `FlushWrites`, a goroutine flushes the journal at most a second later.
+
+A delete goes the same way, with a record that says that the document is gone.
+
+If an error leaves it open what is on the drive, for example after a flush that failed, the collection refuses all changes with `ErrUnavailable` until the database is opened again. Reading goes on. To flush again would not help: an operating system can forget what it could not write, and then report success.
+
+## The way of a read
+
+`Collection.Document` finds the data file by the hash, and in its index the position of the latest version. It reads this one record from the file and checks its checksum. There is no cache of documents, because the operating system keeps files that are used often in memory anyway.
+
+The indexes of all data files may use as much memory as `MemoryLimit` says. The index that was not used for the longest time is dropped, and built again from its file when somebody needs it. So a collection can have more documents than fit into memory, and reading then becomes slower. There is also a limit for open files.
+
+## The way of a query
+
+A query goes through all documents of its collection and keeps those that match, then sorts them and applies `After` and `Limit`. It needs memory for the documents of the collection while it runs. `MemoryLimit` does not count that.
+
+A subscription is a query that runs again after a change in its collection. A notice only says that something changed. `Subscription.Next` then runs the query and returns the result if it differs from the one before. Many changes in a short time therefore need only one new query, and a slow reader never slows down a writer.
+
+## Work in the background
+
+An open database has two goroutines of its own. One flushes journals. The other one starts new journals, and splits and cleans data files. Both do one collection after another. If something fails, for example because the drive is full, the second one tries again after a second, and then after twice as long each time, up to a minute.
+
+If writers are faster than this work, they do a part of it themselves, so that journals cannot grow without limit.
+
+`Close` ends the calls that wait and the queries that run, waits for all others, brings everything to the drive and lets go of the locks. After it, opening needs no recovery. A database that nobody closes is not damaged, it only takes longer to open.
+
+## After a crash
+
+Opening a collection that was not closed compares the journal with the data files, and gives each data file the writes that it does not have. What was not written completely is cut off. This starts from the beginning if it is interrupted, and at each moment, everything is in at least one place on the drive.
+
+If something is missing that no crash can explain, a file was damaged. Then the documents that can be affected are reported as unreadable. The storage never shows an older version of a document as if it were the current one when it can know that a newer one is missing. Damage in one data file leaves the documents in all others usable. But a query or a subscription needs the whole collection, so it returns the error until the damage is repaired.
+
+## Reasons for the main decisions
+
+**Many documents in one file, and not one file for each document.** A file for each document needs at least one block of the drive, and several operations for each write. Listing a collection has to open every file. With many documents per file, small documents need little more than their own size, and a query reads few files from beginning to end.
+
+**New versions are appended.** Nothing that was confirmed is ever overwritten in place, so an interrupted write can only damage itself. The price is that files have old versions in them for a while.
+
+**Data files are split by the hash of the ID.** The hash alone says where a document is, so there is no index that could become wrong. All data files grow at the same speed, whatever the IDs look like.
+
+**A journal for each collection.** Writers to different data files share one flush, and flushing takes far longer than writing. The journal is also a second copy of the latest writes, which repairs most damage from a crash. Because each collection has its own, a collection can be a link to another volume, and a problem of one does not stop the others.
+
+**Data files are limited to about 5,000 documents or 4 MB.** They are replaced as a whole when they are split or cleaned, and small ones need little time and space for that. Damage also affects fewer documents.
+
+**One program at a time.** The lock of the folder keeps others out. So everything that is in memory is right, and nobody has to look at the drive whether somebody else changed something. Several programs share a database through the server.
+
+**No goroutine of the storage goes on in the background.** The storage says what there is to do, and the database decides when. That makes it possible to test the storage at each single step, with a simulated disk that loses power, runs full or damages files.
+
+## How it is tested
+
+- `internal/shelf` runs random operations on the simulated disk and stops them at random moments. After each stop, it opens the collection and compares it with what was confirmed. A failure prints a number with which it can be repeated.
+- `replication` and `client` run with their servers in one program, with a network in memory that cuts connections. Time is simulated there, so waiting takes none.
+- `test/standalone` runs the program `opendivdb` in its container image. `test/docker` runs a small program of its own, with a main copy and a backup in two containers.

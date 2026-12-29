@@ -16,7 +16,9 @@ Every change to this project follows the SOLID principles and the Go standards (
 
 ## What this is
 
-A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v4`) for Linux and macOS that stores JSON documents on disk: a collection is a folder, a document is one file, optionally encrypted. The package `replication` keeps a live backup of a database in a second program. The package `server` offers a database to other programs, the package `client` is their SDK, and `cmd/opendivdb` is a program that does all of it with a settings file. (`test/docker` has another `main`, only for its test.) `README.md` describes the public API and its behaviour, `docs/server.md` the program and the SDK.
+A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v4`) for Linux and macOS that stores JSON documents on disk: a collection is a folder with data files that have many documents each, and a journal, optionally encrypted. The package `replication` keeps a live backup of a database in a second program. The package `server` offers a database to other programs, the package `client` is their SDK, and `cmd/opendivdb` is a program that does all of it with a settings file. (`test/docker` has another `main`, only for its test.) `README.md` describes the public API and its behaviour, `docs/server.md` the program and the SDK, `docs/architecture.md` the parts and the reasons for them, `docs/storage.md` the files byte by byte, `docs/encryption.md` the keys, and `docs/replication.md` the live backup.
+
+Linux and macOS only. Collections of versions 1 to 3 cannot be used: they are `ErrUnavailable`.
 
 ## Commands
 
@@ -46,22 +48,21 @@ Run staticcheck with `go run` and the version given above. An installed binary b
 
 ## Architecture
 
-Dependencies point one way: `cmd/opendivdb` → `server` and `replication` → the public API → `repository` → `internal/storage` and `internal/cache`. `server` and `client` do not know each other; both use the public API and `internal/protocol`. `Open` in `database.go` chooses the cipher and puts the parts together. `internal/storage`, `internal/cache` and `internal/names` do not know each other or documents. `internal/folder`, `shelf`, `journal`, `datafile`, `record`, `part` and `disk` are the storage of version 4: a collection has many documents in each file. The public API does not use it yet.
+Dependencies point one way: `cmd/opendivdb` → `server` and `replication` → the public API → `internal/folder` → `internal/shelf` → `internal/datafile` and `internal/journal` → `internal/record` and `internal/disk`. `server` and `client` do not know each other; both use the public API and `internal/protocol`. `Open` in `database.go` chooses the keys and puts the parts together. `docs/architecture.md` has the way of a write, a read and a query.
 
-- **`repository.go`** coordinates files, cache and change notices. Everything that has to stay consistent between them belongs here.
+- **`repository.go`** gives access to the documents until the database is closed, and sends change notices. `lifetime.go` is what `Close` waits for, `background.go` the two goroutines that flush journals and maintain data files, and `damage.go` turns errors of the storage into those of the API.
 - **`query.go`** runs a query with a `matcher`: `everything` or `filter` (`filter.go`). `Collection.Documents` and `Collection.Subscribe` are queries that match everything. A new kind of condition is a new `matcher`. `order.go` sorts what matched and applies `After` and the limit.
-- **`internal/storage`** maps names to files and checks the names. It works with bytes and defines the `Cipher` interface.
-- **`internal/encryption`** has the two implementations of `Cipher`: `AESGCM` and `None`.
-- **`internal/cache`** is a generic least-recently-used cache. It has no goroutine: expired values are dropped when the cache is used.
-- **`internal/names`** has the key by which similar names are recognised.
+- **`internal/folder`** has the lock of the database and its collections: which exist, similar names, and volumes that come and go.
+- **`internal/shelf`** is one collection, and the only place that decides what is confirmed, what recovery does, and which file takes the place of another. It has no goroutine: it calls `NeedsFlush` and `NeedsWork`, and the owner calls `Flush` and `Maintain`. It works with bytes, IDs and times.
+- **`internal/datafile`** and **`internal/journal`** are single files. **`internal/record`** has their format, and defines the interfaces `Keys` and `Cipher`, which `internal/encryption` implements (`Keys` and `Plain`).
+- **`internal/disk`** has every operation on files. `internal/disk/simulated` can lose power, fail, run full, and stop a program after any operation.
+- **`internal/names`** has the key by which similar names are recognised, and **`internal/part`** which hashes belong to a data file.
 - **`internal/identity`** is the file `.opendivdb-identity`, which says which database a folder belongs to, whether it is a main copy or a backup, how far copying got, and in which collections a backup keeps lost documents.
-- **`source.go`, `replica.go`, `stored.go`, `watch.go`** are what the core offers for copying: `Source` for the main copy, `Replica` for the backup, reading past the cache, and what was written or deleted. They know nothing about networks.
-
-The core starts no goroutines, so there is no `Close`.
+- **`source.go`, `replica.go`, `stored.go`, `watch.go`** are what the core offers for copying: `Source` for the main copy, `Replica` for the backup, all documents in the order of their hashes, and what was written, deleted or arrived. They know nothing about networks.
 
 ### `replication`
 
-`Server` (`server.go`, `admission.go`, `answers.go`, `changelog.go`, `arrivals.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
+`Server` (`server.go`, `admission.go`, `answers.go`, `changelog.go`, `arrivals.go`) answers questions, and `Backup` (`backup.go`, `follower.go`, `comparison.go`, `repairs.go`, `status.go`, `client.go`) asks them, one at a time and in one goroutine. The messages are in `protocol.go`.
 
 - A backup follows the numbered changes of a **session**, which is one run of the server. After a new session or too many changes, only a **comparison** finds what it missed.
 - `ListenAndServe` ends everything that it started before it returns. `Run` closes its connection, but the goroutines of Go's HTTP client for it can end a moment later.
@@ -76,21 +77,25 @@ JSON over HTTPS. Only our SDK uses it, so it is not documented as stable. `inter
 
 ### `cmd/opendivdb`
 
-The only part that prints, exits, or knows about settings, signals and environment variables. `settings.go` reads the file, `options.go` checks what a command needs, and `serve.go`, `backup.go` and `promote.go` are the commands. `statuslog.go` turns the status of a backup into lines of the log.
+The only part that prints, exits, or knows about settings, signals and environment variables. `settings.go` reads the file, `options.go` checks what a command needs, and `serve.go`, `backup.go` and `promote.go` are the commands. `statuslog.go` turns the status of a backup into lines of the log. `closing.go` closes the database within the time that is left when the program stops.
 
 ## Rules that are easy to break
 
-- **Document locks** are a fixed set, shared between documents by a hash of the name. Never take a second one while holding one: both names can share a lock. The file and the cache entry of a document change only while its lock is held.
-- **Change notices** are sent after the lock is released. A notice only sets a flag (a channel with room for one value). `Subscription.Next` runs the query itself and compares the result with the previous one.
-- **Similar names** can be the same file, depending on the disk: names that differ only in letter case or in how Unicode builds the letters. Everything kept per document or collection is found by `names.Key` (`internal/names`), never by the plain name, and a cached document counts only if its names match exactly.
-- **Writes** go to a temporary file in `<collection>/.opendivdb`, which is then renamed into place, so readers never see half a document. With `Config.FlushWrites`, the file is flushed before the rename; the folder is not, so a power failure can undo the last writes but not damage a document. The folder is inside the collection because a collection can be a link to another volume. `Open` removes temporary files older than an hour; younger ones can belong to a program that is still running.
-- **Files that may not be documents** (`mayBeOtherFile`: names that start with `.` or end in `.tmp`) are skipped unless they contain a document with that ID. If one is readable, `Open` takes the key as right, but unreadable ones do not make it wrong. Any other file that is not the document its name says is reported as `ErrUnreadable`.
+- **Locks** are always taken in this order. In `internal/folder`: `creating`, `collection.opening`, `mutex`. In `internal/shelf`: `structure`, `member.gate`, `flushing`, `writing`. `Budget.update` can write to other files, so never call it with `writing` or `flushing` held.
+- **The numbers of writes have no gaps**, and each record says in `Proven` which write was known to be on the drive. Recovery relies on both to tell damage from what a crash takes away. A number may only be used again when the old record is gone from every file, and that is on the drive.
+- **Never show an older version** when a newer one can be missing. If in doubt, the documents are unreadable, which is an error and no loss.
+- **A file that a journal names must be on the drive before the journal**, with its name in the folder. An old file goes only after everything that needs it is on the drive somewhere else, also if a removed journal comes back after a power failure.
+- **After a flush that failed, nothing is flushed again.** An operating system can forget what it could not write and then report success. The collection refuses changes until it is opened again (`Shelf.fail`).
+- **Data files are never changed except at their end.** A damaged one gets a follower that takes all new writes, and the damaged file stays. In a backup, `Shelf.Settle` ends that: it renames the damaged file first and lets the follower forget it last, or recovery would take old content for lost writes.
+- **Change notices** are sent in the order of the writes, while the lock of the journal is held, so a callback must not use the collection. A notice only sets a flag (a channel with room for one value). `Subscription.Next` runs the query itself and compares the result with the previous one.
+- **Similar names** can be the same folder, depending on the disk: names that differ only in letter case or in how Unicode builds the letters. Collections are found by their exact name. Before one is created, `names.Key` (`internal/names`) finds similar ones, which is an `OccupiedError`. IDs of documents are compared byte by byte and never become names of files.
+- **An empty folder is no collection**, because it can be the place of a volume that is not mounted. A folder with files that cannot be used is reported as `ErrUnavailable` and never replaced by a new collection.
 - **The counter in the identity file** recognises a main copy that was restored to an earlier state. The server reads the documents of an answer first and then calls `Source.Advance`; the backup calls `Replica.Follow` before it stores them. In any other order, a restored main copy could go unnoticed.
-- **Two things delete documents in a backup, and nothing else.** One is a change with `Change.Deleted`, which only a call of `Delete` sets; a changed document without a file was lost. The other is `comparison.removeMissing`. It asks about each document again, because one that is not in a list may only have been missed, waits until all changes were copied, and then decides for the whole collection whether it is a loss. A collection with a loss is recorded with `Replica.Keep` until nothing is missing in it any more.
+- **Two things delete documents in a backup, and nothing else**, except that `Replica.Settle` says that what is not there was deleted. One is a change with the state `deleted` or `withoutCollection`, because a name is only in the list of changes if somebody wrote or deleted it. The other is `comparison.removeMissing`. It asks about each document again, because one that is not in a list may only have been missed, waits until all changes were copied, and then decides for the whole collection whether it is a loss. A collection with a loss is recorded with `Replica.Keep` until nothing is missing in it any more. If a part of it is damaged in the backup, it stays recorded until the owner moves the folder away. So does a damaged collection that the main copy does not have, although nobody knows what is missing.
+- **A damaged part of a backup may be settled only if it certainly has everything again that the main copy has** (`repairs.go`). The comparison knew the damage before it read the part, the main copy listed the whole collection, no damage of the main copy overlaps the part, no document in it is in doubt, all changes were copied, and the collection is not kept. Whatever can go wrong with a document must call `repairs.doubt`.
 - **The server checks the identity file after reading**, so that an empty folder in the place of the database is an error and not a database without documents.
 - **`Server.WaitForBackup` must never say too early** that a backup has everything. A number in `changesRequest.After` is not enough for that: during a comparison, a backup already asks for the latest changes although documents are missing. So the server counts it only after a request with `Wait`, which a backup never sends while it compares, and after an answer with `Known` false only once it has begun to compare on the same connection. What a backup has stored counts only while its connection is open, because another one may take its place (`arrivals.go`). While somebody waits, `changeLog.hold` keeps documents that change again from moving past the backup.
 - **A changed message or meaning** needs a new version, because both programs are not updated at the same time: in `pathPrefix` (`replication/protocol.go`) between main copy and backup, and in the paths of `internal/protocol` between server and client. The comment there says which additions keep the version.
-- **`WriteIfUnchanged` compares with the file and never with the cache.** A collection can be a link to another one, and the cache entry of one name does not notice a write through the other. A document would be lost.
 - **`OrderBy` and `Where` must agree on which documents have a field.** `fieldOf` (`order.go`) finds it in the same way as `filter.matches`.
 - **The version of a document** (`protocol.VersionOf`) is a hash of its bytes, so everything on the way must keep them as they are. That is why the messages have their own encoder: `encoding/json` can write `<` or a raw message in another way.
 - **The server decodes strictly and the client does not.** An older server must refuse a query that it does not understand instead of answering another one, but an older client can ignore what is added to an answer.
@@ -99,7 +104,7 @@ The only part that prints, exits, or knows about settings, signals and environme
 - **What a stranger can make the server do has a limit**, in memory and time (`connection.go`, the constants in `server.go`). `net/http` alone has gaps, for example it keeps closed HTTP/2 connections until its `IdleTimeout`, so that is not set.
 - **A query of the server runs in `session.calculate`**, because each needs memory for its whole collection. Nothing in it may wait for a client or a change, or it blocks the places of all others. A single query is a subscription for its first result, because only `Subscription.Next` ends when nobody waits for the answer any more. Later results of a subscription are not limited, because `Subscription.Next` waits and calculates in one step.
 - **`serve` stops in a fixed order** (`servers.serve`): first the server for clients, then `WaitForBackup`, and the server for backups last. In any other order, a change can be confirmed to a client and never reach the backup. All of it must end within 9 seconds, because whoever stops the program has to give it 10. Docker does by default, but Docker Desktop kills after 3, so the documentation asks for a longer time.
-- **The last lines of `serve` and `backup` are what people decide by in a switch-over** (`docs/server.md`), so changing their text or order changes the instructions. The line of `serve` claims no more than `WaitForBackup`. What could not be copied is only in the log of the backup, so its last line has the number, or `unknown` if nothing was compared since the start. After a failure, people choose between several backups by the first line of `statuslog.go` or `backup.go` after the latest `up to date` line, so the same is true for these lines, and for when they are written.
+- **The last lines of `serve` and `backup` are what people decide by in a switch-over** (`docs/server.md`), so changing their text or order changes the instructions. The line of `serve` claims no more than `WaitForBackup`. What could not be copied is only in the log of the backup, so its last line has the number, or `unknown` if nothing was compared since the start or copying did not end in time. After a failure, people choose between several backups by the first line of `statuslog.go` or `backup.go` after the latest `up to date` line, so the same is true for these lines, and for when they are written.
 - **No secret in an error or a log**, also not one that somebody wrote in the wrong place. Errors about settings show keys and lines but no values, errors of files go through `withoutPath`, and secrets in options are functions (`hidden`), because `fmt` prints everything else.
 - **A certificate that exists is never changed**, because the clients trust exactly that one.
 - **The program creates files that only its user can read** (`keepFilesPrivate`), because a database may be without encryption. What others may read, such as the certificate and its folder, needs an explicit `Chmod`.
@@ -109,11 +114,9 @@ The only part that prints, exits, or knows about settings, signals and environme
 
 ## File format
 
-The JSON tags of `opendivdb.Document` are the keys in the files, so renaming one breaks existing databases. The messages between server and client have a type of their own, `protocol.Document`. Version 1 files have `Id` instead of `ID` (the JSON decoder ignores case) and no `Collection`, which is filled in from the folder.
+`docs/storage.md` has the format byte by byte. Each file has its version in the header, and a newer one is `record.ErrNewerVersion`: the file is left alone, because it is not damaged. The messages between server and client have a type of their own, `protocol.Document`.
 
-Encrypted files start with the header `ODIVDB\x00\x01`. Files without it are read as the format of versions 1 and 2 (`old_format.go`): AES in ECB mode, padded with zero bytes. Those versions also removed zero bytes that belonged to the content, so reading tries to put them back until the result is valid JSON.
-
-`testdata/` holds databases written by each version, including this one. Never regenerate or edit them; they prove that existing files stay readable. If the format changes, add a new one.
+`testdata/` is for databases written by released versions, which prove that existing files stay readable. Never regenerate or edit one. If the format changes, add a new one.
 
 ## Tests
 
@@ -122,4 +125,7 @@ Encrypted files start with the header `ODIVDB\x00\x01`. Files without it are rea
 - Both sides of `replication`, and `client` with `server`, run in one bubble, connected in memory by `internal/testnetwork` with the real encryption. It can cut or slow down connections. Tests of `server` and `client` set its `SendBuffer`, because two sides that say goodbye at the same moment block each other without one.
 - `client/same_behaviour_test.go` runs the same tests against the package and the SDK. What both offer is tested there.
 - The tests of `cmd/opendivdb` build the program and run it, and search everything that it writes for secrets.
+- `TestCrashes`, `TestCrashesWithManyWriters` and `TestDamage` in `internal/shelf` run random operations on the simulated disk. A failure prints its seed: `go test ./internal/shelf -run 'TestDamage$' -seed N`. After a change in `internal/shelf` or below, run each with `-duration 10m -timeout 60m`.
+- A new operation of `internal/shelf` belongs into this simulation, and has to be stopped after each single operation of the disk once.
+- `internal/testdamage` damages files of a real database for the tests above the storage.
 - In `replication`, changes that are noticed together have no order, so a test that needs one waits after each write.
