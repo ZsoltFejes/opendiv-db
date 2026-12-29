@@ -246,7 +246,7 @@ The context of `Subscribe` is only for starting. The subscription lasts until `U
 1. Stop the program that uses the folder of the database, for good: [only one program may use it](#settings).
 2. Make a copy of the folder with `cp -RLp data data-copy`. With `L`, it also has the documents of a collection that is a link to another folder.
 3. Write the encryption key and the salt that the program used into the files of the settings, and set `database.path` to the folder. If the database is not encrypted, write `encrypted: false` below `database:` instead.
-4. Make sure that the user who runs `opendivdb` may write to the folder and everything in it. If nobody else should read it, use `chmod -R go-rwx data`: files that exist already keep their permissions.
+4. Make sure that the user who runs `opendivdb` may write to the folder and everything in it. If nobody else should read it, use `chmod -R go-rwx data`, and the same for folders that collections link to: files that exist already keep their permissions.
 5. Start `serve`, and look for documents that you know before you change any program. **A wrong `database.path` is no error**: `serve` creates the folder and offers an empty database. These lines print what is there:
 
    ```go
@@ -568,21 +568,23 @@ The backup can take over. Some of the last changes can be missing then, and no l
 
 1. Make sure that the old main copy is really off and cannot come back, for example after a restart or when the network works again. If you cannot reach it, that does not mean that nobody else can.
 2. Stop `backup` and copy its folder, as above. If you have several backups, do that with each.
-3. Find out how long the backup worked, for each if you have several. In its whole log, also from before the last start, find the latest `up to date` line, and after it the first of these lines:
+3. Find out how long the backup worked, for each if you have several. In its log since its folder was last empty, also from before the last start, find the latest `up to date` line, and after it the first of these lines:
 
    | First line after the latest `up to date` line | The backup worked |
    |---|---|
    | `nothing can be copied at the moment` | Until then. It can take up to 3 minutes until this line shows that the main copy is gone |
    | `stopping` | Until then |
-   | `not up to date for more than an hour` | Until an hour before |
+   | `not up to date for more than an hour` | Until then, minus the time in `for` |
    | `starting the backup`, or none of these | Until it was killed, and nobody knows when that was |
    | There is no `up to date` line | Never completely: documents of any age can be missing |
 
    Nothing after this line counts, not even `stopping` with `not_copied=0`. The time of the `up to date` line does not count either, because it is only written after a start or an interruption.
 
+   **Compare the time that you found with the time when the main copy failed**, which the errors of your programs show. If it is more than 3 minutes later, the system of the backup was paused, for example a virtual machine or a laptop, or its clock is wrong. Then nobody knows how long this backup worked, as if it had been killed.
+
    If the backup worked until the main copy failed, usually only changes of the last moment are missing. It can be more if clients wrote without a pause, and documents after `not copied` are missing or older.
 4. If you have several backups, take the one that worked longest. Less than 3 minutes are no difference: take one without `not copied` then.
-   - Take one from the last two rows only if no other worked until the main copy failed, and one from the last row only if there is nothing else. The logs cannot say then which one is the best. `ls -lt data/room-42 | head` shows what a backup has stored last in a collection.
+   - Take one that was killed or paused, or one from the last row, only if no other worked until the main copy failed, and one from the last row only if there is nothing else. The logs cannot say then which one is the best. `ls -lt data/room-42 | head` shows what a backup has stored last in a collection.
    - Then count the files of each: `find -L data -type f | wc -l`. If another backup has clearly more, find out why before you go on. Equal numbers prove nothing, because they do not show documents that were overwritten.
    - Keep the folders of all others until you have checked the documents.
 5. Go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
@@ -619,7 +621,7 @@ tar -C data-copy -c -f - -T missing.txt | tar -C data -x -k -P -p -f -
 
 With `-k`, this replaces no document that the main copy has. On Linux, `File exists` can say so, for example if `Apple` and `apple` are the same on its disk. Start `serve` and `backup` again.
 
-Names with a line break or another control character are not in the list. This shows them, and you have to copy their files by hand:
+On a Mac, `tar` leaves out names that start with `._`, so copy their files by hand. Names with a line break or another control character are not in the list. This shows them, and you have to copy their files by hand:
 
 ```sh
 find -L data-copy -type f -path '*[[:cntrl:]]*'
