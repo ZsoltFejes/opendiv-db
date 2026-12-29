@@ -19,14 +19,22 @@ The key of an existing database cannot be changed. Create a new database with th
 ## How it works
 
 1. The main key of the database is derived from `EncryptionKey` and `Salt` with HKDF-SHA-256.
-2. Each file has a random salt of 32 bytes in its header. Its own key is derived from the main key and this salt, again with HKDF-SHA-256.
-3. Each record in a file is encrypted with AES-256-GCM and a random nonce of 12 bytes. The head of a record, which has the ID and the time, and the body with the data are encrypted separately, so that the index of a file can be built without the data.
+2. Each file has a random salt of 32 bytes in its header. Its own key is derived from the main key, this salt and the ID of the collection, which is random too, again with HKDF-SHA-256.
+3. Each record in a file is encrypted with AES-256-GCM. The head of a record, which has the ID and the time, and the body with the data are encrypted separately, each with a random nonce of 12 bytes, so that the index of a file can be built without the data.
 
-Each file has its own key because random nonces must not repeat with the same key. With a single key for the whole database, that would become too likely after about 4 billion records. A file never has that many.
+Each file has its own key because random nonces must not repeat with the same key. With a single key for the whole database, that would become too likely after about 2 billion records. A file never has that many.
 
-AES-GCM also notices every change. The kind and number of the file, the position and the lengths of the record are authenticated with its head, and the head is authenticated with the body. So a record cannot be changed, moved within its file, copied to another file, or combined with the body of another one.
+AES-GCM also notices every change of a record. Records that are missing at the end of a file are noticed because the list of data files has the length of each. The kind and number of the file, the position and the lengths of the record are authenticated with its head, and the head is authenticated with the body. So a record cannot be changed, moved within its file, copied to another file, or combined with the body of another one. Because all files of a collection have its ID, a file of another collection is not accepted either.
 
-The header of each file has a value that is derived from the same main key and the salt of the file, but for another purpose. It shows whether the key is right and says nothing about the key itself. `Open` returns `ErrWrongKey` because of this value. The header also has a checksum, so that a damaged header is not mistaken for a wrong key.
+The header of each file has a value that is derived from the same main key, salt and ID, but for another purpose. It shows whether the key is right and says nothing about the key itself. `Open` returns `ErrWrongKey` because of this value. The header also has a checksum, so that a damaged header is not mistaken for a wrong key.
+
+These are the inputs of HKDF-SHA-256:
+
+| Result | Secret | Salt | Info | Bytes |
+|---|---|---|---|---|
+| Main key | `EncryptionKey` | `Salt` | `opendiv-db 4 database` | 32 |
+| Key of a file | Main key | Salt of the file, then ID of the collection | `opendiv-db 4 file` | 32 |
+| Value in the header | Main key | Salt of the file, then ID of the collection | `opendiv-db 4 check` | 16 |
 
 ## What it protects from
 
