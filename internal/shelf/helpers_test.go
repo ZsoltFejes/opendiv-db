@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"flag"
 	"fmt"
 	"math/rand/v2"
 	"runtime/debug"
@@ -22,9 +23,14 @@ import (
 
 const folder = "db/Orders"
 
-// The tests open small collections very often and keep nothing, so by default the garbage collector would take most of the time.
+// The tests open small collections very often and keep nothing, so by default the garbage collector would take most of the time. The limit
+// keeps what they leave from filling the memory of the computer. Benchmarks measure what a program gets by default.
 func TestMain(m *testing.M) {
-	debug.SetGCPercent(1000)
+	flag.Parse()
+	if flag.Lookup("test.bench").Value.String() == "" {
+		debug.SetGCPercent(1000)
+		debug.SetMemoryLimit(200 << 20)
+	}
 	m.Run()
 }
 

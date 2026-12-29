@@ -10,9 +10,11 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
@@ -502,4 +504,35 @@ func TestFollowerWithoutReadableJournal(t *testing.T) {
 	expectStates(t, s, map[string]string{"old": "unreadable"})
 	write(t, s, "new", "2")
 	expectStates(t, s, map[string]string{"old": "unreadable", "new": "2"})
+}
+
+// A follower gets its writes from journals that have those of all files. Documents of other files must not be in it, because they would be
+// found twice after a split.
+func TestFollowerGetsOnlyItsPart(t *testing.T) {
+	d := newDisk(t)
+	settings := splitting()
+	s := open(t, d, settings)
+	split(t, s, 2)
+	d.Restart()
+	s = open(t, d, settings)
+	damageRecord(t, d, folder+"/"+datafile.Name(s.DataFiles()[0]), 0)
+	for range s.After(0, "") { // This reads all files.
+	}
+	if len(s.DamagedFiles()) != 1 {
+		t.Fatalf("the files %v are damaged, want one", s.DamagedFiles())
+	}
+	for number, covered := range s.Parts() {
+		header, err := datafile.ReadHeader(d, folder, number, settings.Keys)
+		check(t, err)
+		file, err := datafile.Open(d, folder, header, datafile.Extent{}, false, settings.Keys)
+		check(t, err)
+		records, _, err := file.Search(record.HeaderSize)
+		check(t, err)
+		check(t, file.Close())
+		for _, one := range records {
+			if !covered.Covers(part.Hash(one.ID)) {
+				t.Errorf("file %d has document %s of another file", number, one.ID)
+			}
+		}
+	}
 }

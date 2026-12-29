@@ -578,10 +578,11 @@ func TestCutJournalFromList(t *testing.T) {
 	}
 }
 
-// failingSize is a disk that cannot tell the size of data files.
+// failingSize is a disk that cannot tell the size of data files after it did so a few times.
 type failingSize struct {
 	*countedDisk
 	isFailing bool
+	remaining int
 }
 
 type failingSizeFile struct {
@@ -598,36 +599,47 @@ func (f *failingSize) Open(path string) (disk.File, error) {
 }
 
 func (f failingSizeFile) Size() (int64, error) {
-	if f.disk.isFailing {
+	if f.disk.isFailing && f.disk.remaining == 0 {
 		return 0, errTest
 	}
+	f.disk.remaining--
 	return f.File.Size()
 }
 
-// The size is needed in two places, after closing and after a crash.
+// The size is needed in two places, after closing and after a crash, and more than once in each.
 func TestFailedSizeLeavesNoOpenFile(t *testing.T) {
 	for name, isClosed := range map[string]bool{"closed": true, "killed": false} {
-		d := newDisk(t)
-		s := open(t, d, plain())
-		write(t, s, "apple", "1")
-		if isClosed {
-			check(t, s.Close())
+		for remaining, isOpen := 0, false; !isOpen; remaining++ {
+			d := newDisk(t)
+			s := open(t, d, plain())
+			write(t, s, "apple", "1")
+			if isClosed {
+				check(t, s.Close())
+			}
+			d.Restart()
+			before := allFiles(t, d)
+			failing := &failingSize{&countedDisk{Disk: d}, true, remaining}
+			opened, err := shelf.Open(failing, folder, plain())
+			failing.isFailing = false
+			if isOpen = err == nil; isOpen {
+				if remaining < 2 {
+					t.Errorf("%s: Open needs the size only %d times", name, remaining)
+				}
+				expect(t, opened, map[string]string{"apple": "1"})
+				continue
+			}
+			if !errors.Is(err, errTest) || !errors.Is(err, shelf.ErrUnavailable) {
+				t.Errorf("%s, after %d calls: Open returned %v, want ErrUnavailable and the error of Size", name, remaining, err)
+			}
+			if failing.open != 0 {
+				t.Errorf("%s, after %d calls: %d files are still open", name, remaining, failing.open)
+			}
+			if remaining == 0 && !maps.Equal(allFiles(t, d), before) {
+				t.Errorf("%s: Open changed files", name)
+			}
+			opened, err = shelf.Open(failing, folder, plain())
+			check(t, err)
+			expect(t, opened, map[string]string{"apple": "1"})
 		}
-		d.Restart()
-		before := allFiles(t, d)
-		failing := &failingSize{&countedDisk{Disk: d}, true}
-		if _, err := shelf.Open(failing, folder, plain()); !errors.Is(err, errTest) || !errors.Is(err, shelf.ErrUnavailable) {
-			t.Errorf("%s: Open returned %v, want ErrUnavailable and the error of Size", name, err)
-		}
-		if failing.open != 0 {
-			t.Errorf("%s: %d files are still open", name, failing.open)
-		}
-		if !maps.Equal(allFiles(t, d), before) {
-			t.Errorf("%s: Open changed files", name)
-		}
-		failing.isFailing = false
-		opened, err := shelf.Open(failing, folder, plain())
-		check(t, err)
-		expect(t, opened, map[string]string{"apple": "1"})
 	}
 }

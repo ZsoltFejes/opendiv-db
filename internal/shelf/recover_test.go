@@ -984,3 +984,18 @@ func TestInterruptedRecoveryKeepsLeftovers(t *testing.T) {
 		}
 	}
 }
+
+func TestLongestStateCounts(t *testing.T) {
+	journalWith := func(first, last uint64) journal.Content {
+		content := journal.Content{Start: &journal.Start{First: first, Files: []journal.FileInfo{{Number: 1, Salt: make([]byte, 16)}}}}
+		for number := first; number <= last; number++ {
+			content.Records = append(content.Records, record.Record{Kind: record.Document, Number: number, ID: fmt.Sprint(number)})
+		}
+		return content
+	}
+	for _, journals := range [][]journal.Content{{journalWith(1, 2), journalWith(10, 12)}, {journalWith(10, 12), journalWith(1, 2)}} {
+		if last, err := shelf.LastReached(journals...); last != 12 || err != nil {
+			t.Errorf("the last write is %d, %v, want 12", last, err)
+		}
+	}
+}

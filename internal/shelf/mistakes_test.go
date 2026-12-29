@@ -1158,3 +1158,70 @@ func TestInterruptedCreationIsNoLoss(t *testing.T) {
 		}
 	}
 }
+
+// The earlier journal is deleted after a new one has begun, but a power failure can bring it back. If a data file is damaged too, that
+// journal can have the only copy of a document, so the file that follows gets all writes of both.
+func TestReturnedJournalHelpsDamagedFile(t *testing.T) {
+	t.Parallel()
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "apple", "1")
+	check(t, s.Flush())
+	earlier := files(t, d, ".journal")[0]
+	content := d.Content(earlier)
+	check(t, s.Close()) // This starts a new journal.
+	s = open(t, d, plain())
+	write(t, s, "pear", "2")
+	check(t, s.Flush())
+	d.Restart()
+	if slices.Contains(files(t, d, ".journal"), earlier) {
+		t.Fatal("the earlier journal is still there")
+	}
+	d.SetContent(earlier, content)
+	path := files(t, d, ".data")[0]
+	d.SetContent(path, d.Content(path)[:record.HeaderSize])
+	s = open(t, d, plain())
+	if len(s.DamagedFiles()) != 1 {
+		t.Errorf("the files %v are damaged, want one", s.DamagedFiles())
+	}
+	for id, want := range map[string]string{"apple": "1", "pear": "2"} {
+		if found, err := s.Read(id); err != nil || string(found.Data) != want {
+			t.Errorf("%s has %q, %v, want %s", id, found.Data, err, want)
+		}
+	}
+}
+
+// A journal comes back that was deleted long ago, so the writes between it and the current one are missing. Recovery must not go on from the
+// old one, also if it was interrupted before the new journal has a list of the data files.
+func TestOldJournalDoesNotWin(t *testing.T) {
+	t.Parallel()
+	d := newDisk(t)
+	want := map[string]string{}
+	var path, content string
+	for _, id := range []string{"apple", "pear", "plum"} {
+		s := open(t, d, plain())
+		want[id] = "1"
+		write(t, s, id, "1")
+		if path == "" {
+			path = files(t, d, ".journal")[0]
+			content = string(d.Content(path))
+		}
+		check(t, s.Close())
+	}
+	want["apple"] = "2"
+	write(t, open(t, d, plain()), "apple", "2")
+	d.Restart()
+	for operation, isComplete := 0, false; !isComplete; operation++ {
+		interrupted := d.Clone(rand.New(rand.NewPCG(1, 1)))
+		interrupted.StopAfter(operation)
+		_, err := shelf.Open(interrupted, folder, plain())
+		isComplete = err == nil
+		interrupted.Restart()
+		interrupted.SetContent(path, []byte(content))
+		s, err := shelf.Open(interrupted, folder, plain())
+		if err != nil {
+			t.Fatalf("interrupted at operation %d: %v", operation, err)
+		}
+		expect(t, s, want)
+	}
+}

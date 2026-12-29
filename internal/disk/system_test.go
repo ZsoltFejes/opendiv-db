@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
@@ -15,6 +16,9 @@ import (
 
 // lockPath makes the test program lock a file and wait until it is killed.
 const lockPath = "OPENDIVDB_TEST_LOCK"
+
+// limitFiles makes a test change how many files its program can open.
+const limitFiles = "OPENDIVDB_TEST_LIMIT_FILES"
 
 func TestMain(m *testing.M) {
 	if path := os.Getenv(lockPath); path != "" {
@@ -103,5 +107,28 @@ func TestFolderFlushIsReal(t *testing.T) {
 	}
 	if err := (disk.System{}).FlushFolder(os.DevNull); err == nil {
 		t.Error("FlushFolder did not try to flush")
+	}
+}
+
+// The test program sets a limit for itself, so it runs in a program of its own.
+func TestOpenFileLimit(t *testing.T) {
+	if os.Getenv(limitFiles) == "" {
+		program := exec.Command(os.Args[0], "-test.run=^TestOpenFileLimit$")
+		program.Env = append(os.Environ(), limitFiles+"=yes")
+		if output, err := program.CombinedOutput(); err != nil {
+			t.Errorf("%v: %s", err, output)
+		}
+		return
+	}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	limit.Cur = 123
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := disk.OpenFileLimit(); found != 123 || err != nil {
+		t.Errorf("OpenFileLimit returned %d, %v, want 123", found, err)
 	}
 }

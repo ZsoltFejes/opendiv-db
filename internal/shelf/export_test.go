@@ -147,5 +147,28 @@ func NewShare(limit int64, weigh func(*datafile.File) int64, giveUp func(*datafi
 // Update notes a use of a file without an owner.
 func (s *share) Update(file *datafile.File) { s.update(nil, file) }
 
+// OpenFilesFor returns the default for the open files of a Budget.
+func OpenFilesFor(limit uint64, err error) int64 { return openFilesFor(limit, err) }
+
 // Limits returns the limits for the memory and for the open files.
 func (b *Budget) Limits() (memory, openFiles int64) { return b.memory.limit, b.handles.limit }
+
+// JournalSize returns the length of the current journal.
+func (s *Shelf) JournalSize() int64 {
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	return s.journal.Size()
+}
+
+// Kill gives up all files without writing anything, as if the program had ended.
+func (s *Shelf) Kill() error { return s.release() }
+
+// LastReached returns the last write that can be reached from the start of any of the journals.
+func LastReached(journals ...journal.Content) (uint64, error) {
+	known, err := newPast(journals)
+	if err != nil {
+		return 0, err
+	}
+	reached, _ := known.latest()
+	return reached.last, nil
+}

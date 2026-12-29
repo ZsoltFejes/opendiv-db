@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 )
 
 // Budget limits what the data files of several collections use together: the memory of their indexes, and the open files. What was not
@@ -17,8 +18,13 @@ type Budget struct {
 	memory, handles *share
 }
 
-// NewBudget returns a Budget for so many bytes of memory and so many open files. A value of 0 stands for the default.
+// NewBudget returns a Budget for so many bytes of memory and so many open files. A value of 0 stands for the default, which is 64 MB, and
+// a part of the files that the program can have open.
 func NewBudget(memoryLimit int64, openFiles int) *Budget {
+	mostFiles := int64(openFiles)
+	if mostFiles == 0 {
+		mostFiles = openFilesFor(disk.OpenFileLimit())
+	}
 	return &Budget{
 		memory: &share{
 			limit: cmp.Or(memoryLimit, 64<<20),
@@ -29,7 +35,7 @@ func NewBudget(memoryLimit int64, openFiles int) *Budget {
 			},
 		},
 		handles: &share{
-			limit: int64(cmp.Or(openFiles, 256)),
+			limit: mostFiles,
 			weigh: countHandle,
 			giveUp: func(file *datafile.File) error {
 				_, err := file.CloseHandle()
@@ -37,6 +43,15 @@ func NewBudget(memoryLimit int64, openFiles int) *Budget {
 			},
 		},
 	}
+}
+
+// openFilesFor returns how many files may be open in a program with a limit. A file is flushed before it is closed, so writes to more files
+// than that are slow. The rest is for what else the program does. The error says that the limit is not known.
+func openFilesFor(limit uint64, err error) int64 {
+	if err != nil {
+		return 256
+	}
+	return int64(min(max(limit/4, 64), 4096))
 }
 
 func countMemory(file *datafile.File) int64 {

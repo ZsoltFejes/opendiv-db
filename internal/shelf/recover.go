@@ -10,6 +10,7 @@ import (
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
 
@@ -273,12 +274,12 @@ func (r *recovery) openMembers() error {
 	}
 	s.members.Store(newMembers(files)) // From here on, release closes them.
 	for _, one := range files {
-		size, err := one.size()
+		_, err := one.size() // Opening a file that is too short is an error.
 		if err != nil && !errors.Is(err, record.ErrDamaged) {
 			return err
 		}
 		number := one.file.Header().Number
-		r.damaged[one] = err != nil || size < one.flushed.Length || !r.past.reaches(one.last, r.state) || r.past.damaged[number]
+		r.damaged[one] = err != nil || !r.past.reaches(one.last, r.state) || r.past.damaged[number]
 		if r.damaged[one] && !slices.Contains(r.state.start.Damaged, number) {
 			// Until another file follows it, only the start of the new journal says so, even if the file can be read again.
 			r.state.start.Damaged = append(slices.Clone(r.state.start.Damaged), number)
@@ -345,10 +346,15 @@ func (r *recovery) write(added record.Record) error {
 // nobody knows whether it is on the drive. A file that is damaged stays as it is, and another one follows it.
 func (r *recovery) completeFiles() error {
 	s := r.shelf
-	for _, one := range s.members.Load().sorted {
+	known := s.members.Load()
+	writes, err := r.writesByFile(known)
+	if err != nil {
+		return err
+	}
+	for _, one := range known.sorted {
 		if r.damaged[one] {
 			follower, err := s.createMember(followerOf(one, func(file *datafile.File) error {
-				return file.Append(r.past.writesOf(one.part, r.state.last)...)
+				return file.Append(writes[one]...)
 			}))
 			if err != nil {
 				return err
@@ -358,7 +364,7 @@ func (r *recovery) completeFiles() error {
 				return fmt.Errorf("closing damaged file: %w", err)
 			}
 			one = follower
-		} else if err := r.completeFile(one); err != nil {
+		} else if err := completeFile(one, writes[one]); err != nil {
 			return err
 		}
 		// This flushes the file. It is opened again when it is needed.
@@ -371,9 +377,26 @@ func (r *recovery) completeFiles() error {
 	return s.flushFolder()
 }
 
-func (r *recovery) completeFile(one *member) error {
-	writes := r.past.between(one.last, r.state.last)
-	missing := slices.DeleteFunc(writes, func(found record.Record) bool { return !isIn(one.part, found) })
+// writesByFile returns for each file the same as past.writesOf for its part. It looks at each write only once, because there can be many
+// files and many writes.
+func (r *recovery) writesByFile(known *members) (map[*member][]record.Record, error) {
+	writes := make(map[*member][]record.Record, len(known.sorted))
+	for _, found := range r.past.between(r.state.start.First-1, r.state.last) {
+		if !isIn(part.Part{}, found) {
+			continue
+		}
+		target, err := known.find(part.Hash(found.ID))
+		if err != nil {
+			return nil, err
+		}
+		writes[target] = append(writes[target], found)
+	}
+	return writes, nil
+}
+
+// completeFile adds those of the writes that are behind the flushed part. None of them can be missing, or the file would be damaged.
+func completeFile(one *member, writes []record.Record) error {
+	missing := slices.DeleteFunc(writes, func(found record.Record) bool { return found.Number <= one.last })
 	if err := one.file.Append(missing...); err != nil {
 		return err
 	}

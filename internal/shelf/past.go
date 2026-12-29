@@ -160,14 +160,12 @@ type state struct {
 	last  uint64
 }
 
-// latest returns the last state that can be reached from the start of a journal without a missing write. If there are several ways to
-// it, the longest one counts, because the writes on it can be the only copies of what a data file had. The state has the writes directly
-// before its start too, because a data file can need them. Latest reports false if no list of data files can be reached.
+// latest returns the last state that can be reached from the start of a journal without a missing write. The state has all writes directly
+// before its start too, because they can be the only copies of what a data file had. Latest reports false if no list of data files can be
+// reached.
 func (p *past) latest() (latest state, found bool) {
 	for _, start := range p.starts {
-		reached := p.walk(start)
-		isBetter := reached.last > latest.last || reached.last == latest.last && reached.start.First <= latest.start.First
-		if reached.files != nil && (!found || isBetter) {
+		if reached := p.walk(start); reached.files != nil && (!found || reached.last > latest.last) {
 			latest, found = reached, true
 		}
 	}

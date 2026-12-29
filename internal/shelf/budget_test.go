@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"math/rand/v2"
 	"path/filepath"
 	"runtime"
@@ -200,7 +201,9 @@ func TestLargeCollectionNeedsFewFiles(t *testing.T) {
 	check(t, created.Close())
 	for _, name := range []string{"after a crash", "after closing"} {
 		d := &dataDisk{Disk: prepared}
-		s := open(t, d, plain())
+		settings := plain()
+		settings.Budget = shelf.NewBudget(0, 256)
+		s := open(t, d, settings)
 		if d.most > 3 {
 			t.Errorf("%s: opening needs %d data files at once", name, d.most)
 		}
@@ -217,7 +220,8 @@ func TestLargeCollectionNeedsFewFiles(t *testing.T) {
 		}
 		if name == "after a crash" {
 			prepared.Restart()
-			s = open(t, d, plain())
+			settings.Budget = shelf.NewBudget(0, 256)
+			s = open(t, d, settings)
 		}
 		check(t, s.Close())
 	}
@@ -400,8 +404,26 @@ func TestManyFilesNeedLittleMemory(t *testing.T) {
 }
 
 func TestDefaultBudget(t *testing.T) {
-	if memory, openFiles := shelf.NewBudget(0, 0).Limits(); memory != 64<<20 || openFiles != 256 {
-		t.Errorf("the default is %d bytes and %d files, want 64 MB and 256", memory, openFiles)
+	want := shelf.OpenFilesFor(disk.OpenFileLimit())
+	if memory, openFiles := shelf.NewBudget(0, 0).Limits(); memory != 64<<20 || openFiles != want {
+		t.Errorf("the default is %d bytes and %d files, want 64 MB and %d", memory, openFiles, want)
+	}
+	if _, openFiles := shelf.NewBudget(0, 7).Limits(); openFiles != 7 {
+		t.Errorf("there is a limit of %d files, want 7", openFiles)
+	}
+}
+
+// The rest of the program needs files too, for example for its network connections.
+func TestOpenFilesForLimitOfTheProgram(t *testing.T) {
+	for limit, want := range map[uint64]int64{
+		0: 64, 100: 64, 256: 64, 260: 65, 1024: 256, 10_240: 2560, 16_384: 4096, 1_048_576: 4096, math.MaxUint64: 4096,
+	} {
+		if got := shelf.OpenFilesFor(limit, nil); got != want {
+			t.Errorf("a program that can open %d files gets %d, want %d", limit, got, want)
+		}
+	}
+	if got := shelf.OpenFilesFor(0, errors.New("unknown")); got != 256 {
+		t.Errorf("without an answer of the system, there are %d files, want 256", got)
 	}
 }
 

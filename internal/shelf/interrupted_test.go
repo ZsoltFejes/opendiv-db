@@ -243,3 +243,33 @@ func TestOldWriteStaysAwayDuringRecovery(t *testing.T) {
 		})
 	}
 }
+
+// While recovery is interrupted, the last writes are in the journal and in the data file at each moment, so one changed byte takes nothing
+// away.
+func TestInterruptedRecoveryKeepsTwoCopies(t *testing.T) {
+	t.Parallel()
+	interruptions(t, 1, false, func() *simulated.Disk {
+		d := newDisk(t)
+		write(t, open(t, d, plain()), "apple", "1")
+		d.Restart()
+		return d
+	}, func(t *testing.T, d *simulated.Disk, isPowerFailure bool) {
+		if isPowerFailure {
+			return // It can take away the end of the data file.
+		}
+		before := allFiles(t, d)
+		for _, path := range files(t, d, ".journal") {
+			content := before[path]
+			for place := 0; place < len(content); place += 13 {
+				restoreFiles(t, d, before)
+				changed := []byte(content)
+				changed[place] ^= 1
+				d.SetContent(path, changed)
+				if got := state(t, open(t, d, plain()), "apple"); got != "1" {
+					t.Fatalf("with byte %d of %s changed, the document is %s, want 1", place, path, got)
+				}
+				d.Restart()
+			}
+		}
+	})
+}

@@ -126,3 +126,12 @@ func (System) InPlace(path string, lock Lock) (bool, error) {
 	}
 	return os.SameFile(wanted, found), nil
 }
+
+// OpenFileLimit returns how many files this program can have open at the same time.
+func OpenFileLimit() (uint64, error) {
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		return 0, fmt.Errorf("reading the limit for open files: %w", err)
+	}
+	return limit.Cur, nil
+}
