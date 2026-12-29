@@ -43,29 +43,32 @@ func TestEncodeKeepsData(t *testing.T) {
 		"invalid UTF-8":     "{\"Text\":\"\xff\"}",
 		"escaped surrogate": `{"Text":"\ud800"}`,
 	} {
-		sent := document("a", data)
+		sent := protocol.DocumentOf(document("a", data))
 
-		var received opendivdb.Document
+		var received protocol.Document
 		sendAndReceive(t, sent, &received)
-		var list []opendivdb.Document
-		sendAndReceive(t, []opendivdb.Document{sent, sent}, &list)
+		var list []protocol.Document
+		sendAndReceive(t, []protocol.Document{sent, sent}, &list)
 		var message protocol.Message
 		sendAndReceive(t, protocol.Message{Changed: []protocol.Placed{{Position: 3, Document: sent}}}, &message)
 		var query protocol.Query
-		sendAndReceive(t, &protocol.Query{After: &sent, Limit: &limit}, &query)
+		sendAndReceive(t, &protocol.Query{After: &protocol.Start{ID: sent.ID, Data: sent.Data}, Limit: &limit}, &query)
 
-		for place, document := range map[string]opendivdb.Document{
-			"document": received, "list": list[1], "message": message.Changed[0].Document, "query": *query.After,
+		for place, document := range map[string]protocol.Document{
+			"document": received, "list": list[1], "message": message.Changed[0].Document,
 		} {
 			if !reflect.DeepEqual(document, sent) {
 				t.Errorf("%s in %s: got %+v, want %+v", name, place, document, sent)
 			}
 		}
+		if query.After.ID != sent.ID || !bytes.Equal(query.After.Data, sent.Data) {
+			t.Errorf("%s in query: got %+v, want %+v", name, query.After, sent)
+		}
 	}
 }
 
 func TestEncodeWritesOneLine(t *testing.T) {
-	line := encode(t, document("a\nb", "{\n\t\"Text\": \"a b\"\n}"))
+	line := encode(t, protocol.DocumentOf(document("a\nb", "{\n\t\"Text\": \"a b\"\n}")))
 	want := `{"ID":"a\nb","Collection":"Messages","Updated_at":"2026-12-28T10:00:00.123456789Z","Data":{"Text":"a b"}}` + "\n"
 	if line != want {
 		t.Errorf("got  %s\nwant %s", line, want)
@@ -77,14 +80,14 @@ func TestEncodeKeepsMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	after := document("a", `{"Number":1}`)
+	number := json.RawMessage(`{"Number":1}`)
 	zero, negative := 0, -1
 	for _, sent := range []any{
 		&protocol.Query{},
 		&protocol.Query{
 			Where:   &protocol.Filter{Field: "<é>\u2028", Operator: opendivdb.LessOrEqual, Value: value},
 			OrderBy: &protocol.Order{Field: "", Direction: opendivdb.Descending},
-			After:   &after,
+			After:   &protocol.Start{ID: "a", Data: number},
 			Limit:   &zero,
 		},
 		&protocol.Query{
@@ -94,7 +97,7 @@ func TestEncodeKeepsMessages(t *testing.T) {
 		},
 		&protocol.Message{},
 		&protocol.Message{Complete: true},
-		&protocol.Message{Removed: []string{"a", "<é>\u2028"}, Changed: []protocol.Placed{{Position: 0, Document: after}}},
+		&protocol.Message{Removed: []string{"a", "<é>\u2028"}, Changed: []protocol.Placed{{Position: 0, Document: protocol.DocumentOf(document("a", string(number)))}}},
 		&protocol.Message{Problem: &protocol.Problem{Code: "code", Message: "a \"text\""}},
 		&protocol.Failure{Problem: protocol.Problem{Code: "code", Message: "text"}},
 	} {
@@ -115,8 +118,8 @@ func TestEncodeFailure(t *testing.T) {
 
 func TestEncodeRefusesTextsThatJSONWouldChange(t *testing.T) {
 	const invalid = "a\xffb"
-	misnamed := document(invalid, `1`)
-	inMisnamedCollection := document("a", `1`)
+	misnamed := protocol.DocumentOf(document(invalid, `1`))
+	inMisnamedCollection := protocol.DocumentOf(document("a", `1`))
 	inMisnamedCollection.Collection = invalid
 	filter := func(change func(filter *protocol.Filter)) protocol.Query {
 		filter := protocol.Filter{Field: "Text", Operator: opendivdb.Equal, Value: protocol.Value{Type: "text", Text: "a"}}
@@ -129,10 +132,10 @@ func TestEncodeRefusesTextsThatJSONWouldChange(t *testing.T) {
 	}{
 		"document ID":     {misnamed, opendivdb.ErrInvalidName},
 		"collection":      {inMisnamedCollection, opendivdb.ErrInvalidName},
-		"in a list":       {[]opendivdb.Document{document("a", `1`), misnamed}, opendivdb.ErrInvalidName},
+		"in a list":       {[]protocol.Document{protocol.DocumentOf(document("a", `1`)), misnamed}, opendivdb.ErrInvalidName},
 		"changed":         {protocol.Message{Changed: []protocol.Placed{{Document: misnamed}}}, opendivdb.ErrInvalidName},
 		"removed":         {protocol.Message{Removed: []string{invalid}}, opendivdb.ErrInvalidName},
-		"after":           {protocol.Query{After: &misnamed}, opendivdb.ErrInvalidName},
+		"after":           {protocol.Query{After: &protocol.Start{ID: invalid}}, opendivdb.ErrInvalidName},
 		"filter field":    {filter(func(filter *protocol.Filter) { filter.Field = invalid }), opendivdb.ErrInvalidFilter},
 		"operator":        {filter(func(filter *protocol.Filter) { filter.Operator = invalid }), opendivdb.ErrInvalidFilter},
 		"filter value":    {filter(func(filter *protocol.Filter) { filter.Value.Text = invalid }), opendivdb.ErrInvalidFilter},
@@ -179,7 +182,7 @@ func TestEncodeRefusesOtherTypes(t *testing.T) {
 		Number int `json:"number,omitempty,string"`
 	}
 	for _, message := range []any{
-		nil, map[string]opendivdb.Document{}, []byte("text"), []any{1}, embedding{}, hiding{name: "a"},
+		nil, map[string]protocol.Document{}, []byte("text"), []any{1}, embedding{}, hiding{name: "a"},
 		opendivdb.CollectionState{Name: "a"}, 1.5, func() {},
 		leavingOut{}, quoting{}, leavingOutZero{}, withTwoOptions{}, writingItself{}, &writingItself{}, writingItselfByPointer{},
 		&writingItselfByPointer{}, writingText{},
@@ -192,21 +195,21 @@ func TestEncodeRefusesOtherTypes(t *testing.T) {
 
 func TestEncodeRefusesBrokenData(t *testing.T) {
 	const secret = "secret"
-	err := protocol.Encode(io.Discard, document("a", `{"Text":"`+secret+`"`))
+	err := protocol.Encode(io.Discard, protocol.DocumentOf(document("a", `{"Text":"`+secret+`"`)))
 	if err == nil || strings.Contains(err.Error(), secret) {
 		t.Errorf("Encode returned %v, want an error without the data", err)
 	}
 }
 
 func TestEncodeChecksDocumentInAfter(t *testing.T) {
-	broken := opendivdb.Document{ID: "a", Data: json.RawMessage(`{"Text":"secret"`)}
+	broken := protocol.Start{ID: "a", Data: json.RawMessage(`{"Text":"secret"`)}
 	err := protocol.Encode(io.Discard, protocol.Query{After: &broken})
 	if !errors.Is(err, opendivdb.ErrInvalidFilter) || strings.Contains(err.Error(), "secret") {
 		t.Errorf("broken data: Encode returned %v, want ErrInvalidFilter without the data", err)
 	}
 	// The server refuses a document without data, because it has no field to sort by.
 	var received protocol.Query
-	sendAndReceive(t, protocol.Query{After: &opendivdb.Document{ID: "a"}}, &received)
+	sendAndReceive(t, protocol.Query{After: &protocol.Start{ID: "a"}}, &received)
 	if received.After == nil || received.After.ID != "a" || string(received.After.Data) != "null" {
 		t.Errorf("no data: got %+v", received.After)
 	}
@@ -273,11 +276,10 @@ func TestDecodeIgnoresUnknownFields(t *testing.T) {
 
 func TestDecodeRequest(t *testing.T) {
 	limit := 5
-	after := document("a", unusualData)
 	sent := protocol.Query{
 		Where:   &protocol.Filter{Field: "Number", Operator: opendivdb.Less, Value: protocol.Value{Type: "integer", Text: "5"}},
 		OrderBy: &protocol.Order{Field: "Number", Direction: opendivdb.Ascending},
-		After:   &after,
+		After:   &protocol.Start{ID: "a", Data: json.RawMessage(unusualData)},
 		Limit:   &limit,
 	}
 	var received protocol.Query
@@ -318,8 +320,8 @@ func FuzzEncodeKeepsData(f *testing.F) {
 		if json.Compact(&data, content) != nil || bytes.Count(content, []byte("["))+bytes.Count(content, []byte("{")) > 9000 {
 			t.Skip()
 		}
-		var received opendivdb.Document
-		sendAndReceive(t, document("a", data.String()), &received)
+		var received protocol.Document
+		sendAndReceive(t, protocol.DocumentOf(document("a", data.String())), &received)
 		if !bytes.Equal(received.Data, data.Bytes()) {
 			t.Errorf("%q became %q", data.Bytes(), received.Data)
 		}

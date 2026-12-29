@@ -422,7 +422,7 @@ func TestLargestDocument(t *testing.T) {
 		after := protocol.Query{
 			Where:   &protocol.Filter{Field: "Number", Operator: opendivdb.Greater, Value: protocol.Value{Type: "integer", Text: "0"}},
 			OrderBy: &protocol.Order{Field: "Number", Direction: opendivdb.Ascending},
-			After:   &saved,
+			After:   &protocol.Start{ID: saved.ID, Data: saved.Data},
 		}
 		if err := protocol.Encode(&query, after); err != nil {
 			t.Fatal(err)
@@ -463,7 +463,7 @@ func TestAnswerThatCannotBeSent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		running := prepare(t, nil)
 		running.server.routes["/test"] = map[string]route{http.MethodGet: {answer: func(exchange *exchange, _ names) error {
-			return exchange.send(protocol.DocumentsAnswer{Documents: []opendivdb.Document{{ID: "a", Data: json.RawMessage("1")}, {ID: "\xff"}}})
+			return exchange.send(protocol.DocumentsAnswer{Documents: []protocol.Document{{ID: "a", Data: json.RawMessage("1")}, {ID: "\xff"}}})
 		}}}
 		running.start(t)
 		expectProblem(t, "bad ID", running.client(t, http2).ask(t, http.MethodGet, "/test", ""), http.StatusBadRequest, opendivdb.ErrInvalidName)

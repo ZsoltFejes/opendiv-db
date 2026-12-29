@@ -25,9 +25,9 @@ func TestVersionSurvivesEncoding(t *testing.T) {
 		"year 9999":      {ID: "a", Data: json.RawMessage(`1`), UpdatedAt: time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)},
 		"other zone":     inOtherZone,
 	} {
-		var after opendivdb.Document
-		sendAndReceive(t, before, &after)
-		if first, second := protocol.VersionOf(before), protocol.VersionOf(after); first != second {
+		var after protocol.Document
+		sendAndReceive(t, protocol.DocumentOf(before), &after)
+		if first, second := protocol.VersionOf(before), protocol.VersionOf(after.Restore()); first != second {
 			t.Errorf("%s: version %s became %s", name, first, second)
 		}
 	}

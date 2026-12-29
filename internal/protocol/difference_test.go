@@ -82,7 +82,7 @@ func TestDifferenceHasOnlyWhatChanged(t *testing.T) {
 	current := slices.Concat([]opendivdb.Document{changed}, documents("a", "e", "c"))
 	want := protocol.Message{
 		Removed: []string{"b"},
-		Changed: []protocol.Placed{{Position: 0, Document: changed}, {Position: 2, Document: documents("e")[0]}},
+		Changed: []protocol.Placed{{Position: 0, Document: protocol.DocumentOf(changed)}, placed(2, "e")},
 	}
 	if got := protocol.Difference(previous, current); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
@@ -164,7 +164,7 @@ func TestApplyReturnsProblem(t *testing.T) {
 }
 
 func placed(position int, id string) protocol.Placed {
-	return protocol.Placed{Position: position, Document: documents(id)[0]}
+	return protocol.Placed{Position: position, Document: protocol.DocumentOf(documents(id)[0])}
 }
 
 func TestApplyRefusesWrongPositions(t *testing.T) {
@@ -214,7 +214,7 @@ func FuzzApply(f *testing.F) {
 			t.Fatalf("the result has %d documents", len(applied))
 		}
 		for _, changed := range message.Changed {
-			if !reflect.DeepEqual(applied[changed.Position], changed.Document) {
+			if !reflect.DeepEqual(applied[changed.Position], changed.Document.Restore()) {
 				t.Fatalf("position %d has %v, want %v", changed.Position, applied[changed.Position], changed.Document)
 			}
 		}

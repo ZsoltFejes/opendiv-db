@@ -46,7 +46,7 @@ func (q *Query) Limit(count int) *Query {
 // counts.
 func (q *Query) After(document opendivdb.Document) *Query {
 	changed := *q
-	changed.wanted.After = &opendivdb.Document{ID: document.ID, Data: bytes.Clone(document.Data)}
+	changed.wanted.After = &protocol.Start{ID: document.ID, Data: bytes.Clone(document.Data)}
 	return &changed
 }
 
@@ -72,7 +72,7 @@ func (q *Query) documents(ctx context.Context) ([]opendivdb.Document, error) {
 	if answer.Documents == nil {
 		return nil, errForeignAnswer
 	}
-	return answer.Documents, nil
+	return answer.Restore(), nil
 }
 
 // Subscribe returns a Subscription to the documents that match, as soon as the server has accepted it. ctx is only for that: the

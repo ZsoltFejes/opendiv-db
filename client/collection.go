@@ -70,12 +70,12 @@ func (c *Collection) Document(ctx context.Context, id string) (opendivdb.Documen
 
 // askForDocument sends a request that is answered with the document.
 func (c *Collection) askForDocument(ctx context.Context, id string, request request) (opendivdb.Document, error) {
-	var document opendivdb.Document
-	err := c.askAboutDocument(ctx, id, request, &document)
-	if err == nil && document.Data == nil {
+	var answer protocol.Document
+	err := c.askAboutDocument(ctx, id, request, &answer)
+	if err == nil && answer.Data == nil {
 		err = errForeignAnswer
 	}
-	return document, err
+	return answer.Restore(), err
 }
 
 func (c *Collection) askAboutDocument(ctx context.Context, id string, request request, answer any) error {

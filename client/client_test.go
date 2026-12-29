@@ -777,10 +777,35 @@ func TestInvalidNames(t *testing.T) {
 		if running.Dialed() != 0 {
 			t.Error("something was sent")
 		}
-		// The longest names that a disk accepts, with bytes that need the most room in a request.
-		longest := strings.Repeat("\U0001f34e", 255)
-		if _, err := database.Collection(longest).Document(t.Context(), longest); !errors.Is(err, opendivdb.ErrNotFound) && !errors.Is(err, opendivdb.ErrInvalidName) {
-			t.Errorf("the longest names returned %v", err)
+	})
+}
+
+// The longest password still fits into the header of a request together with the longest names.
+func TestLongestNamesAndPassword(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		running := newSetup(t)
+		running.serverConfig.Password = strings.Repeat("x", 1024)
+		running.config.Password = running.serverConfig.Password
+		running.start(t)
+		database := running.connect(t)
+		apple, err := database.Collection("Fruits").Write(t.Context(), "apple", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		longest := strings.Repeat("\U0001f34e", longestName/4) // Each byte needs three in a request.
+		apples := database.Collection(longest)
+		_, readErr := apples.Document(t.Context(), longest)
+		_, changeErr := apples.WriteIfUnchanged(t.Context(), longest, apple, 1)
+		_, listErr := apples.OrderBy("Number", opendivdb.Ascending).Documents(t.Context())
+		for operation, err := range map[string]error{"Document": readErr, "WriteIfUnchanged": changeErr, "Documents": listErr} {
+			// The names are for the database to refuse, which it can only if the header is not too long.
+			if !errors.Is(err, opendivdb.ErrInvalidName) || strings.Contains(err.Error(), "too long for the server") {
+				t.Errorf("%s returned %v", operation, err)
+			}
+		}
+		longestOfDisk := strings.Repeat("\U0001f34e", 63)
+		if _, err := database.Collection(longestOfDisk).Write(t.Context(), longestOfDisk, 1); err != nil {
+			t.Errorf("names of %d bytes: %v", len(longestOfDisk), err)
 		}
 	})
 }

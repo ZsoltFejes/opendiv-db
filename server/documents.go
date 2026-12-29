@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -155,7 +156,7 @@ func (s *Server) deleteDocument(exchange *exchange, names names) error {
 
 func (e *exchange) sendDocument(document opendivdb.Document) error {
 	e.writer.Header().Set("ETag", protocol.TagOf(document))
-	return e.send(document)
+	return e.send(protocol.DocumentOf(document))
 }
 
 const (
@@ -230,14 +231,24 @@ func (s *Server) query(exchange *exchange, names names) error {
 		return err
 	}
 	ctx := exchange.request.Context()
-	documents, err := exchange.session.calculate(ctx, selected.Documents)
+	documents, err := exchange.session.calculate(ctx, func() ([]opendivdb.Document, error) { return resultOf(ctx, selected) })
 	if ctx.Err() != nil {
 		panic(http.ErrAbortHandler) // Nobody waits for the answer any more.
 	}
 	if err != nil {
 		return err
 	}
-	return exchange.send(protocol.DocumentsAnswer{Documents: documents})
+	return exchange.send(protocol.DocumentsAnswerOf(documents))
+}
+
+// resultOf stops when ctx ends. Documents would go on to the end, although nobody waits for the result any more.
+func resultOf(ctx context.Context, selected selection) ([]opendivdb.Document, error) {
+	subscription, err := selected.Subscribe()
+	if err != nil {
+		return nil, err
+	}
+	defer subscription.Unsubscribe()
+	return subscription.Next(ctx)
 }
 
 func (s *Server) largestQuery() int64 {
@@ -248,7 +259,6 @@ func (s *Server) largestQuery() int64 {
 type selection interface {
 	OrderBy(field string, direction opendivdb.Direction) *opendivdb.Query
 	Limit(count int) *opendivdb.Query
-	Documents() ([]opendivdb.Document, error)
 	Subscribe() (*opendivdb.Subscription, error)
 }
 
@@ -273,7 +283,7 @@ func selectionOf(collection *opendivdb.Collection, wanted protocol.Query) (selec
 		if !isQuery {
 			return nil, fmt.Errorf("%w: there is a document to start after, but no order", opendivdb.ErrInvalidFilter)
 		}
-		selected = query.After(*wanted.After)
+		selected = query.After(opendivdb.Document{ID: wanted.After.ID, Data: wanted.After.Data})
 	}
 	return selected, nil
 }

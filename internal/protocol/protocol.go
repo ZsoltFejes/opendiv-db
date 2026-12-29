@@ -41,9 +41,7 @@ const (
 type Query struct {
 	Where   *Filter `json:"where,omitempty"`
 	OrderBy *Order  `json:"order_by,omitempty"`
-	// After has only the ID and the data of the document to start after. The rest does not count, and some times that a
-	// program can put into a document cannot be sent.
-	After *opendivdb.Document `json:"after,omitempty"`
+	After   *Start  `json:"after,omitempty"`
 	// Limit is a pointer, because a limit of 0 is an error and not the same as none.
 	Limit *int `json:"limit,omitempty"`
 }

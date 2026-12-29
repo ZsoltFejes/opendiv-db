@@ -37,6 +37,8 @@ func TestNewRefuses(t *testing.T) {
 		"no password":               {func(config *Config) { config.Password = "" }, false},
 		"15 characters":             {func(config *Config) { config.Password = strings.Repeat("x", 15) }, false},
 		"15 characters in 30 bytes": {func(config *Config) { config.Password = strings.Repeat("ä", 15) }, false},
+		"1,024 bytes":               {func(config *Config) { config.Password = strings.Repeat("ä", 512) }, true},
+		"1,025 bytes":               {func(config *Config) { config.Password = strings.Repeat("ä", 512) + "x" }, false},
 		"no certificate":            {func(config *Config) { config.Certificate = tls.Certificate{} }, false},
 		"no key":                    {func(config *Config) { config.Certificate.PrivateKey = nil }, false},
 		"negative size":             {func(config *Config) { config.MaxDocumentSize = -1 }, false},

@@ -22,8 +22,8 @@ type Message struct {
 
 // Placed is a document and its position in the result that it belongs to. The first position is 0.
 type Placed struct {
-	Position int                `json:"position"`
-	Document opendivdb.Document `json:"document"`
+	Position int      `json:"position"`
+	Document Document `json:"document"`
 }
 
 // Difference returns the message that turns previous into current. It is the complete result if previous is nil, which
@@ -48,7 +48,7 @@ func Difference(previous, current []opendivdb.Document) Message {
 		currentIDs[document.ID] = struct{}{}
 		previousPosition, found := previousPositions[document.ID]
 		if !found || !SameVersion(previous[previousPosition], document) {
-			message.Changed = append(message.Changed, Placed{Position: position, Document: document})
+			message.Changed = append(message.Changed, Placed{Position: position, Document: DocumentOf(document)})
 			continue
 		}
 		if previousPosition < lastUnchanged {
@@ -70,7 +70,7 @@ func Difference(previous, current []opendivdb.Document) Message {
 func completeResult(documents []opendivdb.Document) Message {
 	message := Message{Complete: true}
 	for position, document := range documents {
-		message.Changed = append(message.Changed, Placed{Position: position, Document: document})
+		message.Changed = append(message.Changed, Placed{Position: position, Document: DocumentOf(document)})
 	}
 	return message
 }
@@ -100,7 +100,7 @@ func (m Message) Apply(previous []opendivdb.Document) ([]opendivdb.Document, err
 			return nil, fmt.Errorf("%w: document %q cannot be at position %d", ErrInvalidMessage, changed.Document.ID, changed.Position)
 		}
 		result = append(result, unchanged[:between]...)
-		result = append(result, changed.Document)
+		result = append(result, changed.Document.Restore())
 		unchanged = unchanged[between:]
 	}
 	return append(result, unchanged...), nil

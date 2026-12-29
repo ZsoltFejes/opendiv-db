@@ -20,9 +20,12 @@ import (
 // The database decides which names are too long, and not the limit for headers.
 func TestLongestNames(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
-		running := started(t, nil)
-		name := strings.Repeat("\u20ac", 255) // No disk takes more than 255 characters.
-		received := running.client(t, version).ask(t, http.MethodGet, documentTarget(name, name), "", "If-Match", `"`+strings.Repeat("x", 100)+`"`)
+		password := strings.Repeat("x", 1024)
+		running := started(t, func(config *Config) { config.Password = password })
+		client := running.client(t, version)
+		client.password = password
+		name := strings.Repeat("\U0001f34e", 255) // No disk takes more than 255 characters, which have at most 4 bytes.
+		received := client.ask(t, http.MethodGet, documentTarget(name, name), "", "If-Match", `"`+strings.Repeat("x", 100)+`"`)
 		if err := received.problem(t); !errors.Is(err, opendivdb.ErrNotFound) && !errors.Is(err, opendivdb.ErrInvalidName) {
 			t.Errorf("the answer is %d %v", received.status, err)
 		}

@@ -27,6 +27,8 @@ const (
 	defaultMaxSubscriptions = 1000
 	// minimumPasswordLength is what protects the database, because strangers can try as many passwords as they like.
 	minimumPasswordLength = 16
+	// largestPassword is in bytes. The password and the names of a request must fit into largestHeader together.
+	largestPassword = 1 << 10
 )
 
 // Strangers can connect, so everything that a connection can wait for has a limit.
@@ -51,7 +53,8 @@ const (
 	pingAnswerTime = 15 * time.Second
 	// stoppingTime is how long requests in progress can go on when the server stops.
 	stoppingTime = 5 * time.Second
-	// largestHeader has room for the longest names that any disk accepts, also if each of their bytes is escaped.
+	// largestHeader has room for the longest names that any disk accepts, also if each of their bytes is escaped, together with
+	// largestPassword.
 	largestHeader = 8 << 10
 	// requestsPerConnection is for HTTP/2. A client that has more at the same time opens another connection. It must not be less
 	// than 100, because Go's client sends that many before it knows the limit, and some of the requests above it would fail.
@@ -62,7 +65,8 @@ const (
 
 // Config describes a server.
 type Config struct {
-	// Password is what clients need for every request. It must have at least 16 characters and should be random.
+	// Password is what clients need for every request. It must have at least 16 characters and at most 1024 bytes, and
+	// should be random.
 	Password string
 	// Certificate proves to the clients that they are connected to this server.
 	Certificate tls.Certificate
@@ -96,6 +100,8 @@ func (c Config) validate() error {
 	switch length := utf8.RuneCountInString(c.Password); {
 	case length < minimumPasswordLength:
 		return fmt.Errorf("the password has %d characters and needs at least %d", length, minimumPasswordLength)
+	case len(c.Password) > largestPassword:
+		return fmt.Errorf("the password has %d bytes and must not have more than %d", len(c.Password), largestPassword)
 	case len(c.Certificate.Certificate) == 0 || c.Certificate.PrivateKey == nil:
 		return errors.New("the certificate or its key is missing")
 	case c.MaxDocumentSize < 0:
@@ -173,8 +179,8 @@ var errRunning = errors.New("server: this is running already")
 // Serve does the same as ListenAndServe with a listener, which it closes. The listener must not encrypt anything itself.
 //
 // When ctx ends, Serve accepts no more requests, ends all subscriptions, and gives the other requests in progress 5 seconds.
-// Then it closes all connections. Everything that it started has ended when it returns. What a request does with the database
-// cannot be interrupted, so it can take longer in a very large collection.
+// Then it closes all connections. Everything that it started has ended when it returns. A request can take a
+// moment longer, because only reading many documents can be interrupted, and not saving one or sorting them.
 func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 	defer listener.Close()
 	if !s.running.CompareAndSwap(false, true) {

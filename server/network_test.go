@@ -199,10 +199,11 @@ func (a answer) problem(t testing.TB) error {
 
 func (a answer) document(t testing.TB) opendivdb.Document {
 	t.Helper()
-	var document opendivdb.Document
-	if err := protocol.Decode(strings.NewReader(a.content), &document); err != nil || a.status != http.StatusOK {
+	var received protocol.Document
+	if err := protocol.Decode(strings.NewReader(a.content), &received); err != nil || a.status != http.StatusOK {
 		t.Fatalf("the answer is %d %.300q, want a document (%v)", a.status, a.content, err)
 	}
+	document := received.Restore()
 	if tag := a.header.Get("ETag"); tag != protocol.TagOf(document) {
 		t.Errorf("the tag of %s is %s, want %s", document.ID, tag, protocol.TagOf(document))
 	}

@@ -37,5 +37,23 @@ func CollectionOf(state opendivdb.CollectionState) Collection {
 
 // DocumentsAnswer is the answer to a request for QueryPath.
 type DocumentsAnswer struct {
-	Documents []opendivdb.Document `json:"documents"`
+	Documents []Document `json:"documents"`
+}
+
+// DocumentsAnswerOf returns the answer with documents. The two share their data.
+func DocumentsAnswerOf(documents []opendivdb.Document) DocumentsAnswer {
+	answer := DocumentsAnswer{Documents: make([]Document, 0, len(documents))}
+	for _, document := range documents {
+		answer.Documents = append(answer.Documents, DocumentOf(document))
+	}
+	return answer
+}
+
+// Restore returns the documents that were given to DocumentsAnswerOf. The result is never nil.
+func (a DocumentsAnswer) Restore() []opendivdb.Document {
+	documents := make([]opendivdb.Document, 0, len(a.Documents))
+	for _, document := range a.Documents {
+		documents = append(documents, document.Restore())
+	}
+	return documents
 }
