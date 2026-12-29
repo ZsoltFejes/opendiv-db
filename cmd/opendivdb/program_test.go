@@ -293,10 +293,16 @@ func (p *program) address(message string) string {
 // connect returns the database that a program serves on a system.
 func (s *system) connect(serving *program) *client.Database {
 	s.Helper()
+	return s.connectWith(serving, "certificate")
+}
+
+// connectWith does the same with another self_signed_folder.
+func (s *system) connectWith(serving *program, certificateFolder string) *client.Database {
+	s.Helper()
 	database, err := client.Connect(s.Context(), client.Config{
 		Address:  serving.address("clients can connect"),
 		Password: testPassword,
-		CAFile:   filepath.Join(s.folder, "certificate", certificateFileName),
+		CAFile:   filepath.Join(s.folder, certificateFolder, certificateFileName),
 	})
 	if err != nil {
 		s.Fatal(err)

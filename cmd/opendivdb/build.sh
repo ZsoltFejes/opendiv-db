@@ -8,8 +8,8 @@
 set -euo pipefail
 export LC_ALL=C
 # The settings of whoever builds must not change the programs. GOENV=off ignores those from "go env -w", also a GOPROXY, which has
-# to be in the environment then.
-export GOENV=off CGO_ENABLED=0 GOFLAGS= GOAMD64=v1 GOARM64=v8.0 GOFIPS140=off
+# to be in the environment then. GOWORK=off ignores a go.work in a folder above, which can replace packages.
+export GOENV=off GOWORK=off CGO_ENABLED=0 GOFLAGS= GOAMD64=v1 GOARM64=v8.0 GOFIPS140=off
 unset GOEXPERIMENT
 
 fail() {

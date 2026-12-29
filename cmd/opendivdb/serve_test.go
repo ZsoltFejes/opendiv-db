@@ -44,12 +44,9 @@ func TestServe(t *testing.T) {
 	if documents, err := subscription.Next(t.Context()); err != nil || len(documents) != 1 {
 		t.Errorf("the subscription returned %d documents, %v, want one", len(documents), err)
 	}
-	started := time.Now()
 	serving.stop()
-	if took := time.Since(started); took > 4*time.Second {
-		t.Errorf("stopping took %v, although only a subscription was open", took)
-	}
 	serving.waitFor("stopping", "terminated")
+	serving.expectNone("cut off") // A subscription ends at once, and nothing else was open.
 	serving.expectNone("backup")
 
 	document, err := main.open().Collection("Fruits").Document("apple")
@@ -160,12 +157,9 @@ func TestSecondSignal(t *testing.T) {
 		saveSlowly(t, new(net.Dialer).DialContext, serving.address("clients can connect"), "apple")
 		serving.send(signals[0])
 		serving.waitFor("stopping")
-		started := time.Now()
 		serving.send(signals[1])
 		serving.expectEnd(1)
-		if took := time.Since(started); took > 3*time.Second {
-			t.Errorf("after the second signal, the program needed %v", took)
-		}
+		serving.expectNone("cut off") // This line would mean that the program waited for the request.
 	}
 }
 

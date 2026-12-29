@@ -29,11 +29,10 @@ const (
 	// unfinishedEnding tells files that are not finished from copies that somebody made.
 	unfinishedEnding = ".unfinished"
 
-	folderPermissions = 0o755
-	// certificatePermissions let everybody copy the certificate to the clients. It is not secret.
+	// folderPermissions and certificatePermissions let everybody copy the certificate to the clients. It is not secret.
+	folderPermissions      = 0o755
 	certificatePermissions = 0o644
 	keyPermissions         = 0o600
-	othersCanRead          = 0o044
 
 	yearsValid = 10
 	// clockDifference is how far the clock of a client may be behind when the certificate is created.
@@ -83,7 +82,6 @@ func isEncrypted(key []byte) bool {
 }
 
 // certificateWarnings is for what does not keep the program from starting. Clients refuse an own certificate that has expired.
-// Others can be allowed to read the key on purpose, for example in Kubernetes.
 func (s settings) certificateWarnings(certificate tls.Certificate) []string {
 	var warnings []string
 	own := s.certificateKey != ""
@@ -91,8 +89,8 @@ func (s settings) certificateWarnings(certificate tls.Certificate) []string {
 	if !own {
 		file, description = filepath.Join(s.selfSignedFolder, keyFileName), keyFileName+" in self_signed_folder"
 	}
-	if information, err := os.Stat(file); err == nil && information.Mode()&othersCanRead != 0 {
-		warnings = append(warnings, "other users of this computer can read the key of the certificate, "+description)
+	if othersCanRead(file) {
+		warnings = append(warnings, readableByOthers("the key of the certificate", description))
 	}
 	if end := certificate.Leaf.NotAfter; own && time.Now().After(end) {
 		warnings = append(warnings, fmt.Sprintf("the certificate expired on %s, so clients refuse it", end.Format(time.DateOnly)))
@@ -161,7 +159,7 @@ func missingFile(missing, other string) error {
 // create writes both files completely under other names first and then links them to their names, which never replaces a file.
 // If it is interrupted between the two links, the certificate stays there under its other name for finish.
 func (f certificateFiles) create(names []string) error {
-	if err := os.MkdirAll(f.folder, folderPermissions); err != nil {
+	if err := createReadableFolder(f.folder); err != nil {
 		return fmt.Errorf("creating the folder: %w", withoutPath(err))
 	}
 	machine, err := os.Hostname()
@@ -197,6 +195,28 @@ func (f certificateFiles) create(names []string) error {
 			"Choose another folder, or set certificate and certificate_key: %w", withoutPath(err))
 	}
 	return fmt.Errorf("creating %s: %w", keyFileName, withoutPath(err))
+}
+
+// createReadableFolder creates a folder, and those above it that are missing, so that everybody can look into them. The permissions
+// of a folder that exists already stay as they are.
+func createReadableFolder(folder string) error {
+	var missing []string
+	for path := folder; path != filepath.Dir(path); path = filepath.Dir(path) {
+		if _, err := os.Stat(path); err == nil {
+			break
+		}
+		missing = append(missing, path)
+	}
+	if err := os.MkdirAll(folder, folderPermissions); err != nil {
+		return err
+	}
+	for _, created := range missing {
+		// MkdirAll leaves out what keepFilesPrivate does not allow.
+		if err := os.Chmod(created, folderPermissions); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // finish looks for the certificate of a key that is already there, which another program may be creating at this moment, or

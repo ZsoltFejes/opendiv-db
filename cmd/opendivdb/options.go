@@ -65,8 +65,10 @@ func (s settings) serveOptions(environment func(string) (string, bool)) (serveOp
 	if err != nil {
 		return serveOptions{}, err
 	}
+	warnings := append(s.databaseWarnings(database.EncryptionKey), passwordSource.fileWarnings(s.passwordFile)...)
 	backupKey := ""
 	if s.backup.listen != "" {
+		warnings = append(warnings, backupKeySource.fileWarnings(s.backup.keyFile)...)
 		if backupKey, err = s.backupKey(environment); err != nil {
 			return serveOptions{}, err
 		}
@@ -88,7 +90,7 @@ func (s settings) serveOptions(environment func(string) (string, bool)) (serveOp
 		selfSignedFile: selfSignedFile,
 		backupAddress:  s.backup.listen,
 		backupKey:      hide(backupKey),
-		warnings:       append(encryptionWarnings(database.EncryptionKey), s.certificateWarnings(certificate)...),
+		warnings:       append(warnings, s.certificateWarnings(certificate)...),
 	}, nil
 }
 
@@ -117,7 +119,7 @@ func (s settings) backupOptions(environment func(string) (string, bool)) (backup
 		database:    hide(database),
 		mainAddress: s.backup.main,
 		key:         hide(key),
-		warnings:    encryptionWarnings(database.EncryptionKey),
+		warnings:    append(s.databaseWarnings(database.EncryptionKey), backupKeySource.fileWarnings(s.backup.keyFile)...),
 	}, nil
 }
 
@@ -188,9 +190,11 @@ func (s settings) backupKey(environment func(string) (string, bool)) (string, er
 // have a shorter one.
 const recommendedKeyLength = 16
 
-func encryptionWarnings(key string) []string {
-	if key == "" || utf8.RuneCountInString(key) >= recommendedKeyLength {
-		return nil
+func (s settings) databaseWarnings(encryptionKey string) []string {
+	var warnings []string
+	if encryptionKey != "" && utf8.RuneCountInString(encryptionKey) < recommendedKeyLength {
+		warnings = append(warnings, fmt.Sprintf("the encryption key has fewer than %d characters, so somebody who gets the files can find it by trying", recommendedKeyLength))
 	}
-	return []string{fmt.Sprintf("the encryption key has fewer than %d characters, so somebody who gets the files can find it by trying", recommendedKeyLength)}
+	warnings = append(warnings, encryptionKeySource.fileWarnings(s.database.encryptionKeyFile)...)
+	return append(warnings, saltSource.fileWarnings(s.database.saltFile)...)
 }

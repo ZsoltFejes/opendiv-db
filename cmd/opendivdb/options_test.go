@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -298,6 +301,70 @@ func TestWarnings(t *testing.T) {
 	if found := warnings(testVariables...); len(found) != 1 || !strings.Contains(found[0], keyFileName) || strings.Contains(found[0], folder) {
 		t.Errorf("a key that others can read leads to these warnings: %q", found)
 	}
+}
+
+func TestWarningsAboutSecretsThatOthersCanRead(t *testing.T) {
+	loaded, folder := loadText(t, `
+address: ":7500"
+password_file: "password"
+self_signed_folder: "certificate"
+database:
+  path: "data"
+  encryption_key_file: "encryption_key"
+  salt_file: "salt"
+backup:
+  listen: ":7400"
+  main: "db.example:7400"
+  key_file: "backup_key"
+`)
+	secrets := map[string]string{
+		writeFile(t, testPassword, folder, "password"):    "password_file",
+		writeFile(t, testKey, folder, "encryption_key"):   "database.encryption_key_file",
+		writeFile(t, testSalt, folder, "salt"):            "database.salt_file",
+		writeFile(t, testBackupKey, folder, "backup_key"): "backup.key_file",
+	}
+	check := func(wanted ...string) {
+		t.Helper()
+		forServe, serveErr := loaded.forServe(environment())
+		forBackup, backupErr := loaded.forBackup(environment())
+		if err := errors.Join(serveErr, backupErr); err != nil {
+			t.Fatal(err)
+		}
+		// The backup needs no password.
+		ofBackup := slices.DeleteFunc(slices.Clone(wanted), func(setting string) bool { return setting == "password_file" })
+		for command, test := range map[string]struct{ found, wanted []string }{"serve": {forServe.warnings, wanted}, "backup": {forBackup.warnings, ofBackup}} {
+			if len(test.found) != len(test.wanted) {
+				t.Errorf("%s: the warnings are %q, want one for each of %q", command, test.found, test.wanted)
+				continue
+			}
+			for _, setting := range test.wanted {
+				if !slices.ContainsFunc(test.found, func(warning string) bool { return strings.HasSuffix(warning, "named in "+setting) }) {
+					t.Errorf("%s: no warning is about %s: %q", command, setting, test.found)
+				}
+			}
+			if text := fmt.Sprint(test.found); strings.Contains(text, folder) || strings.Contains(text, testPassword) {
+				t.Errorf("%s: a warning shows a path or a secret: %s", command, text)
+			}
+		}
+	}
+	check()
+	for file, setting := range secrets {
+		for _, permissions := range []os.FileMode{0o640, 0o604} {
+			if err := os.Chmod(file, permissions); err != nil {
+				t.Fatal(err)
+			}
+			check(setting)
+		}
+		if err := os.Chmod(file, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for file := range secrets {
+		if err := os.Chmod(file, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(slices.Collect(maps.Values(secrets))...)
 }
 
 func TestWarningsAboutOwnCertificate(t *testing.T) {

@@ -30,7 +30,7 @@ type settings struct {
 	certificateKey   string
 	selfSignedFolder string
 	serverNames      []string
-	// The packages choose a value for each number that is zero.
+	// A number that is not in the file is zero, and the packages choose a value for it.
 	maxDocumentSize  int64
 	maxConnections   int
 	maxSubscriptions int
@@ -293,7 +293,8 @@ func texts(destination *[]string) reader {
 	}
 }
 
-// Numbers are written with digits only, because YAML reads 010 as 8.
+// Numbers are written with digits only, because YAML reads 010 as 8. Zero has an error of its own: to the packages it means the
+// default, and whoever writes it wants something else, such as no limit.
 var (
 	wholeNumberPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
 	secondsPattern     = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]+)?$`)
@@ -308,6 +309,9 @@ func wholeNumber[number int | int64](destination *number) reader {
 		if !wholeNumberPattern.MatchString(value.Value) || value.Decode(destination) != nil {
 			return wrongValue(key, value, "must be a whole number such as 1000, not negative and without a zero in front")
 		}
+		if *destination == 0 {
+			return wrongValue(key, value, "must be at least 1. For the default, remove this line")
+		}
 		return nil
 	}
 }
@@ -321,9 +325,11 @@ func seconds(destination *time.Duration) reader {
 		var number float64
 		isNumber := secondsPattern.MatchString(value.Value) && value.Decode(&number) == nil
 		nanoseconds := number * float64(time.Second)
-		// A Duration ends after 292 years. Less than a nanosecond would become zero, which means the default.
-		if !isNumber || nanoseconds >= math.MaxInt64 || number > 0 && nanoseconds < 1 {
+		if !isNumber || nanoseconds >= math.MaxInt64 { // A Duration ends after 292 years.
 			return wrongValue(key, value, "must be a number of seconds such as 300 or 0.5, not negative and without a zero in front")
+		}
+		if nanoseconds < 1 { // A Duration would be zero.
+			return wrongValue(key, value, "must be more than 0 seconds. For the default, remove this line")
 		}
 		*destination = time.Duration(nanoseconds)
 		return nil

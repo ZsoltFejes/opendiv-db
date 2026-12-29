@@ -57,6 +57,25 @@ func (s secretSource) read(file string, environment func(string) (string, bool))
 	return string(content), nil
 }
 
+// fileWarnings returns a warning if others can read the file from which the secret comes.
+func (s secretSource) fileWarnings(file string) []string {
+	if file == "" || !othersCanRead(file) {
+		return nil
+	}
+	return []string{readableByOthers(s.name, "the file named in "+s.setting)}
+}
+
+// othersCanRead returns whether other users of this computer can read a file with a secret. This is never an error, because it can
+// be on purpose, for example in Kubernetes.
+func othersCanRead(file string) bool {
+	information, err := os.Stat(file)
+	return err == nil && information.Mode()&0o044 != 0
+}
+
+func readableByOthers(secret, file string) string {
+	return "other users of this computer can read " + secret + ", " + file
+}
+
 // isBlank returns whether a text has nothing but characters that cannot be seen, such as spaces, zero bytes and the byte order mark
 // that some editors write. Bytes that are not text do not count as such.
 func isBlank(text string) bool {

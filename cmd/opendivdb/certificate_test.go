@@ -89,7 +89,7 @@ func TestSelfSignedCertificate(t *testing.T) {
 	if files := content(t, folder); len(files) != 2 || strings.Contains(files[certificateFileName], "PRIVATE KEY") {
 		t.Errorf("the folder has %d files, or the key is in the wrong one", len(files))
 	}
-	for name, want := range map[string]os.FileMode{certificateFileName: 0o644, keyFileName: 0o600} {
+	for name, want := range map[string]os.FileMode{".": 0o755, "..": 0o755, certificateFileName: 0o644, keyFileName: 0o600} {
 		if information, err := os.Stat(filepath.Join(folder, name)); err != nil || information.Mode().Perm() != want {
 			t.Errorf("%s has the permission %v, %v, want %v", name, information.Mode(), err, want)
 		}

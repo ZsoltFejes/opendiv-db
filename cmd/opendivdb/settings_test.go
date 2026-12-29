@@ -242,6 +242,14 @@ func TestWrongSettings(t *testing.T) {
 		"backup:\n  main: a:1/b":              {"backup.main"},
 		"backup:\n  main: ::1:7400":           {"backup.main"},
 
+		// Zero would silently mean the default, although it looks like none, or like no limit.
+		"max_document_size: 0":              {"line 1", "max_document_size", "at least 1", "default"},
+		"max_connections: 0":                {"max_connections", "at least 1", "default"},
+		"max_subscriptions: 0":              {"max_subscriptions", "at least 1", "default"},
+		"database:\n  cache_limit: 0":       {"database.cache_limit", "at least 1", "default"},
+		"database:\n  cache_timeout: 0":     {"line 2", "database.cache_timeout", "more than 0", "default"},
+		"database:\n  cache_timeout: 0.000": {"database.cache_timeout", "more than 0", "default"},
+
 		"database.path: data":                        {"line 1", `below "database:"`},
 		"max_connections: 010":                       {"max_connections", "whole number"},
 		"max_connections: 0x10":                      {"max_connections", "whole number"},

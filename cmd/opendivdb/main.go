@@ -25,6 +25,7 @@ The exit code is 0 after a signal, and 1 after an error or a second signal.
 `
 
 func main() {
+	keepFilesPrivate()
 	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "opendivdb:", err)
 		os.Exit(1)
