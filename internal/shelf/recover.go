@@ -10,7 +10,6 @@ import (
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 )
 
@@ -347,7 +346,7 @@ func (r *recovery) write(added record.Record) error {
 func (r *recovery) completeFiles() error {
 	s := r.shelf
 	known := s.members.Load()
-	writes, err := r.writesByFile(known)
+	writes, err := known.changesByFile(r.past.between(r.state.start.First-1, r.state.last))
 	if err != nil {
 		return err
 	}
@@ -372,26 +371,12 @@ func (r *recovery) completeFiles() error {
 			return err
 		}
 		one.flushed, one.last = one.file.Extent(), r.state.last
+		if _, isUnread := writes[one]; !isUnread {
+			one.read = one.last
+		} // Otherwise the file is read before the next journal takes the place of the new one. Now, that would make opening slow.
 	}
 	// The journal must never name a file that can still get lost.
 	return s.flushFolder()
-}
-
-// writesByFile returns for each file the same as past.writesOf for its part. It looks at each write only once, because there can be many
-// files and many writes.
-func (r *recovery) writesByFile(known *members) (map[*member][]record.Record, error) {
-	writes := make(map[*member][]record.Record, len(known.sorted))
-	for _, found := range r.past.between(r.state.start.First-1, r.state.last) {
-		if !isIn(part.Part{}, found) {
-			continue
-		}
-		target, err := known.find(part.Hash(found.ID))
-		if err != nil {
-			return nil, err
-		}
-		writes[target] = append(writes[target], found)
-	}
-	return writes, nil
 }
 
 // completeFile adds those of the writes that are behind the flushed part. None of them can be missing, or the file would be damaged.

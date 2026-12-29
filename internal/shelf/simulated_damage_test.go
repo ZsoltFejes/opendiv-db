@@ -3,6 +3,7 @@ package shelf_test
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ type damages struct {
 	replacements
 	noEffect, partly, everything, unreadable, documents, powerFailures, silent atomic.Uint64
 	interruptedBefore, interruptedAfter, compared, returned, again, failing    atomic.Uint64
+	unnoticed                                                                  atomic.Uint64
 }
 
 // hit is what damaged one place on the drive.
@@ -65,6 +67,7 @@ func (w *world) anyFile() (path string, content []byte, err error) {
 
 // damage changes one place on the drive.
 func (w *world) damage() (hit, error) {
+	w.noteDamage()
 	path, content, err := w.anyFile()
 	if err != nil {
 		return hit{}, err
@@ -102,6 +105,7 @@ func (w *world) damage() (hit, error) {
 
 // cutBehindRecord cuts a file where a record ends. What is left looks as if nothing was missing.
 func (w *world) cutBehindRecord() (hit, error) {
+	w.noteDamage()
 	path, content, err := w.anyFile()
 	if err != nil {
 		return hit{}, err
@@ -222,10 +226,10 @@ func TestDamage(t *testing.T) {
 		"in %d rounds the power failed at the same time, and then a confirmed write was missing without an error %d times; "+
 		"recovery was interrupted before the damage in %d rounds and after it in %d, of which %d could be compared with one that was not; "+
 		"a file came back %d times, and there was a second damage %d times; the drive failed or was full while a program used a "+
-		"damaged file %d times; %v",
+		"damaged file %d times; %d programs went on without looking for damage; %v",
 		rounds, count.noEffect.Load(), count.partly.Load(), count.unreadable.Load(), count.documents.Load(), count.everything.Load(),
 		count.powerFailures.Load(), count.silent.Load(), count.interruptedBefore.Load(), count.interruptedAfter.Load(), count.compared.Load(),
-		count.returned.Load(), count.again.Load(), count.failing.Load(), &count.replacements)
+		count.returned.Load(), count.again.Load(), count.failing.Load(), count.unnoticed.Load(), &count.replacements)
 	count.expectSome(t, rounds)
 }
 
@@ -246,21 +250,7 @@ func damageRound(seed uint64, count *damages) error {
 		if damage, err = w.damage(); err != nil {
 			return err
 		}
-		switch w.random.IntN(6) {
-		case 0:
-			w.disk.SetFailures(0.05)
-			count.failing.Add(1)
-		case 1:
-			w.limitSpace(w.random.IntN(10_000))
-			count.failing.Add(1)
-		}
-		err := w.use(s, w.random.IntN(40))
-		w.disk.SetFailures(0)
-		w.disk.SetSpace(-1)
-		if err != nil {
-			return fmt.Errorf("%s in %s: %w", damage.what, damage.path, err)
-		}
-		if last, err = w.end(s); err != nil {
+		if last, err = w.useUnnoticed(s, count); err != nil {
 			return fmt.Errorf("%s in %s: %w", damage.what, damage.path, err)
 		}
 		damage.before = nil // The program can have changed the file meanwhile.
@@ -269,6 +259,14 @@ func damageRound(seed uint64, count *damages) error {
 	}
 	// Every write is in a data file too, also the ones that were replaced or deleted later.
 	damage.mustOpen = damage.isByte && damage.isInJournal() && !last.isPowerFailure
+	if w.random.IntN(2) == 0 {
+		if isUsable, err := w.goOnUnnoticed(count, &damage, &last); err != nil || !isUsable {
+			if err != nil {
+				err = fmt.Errorf("%s in %s: %w", damage.what, damage.path, err)
+			}
+			return err
+		}
+	}
 	known, err := w.useDamaged(seed, count, damage, last)
 	if err == nil && known == nil && damage.before != nil {
 		damage.bringBack(w.disk)
@@ -291,6 +289,60 @@ func damageRound(seed uint64, count *damages) error {
 		return fmt.Errorf("%s in %s, %+v: %w", damage.what, damage.path, last, err)
 	}
 	return nil
+}
+
+// noteDamage notes that all changes of documents from now on must stay readable.
+func (w *world) noteDamage() {
+	w.history.damagedAt, w.written = len(w.history.states)-1, map[string]bool{}
+}
+
+// useUnnoticed lets a program use a collection in which something is damaged, and ends it. The drive can fail or be full meanwhile.
+func (w *world) useUnnoticed(s *shelf.Shelf, count *damages) (ending, error) {
+	switch w.random.IntN(6) {
+	case 0:
+		w.disk.SetFailures(0.05)
+		count.failing.Add(1)
+	case 1:
+		w.limitSpace(w.random.IntN(10_000))
+		count.failing.Add(1)
+	}
+	err := w.use(s, w.random.IntN(40))
+	if w.random.IntN(2) == 0 {
+		w.disk.SetFailures(0)
+		w.disk.SetSpace(-1)
+	}
+	var last ending
+	if err == nil {
+		last, err = w.end(s)
+	}
+	w.disk.SetFailures(0)
+	w.disk.SetSpace(-1)
+	return last, err
+}
+
+// goOnUnnoticed lets programs use the collection that do not look for the damage, one after the other. It reports false if the collection
+// cannot be used any more.
+func (w *world) goOnUnnoticed(count *damages, damage *hit, last *ending) (isUsable bool, err error) {
+	for range 1 + w.random.IntN(3) {
+		damage.before = nil // The programs can change the file.
+		s, err := w.startDamaged(count, *damage)
+		if s == nil || err != nil {
+			return false, err
+		}
+		change, err := s.LastChange()
+		if err != nil {
+			return false, err
+		}
+		if err := w.goOnFrom(count, w.history.at(change), *damage, last.isPowerFailure); err != nil {
+			return false, err
+		}
+		count.unnoticed.Add(1)
+		if *last, err = w.useUnnoticed(s, count); err != nil {
+			return false, fmt.Errorf("without looking for the damage: %w", err)
+		}
+		damage.mustOpen = damage.mustOpen && !last.isPowerFailure
+	}
+	return true, nil
 }
 
 // damageAfterEnd ends the program, and then something is damaged.
@@ -377,7 +429,7 @@ func (w *world) useDamaged(seed uint64, count *damages, damage hit, last ending)
 	if isInterrupted {
 		count.interruptedAfter.Add(1)
 		other := *w
-		other.disk = w.disk.Clone(rand.New(rand.NewPCG(seed, 5)))
+		other.disk, other.written = w.disk.Clone(rand.New(rand.NewPCG(seed, 5))), maps.Clone(w.written)
 		if reference, err = other.openDamaged(&damages{}, damage, last.isPowerFailure); err != nil {
 			return nil, err
 		}
@@ -447,8 +499,8 @@ type opened struct {
 	damaged []string
 }
 
-// openDamaged opens the collection after the damage. It returns nil if the collection cannot be used any more.
-func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*opened, error) {
+// startDamaged opens the collection after the damage. It returns nil if the collection cannot be used any more.
+func (w *world) startDamaged(count *damages, damage hit) (*shelf.Shelf, error) {
 	s, err := w.start()
 	if errors.Is(err, shelf.ErrUnavailable) && errors.Is(err, record.ErrDamaged) && damage.isInJournal() && !damage.mustOpen {
 		count.everything.Add(1)
@@ -456,6 +508,29 @@ func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*o
 	}
 	if err != nil {
 		return nil, fmt.Errorf("does not open: %w", err)
+	}
+	return s, nil
+}
+
+// goOnFrom lets the history begin again with the last write that counts, unless one is missing that must be there.
+func (w *world) goOnFrom(count *damages, index int, damage hit, isPowerFailure bool) error {
+	if earliest := w.history.earliest(isPowerFailure); index < earliest {
+		if !isPowerFailure || !damage.isInJournal() {
+			return fmt.Errorf("write %d is the last one, and write %d must be there", index, earliest)
+		}
+		// Only the journal had the last confirmed writes. This is the case that no design with one flush can notice.
+		count.silent.Add(1)
+	}
+	maps.Copy(w.written, w.history.changed(w.history.damagedAt, index))
+	w.history.begin(w.history.states[index])
+	return nil
+}
+
+// openDamaged opens the collection after the damage and reads everything. It returns nil if the collection cannot be used any more.
+func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*opened, error) {
+	s, err := w.startDamaged(count, damage)
+	if s == nil || err != nil {
+		return nil, err
 	}
 	known, err := readAll(s)
 	if err != nil {
@@ -472,14 +547,14 @@ func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*o
 	if err != nil {
 		return nil, err
 	}
-	if earliest := w.history.earliest(isPowerFailure); index < earliest {
-		if !isPowerFailure || !damage.isInJournal() {
-			return nil, fmt.Errorf("write %d is the last one, and write %d must be there", index, earliest)
-		}
-		// Only the journal had the last confirmed writes. This is the case that no design with one flush can notice.
-		count.silent.Add(1)
+	if err := w.goOnFrom(count, index, damage, isPowerFailure); err != nil {
+		return nil, err
 	}
-	w.history.begin(w.history.states[index])
+	for id := range w.written {
+		if known.unreadable[id] {
+			return nil, fmt.Errorf("%s was written after the damage, and it is unreadable", id)
+		}
+	}
 	return &opened{shelf: s, known: known}, nil
 }
 
@@ -522,7 +597,7 @@ func (w *world) goOn(o *opened, times int) error {
 			return fmt.Errorf("later: %w", err)
 		}
 		// Everything that was written since then is known too.
-		for id := range w.history.changed(index) {
+		for id := range w.history.changed(0, index) {
 			if later.unreadable[id] {
 				return fmt.Errorf("%s was written, but it is unreadable", id)
 			}
@@ -533,10 +608,10 @@ func (w *world) goOn(o *opened, times int) error {
 	return nil
 }
 
-// changed returns the documents that were written or deleted up to a write.
-func (h *history) changed(index int) map[string]bool {
+// changed returns the documents that were written or deleted after one write and up to another.
+func (h *history) changed(from, to int) map[string]bool {
 	ids := map[string]bool{}
-	for number := range index {
+	for number := from; number < to; number++ {
 		before, after := h.states[number], h.states[number+1]
 		for document := range documentCount {
 			if id := documentID(document); before[id] != after[id] {

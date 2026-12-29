@@ -683,6 +683,74 @@ func TestNewJournalReadsOnlyChangedFiles(t *testing.T) {
 	}
 }
 
+// Files are read when they are created, and later only if they got changes since then, also from the journal after a crash.
+func TestNewJournalReadsNoFileTwice(t *testing.T) {
+	d := newDisk(t)
+	settings := splitting()
+	s := open(t, d, settings)
+	want := split(t, s, 4)
+	// change writes to some files that are not new, and returns them.
+	change := func(count int, areNew map[uint64]part.Part) map[string]bool {
+		paths := map[string]bool{}
+		documents := inFile(s, want)
+		for _, number := range slices.Sorted(maps.Keys(documents)) {
+			if _, isNew := areNew[number]; !isNew && len(paths) < count {
+				write(t, s, documents[number], "again")
+				paths[folder+"/"+datafile.Name(number)] = true
+			}
+		}
+		return paths
+	}
+	expectRead := func(when string, want map[string]bool) {
+		t.Helper()
+		before := map[string]int64{}
+		for _, path := range files(t, d, datafile.Suffix) {
+			before[path] = d.BytesRead(path)
+		}
+		check(t, s.Close()) // This starts a new journal.
+		read := map[string]bool{}
+		for path, count := range before {
+			if d.Content(path) != nil && d.BytesRead(path) != count { // A replaced file is gone now.
+				read[path] = true
+			}
+		}
+		if !maps.Equal(read, want) {
+			t.Errorf("%s: the files %v were read, want %v", when, slices.Sorted(maps.Keys(read)), slices.Sorted(maps.Keys(want)))
+		}
+		s = open(t, d, settings)
+	}
+	check(t, s.Close())
+	s = open(t, d, settings)
+	expectRead("after opening", change(2, nil))
+
+	first := s.Parts()[s.DataFiles()[0]]
+	for _, id := range idsIn(first, 9) {
+		write(t, s, id, "1")
+	}
+	gone := maintain(t, s)
+	if len(gone) != 1 {
+		t.Fatalf("%d files were split, want 1", len(gone))
+	}
+	areNew := map[uint64]part.Part{}
+	for number, covered := range s.Parts() {
+		if begin, _ := covered.Range(); first.Covers(begin) {
+			areNew[number] = covered
+		}
+	}
+	expectRead("after a split", change(1, areNew))
+
+	changed := change(2, nil)
+	d.Restart()
+	s = open(t, d, settings)
+	expectRead("after a crash", changed)
+
+	changed = change(2, nil)
+	check(t, s.CloseWithJournal())
+	s = open(t, d, settings)
+	write(t, s, inFile(s, want)[s.DataFiles()[0]], "again") // Close does nothing if there were no changes.
+	expectRead("after closing with a long journal", changed)
+}
+
 // There is space for some small changes, but not for a new journal. Then there is no notice for each of them.
 func TestFailedJournalIsNotAnnouncedAgainAndAgain(t *testing.T) {
 	d := newDisk(t)

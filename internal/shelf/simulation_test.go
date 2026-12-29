@@ -68,6 +68,8 @@ type history struct {
 	hasReturned bool
 	// isWritten says that this error came from the flush after the write. Nobody knows then whether it counts.
 	isWritten bool
+	// damagedAt is the last write before something was damaged. Later ones must stay readable.
+	damagedAt int
 }
 
 func (h *history) last() map[string]string { return h.states[len(h.states)-1] }
@@ -207,6 +209,8 @@ type world struct {
 	// hasWork says that the shelf asked for Maintain, and work counts what that did.
 	hasWork bool
 	work    *replacements
+	// written has the documents that were changed after something was damaged, by programs that ended already.
+	written map[string]bool
 }
 
 // replacements counts the data files and journals that took the place of others while programs ran.

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
@@ -123,8 +124,9 @@ func (s *Shelf) renew(one *member) (created []*member, err error) {
 		return nil, err
 	}
 	var wanted []successor
+	inJournals := sync.OnceValues(func() (map[string]record.Record, error) { return s.lastWrites(one) })
 	for _, half := range s.settings.Limits.divide(one.part, usage) {
-		wanted = append(wanted, successor{part: half, damaged: one.damaged, fill: copyOf(one.file, half)})
+		wanted = append(wanted, successor{part: half, damaged: one.damaged, fill: copyOf(one.file, half, inJournals)})
 	}
 	if len(wanted) == 0 {
 		return nil, nil
@@ -141,15 +143,37 @@ func (s *Shelf) renew(one *member) (created []*member, err error) {
 	return created, err
 }
 
-// copyOf returns a function that copies the last record of each document of a part to another file.
-func copyOf(source *datafile.File, wanted part.Part) func(target *datafile.File) error {
+// lastWrites returns the last write of each document of a data file that the journals have. It is called with structure and the gate of the
+// file held.
+func (s *Shelf) lastWrites(of *member) (map[string]record.Record, error) {
+	last, size := s.committed()
+	known, err := s.readPast(size)
+	if err != nil {
+		return nil, err
+	}
+	writes := make(map[string]record.Record)
+	for _, found := range known.writesOf(of.part, last) {
+		writes[found.ID] = found
+	}
+	return writes, nil
+}
+
+// copyOf returns a function that copies the last record of each document of a part to another file. It takes those that are damaged from the
+// journals, which inJournals reads.
+func copyOf(source *datafile.File, wanted part.Part, inJournals func() (map[string]record.Record, error)) func(target *datafile.File) error {
 	return func(target *datafile.File) error {
 		var waiting []record.Record
 		size := 0
 		isWanted := func(id string) bool { return wanted.Covers(part.Hash(id)) }
 		err := source.EachOf(isWanted, func(stored record.Stored, err error) error {
 			if errors.Is(err, record.ErrBodyDamaged) {
-				if stored.Kind == record.Document {
+				writes, err := inJournals()
+				if err != nil {
+					return err
+				}
+				if known, isKnown := writes[stored.ID]; isKnown {
+					stored.Record = known
+				} else if stored.Kind == record.Document {
 					// Without this record, the document would look as if it had been deleted.
 					stored.Kind = record.Unreadable
 				}

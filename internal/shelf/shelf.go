@@ -273,7 +273,15 @@ func (s *Shelf) openEnded(found foundFiles, journals []journal.Content) (isOpen 
 	if s.journal, err = journal.Open(s.disk, s.folder, journals[0], s.settings.Keys); err != nil {
 		return false, err
 	}
-	s.members.Store(newMembers(opened))
+	known := newMembers(opened)
+	changes, err := known.changesByFile(records)
+	if err != nil {
+		return false, err
+	}
+	for one := range changes {
+		one.read = 0 // Close found no space for a new journal, and flushed the file without reading it.
+	}
+	s.members.Store(known)
 	s.next, s.isEnded = records[len(records)-1].Number, true
 	s.proven, s.replaced = s.next-1, replaced
 	s.countJournal(changesIn(s.journal, records))
@@ -297,7 +305,8 @@ func (s *Shelf) Close() error {
 	return errors.Join(err, s.release())
 }
 
-// end writes that everything was flushed, as the last record of the journal.
+// end writes that everything was flushed, as the last record of the journal. If the earlier journal is still there, the next program recovers
+// the collection from both, because there is only one journal in a collection that was closed.
 func (s *Shelf) end() error {
 	s.flushing.Lock()
 	defer s.flushing.Unlock()

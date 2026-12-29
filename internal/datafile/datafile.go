@@ -357,10 +357,10 @@ func (f *File) Flush() error {
 func (f *File) flush(file disk.File) error {
 	f.flushing.Lock()
 	defer f.flushing.Unlock()
-	written := f.written.Load()
-	if f.failure != nil || written == f.flushed.Load() {
+	if f.failure != nil {
 		return f.failure
 	}
+	written := f.written.Load()
 	if err := file.Flush(); err != nil {
 		f.failure = fmt.Errorf("flushing %s: %w", f.path, err)
 		return f.failure

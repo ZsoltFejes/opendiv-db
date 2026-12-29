@@ -120,9 +120,14 @@ func (s *Shelf) startJournal() error {
 	s.earlier, s.isListed = earlier.Number(), false
 	s.obsolete, s.replaced = append(s.obsolete, s.replaced...), nil
 	for _, one := range s.members.Load().sorted {
-		if one.file.Extent() == one.flushed {
-			one.last = s.next - 1 // The file had no changes since then.
+		if one.file.Extent() != one.flushed {
+			continue
 		}
+		// The file had no changes since then.
+		if one.read >= one.last {
+			one.read = s.next - 1
+		}
+		one.last = s.next - 1
 	}
 	s.countJournal(0)
 	return earlier.Close()
@@ -153,19 +158,19 @@ func (s *Shelf) finishJournal() error {
 	return nil
 }
 
-// nextUnsettled returns a data file that can still lose changes of the earlier journal, or nil. New files have all of them on the drive.
+// nextUnsettled returns a data file for which the earlier journal is needed, or nil. New files have all of its changes on the drive.
 func (s *Shelf) nextUnsettled() *member {
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	for _, one := range s.members.Load().sorted {
-		if one.last < s.first-1 {
+		if one.read < s.first-1 {
 			return one
 		}
 	}
 	return nil
 }
 
-// settle flushes a data file. If the file is damaged, another one follows it as long as the earlier journal has its latest changes.
+// settle flushes a data file and reads it. If the file is damaged, another one follows it as long as the earlier journal has its latest changes.
 func (s *Shelf) settle(one *member) error {
 	s.writing.Lock()
 	// Others go on writing, so what is known now is less than what is on the drive later.
@@ -190,7 +195,7 @@ func (s *Shelf) settle(one *member) error {
 	}
 	s.writing.Lock()
 	defer s.writing.Unlock()
-	one.flushed, one.last = flushed, last
+	one.flushed, one.last, one.read = flushed, last, last
 	return nil
 }
 

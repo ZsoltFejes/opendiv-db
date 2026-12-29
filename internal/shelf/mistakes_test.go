@@ -644,6 +644,8 @@ func TestCleaningKeepsUnreadableDocuments(t *testing.T) {
 			d := newDisk(t)
 			s := open(t, d, settings)
 			write(t, s, "apple", "some text")
+			check(t, s.Close()) // From now on, only the data file has it.
+			s = open(t, d, settings)
 			want := map[string]string{"apple": "unreadable"}
 			for number := range 8 {
 				id := fmt.Sprint("pear ", number)
@@ -690,9 +692,12 @@ func TestCleaningKeepsDocumentsWithDamagedHead(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, cleaning())
 	write(t, s, "apple", "1")
+	check(t, s.Close()) // From now on, only the data file has it.
+	s = open(t, d, cleaning())
 	for number := range 8 {
 		write(t, s, "pear", fmt.Sprint(number))
 	}
+	expectStates(t, s, map[string]string{"apple": "1"}) // This reads the index.
 	damageRecord(t, d, files(t, d, ".data")[0], 0)
 	want := map[string]string{"apple": "unreadable", "pear": "7", "other": "missing"}
 	for range 2 {
@@ -705,8 +710,8 @@ func TestCleaningKeepsDocumentsWithDamagedHead(t *testing.T) {
 	}
 }
 
-// The new file says that a document is unreadable, with the number of the original write, and the journal still has that write. Recovery
-// reads the new file as a whole if it does not know yet that the file is in use.
+// The new file says that a document is unreadable, with the number of the original write, because the journal could not be read just then.
+// Later it can be read again, and has that write. Recovery reads the new file as a whole if it does not know yet that the file is in use.
 func TestUnreadableRecordIsNoOtherWrite(t *testing.T) {
 	d := newDisk(t)
 	s := open(t, d, cleaning())
@@ -716,9 +721,11 @@ func TestUnreadableRecordIsNoOtherWrite(t *testing.T) {
 		write(t, s, "pear", fmt.Sprint(number))
 	}
 	damageBody(t, d, files(t, d, ".data")[0], "some text")
+	d.FailReads(files(t, d, ".journal")[0], 0, 1<<20)
 	if gone := maintain(t, s); len(gone) != 1 {
 		t.Fatalf("the files %v were replaced, want one", gone)
 	}
+	d.FailReads(files(t, d, ".journal")[0], 0, 0)
 	write(t, s, "plum", "1")
 	d.Restart()
 	path := files(t, d, ".journal")[0]

@@ -22,7 +22,7 @@ type successor struct {
 	fill func(file *datafile.File) error
 }
 
-// createMember creates a data file and flushes it, but not its name. It is called with structure held.
+// createMember creates a data file, flushes it, but not its name, and reads it. It is called with structure held.
 func (s *Shelf) createMember(wanted successor) (*member, error) {
 	number := s.newNumber()
 	file, err := datafile.Create(s.disk, s.folder, number, len(wanted.damaged) > 0, s.settings.Keys)
@@ -32,6 +32,12 @@ func (s *Shelf) createMember(wanted successor) (*member, error) {
 	created := &member{part: wanted.part, file: file, damaged: wanted.damaged}
 	if err = wanted.fill(file); err == nil {
 		err = file.Flush()
+	}
+	if err == nil {
+		if err = file.Verify(); isFileDamage(err) {
+			// The type of this error would say that the file is damaged whose place the new one takes.
+			err = fmt.Errorf("reading a new data file: %v", err)
+		}
 	}
 	if err != nil {
 		return nil, errors.Join(err, s.removeMembers([]*member{created}))
@@ -188,7 +194,7 @@ func (s *Shelf) exchange(old *member, created []*member) (isRemovable bool, err 
 	replacement := journal.Replacement{Old: old.file.Header().Number}
 	for _, one := range created {
 		// Nobody writes to this part meanwhile, so the files have all of its writes.
-		one.last = s.next - 1
+		one.last, one.read = s.next-1, s.next-1
 		replacement.New = append(replacement.New, one.info())
 	}
 	if err := s.log(journal.ReplacementRecord(s.next, replacement)); err != nil {

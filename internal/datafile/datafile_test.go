@@ -486,6 +486,23 @@ func TestVerifyReadsTheFile(t *testing.T) {
 		if err := file.Verify(); !errors.Is(err, record.ErrDamaged) {
 			t.Errorf("without the last byte, Verify returned %v, want ErrDamaged", err)
 		}
+		// Whoever has the file open does not notice that it was deleted or replaced.
+		other, err := datafile.Create(d, "db", 8, false, encryption.Plain{})
+		check(t, err)
+		check(t, other.Append(document(1, "apple", "1"), document(2, "pear", "2")))
+		d.SetContent(path, content)
+		check(t, file.Verify())
+		for name, replacement := range map[string][]byte{"deleted": nil, "replaced": d.Content("db/" + datafile.Name(8))} {
+			check(t, d.Remove(path))
+			if replacement != nil {
+				d.SetContent(path, replacement)
+			}
+			if err := file.Verify(); !errors.Is(err, record.ErrDamaged) {
+				t.Errorf("after the file was %s, Verify returned %v, want ErrDamaged", name, err)
+			}
+			d.SetContent(path, content)
+		}
+		check(t, d.Remove("db/"+datafile.Name(8)))
 	}
 }
 
@@ -518,12 +535,13 @@ func TestFileIsExaminedWhenItIsOpenedAgain(t *testing.T) {
 	} {
 		d.SetContent(path, content)
 		check(t, file.Load())
-		check(t, file.Verify()) // This opens it.
+		_, err := file.Size() // This opens it.
+		check(t, err)
 		if closed, err := file.CloseHandle(); !closed || err != nil {
 			t.Fatalf("CloseHandle returned %t, %v", closed, err)
 		}
 		d.SetContent(path, test.content)
-		_, _, err := file.Read("apple")
+		_, _, err = file.Read("apple")
 		if errors.Is(err, record.ErrDamaged) != test.isDamaged || errors.Is(err, record.ErrBodyDamaged) || !test.isDamaged && err != nil {
 			t.Errorf("%s: Read returned %v, want that the whole file is damaged: %t", name, err, test.isDamaged)
 		}

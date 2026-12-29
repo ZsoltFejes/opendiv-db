@@ -118,7 +118,9 @@ func (f *File) Load() error {
 		return nil
 	}
 	loaded := newIndex()
-	if err := f.readHeads(f.extent, func(stored record.Stored) { loaded.add(stored, f.follows) }); err != nil {
+	if err := f.use(func(file disk.File) error {
+		return f.readHeads(file, f.extent, func(stored record.Stored) { loaded.add(stored, f.follows) })
+	}); err != nil {
 		return err
 	}
 	f.setIndex(loaded)
@@ -126,26 +128,30 @@ func (f *File) Load() error {
 }
 
 // Verify reads the file as Load does, also if the index is in memory, and returns the same errors. It keeps nothing. Writing goes on
-// meanwhile.
-func (f *File) Verify() error { return f.readHeads(f.Extent(), func(record.Stored) {}) }
+// meanwhile. The file is opened once more for that, because the open one can have been deleted, and nobody would find it later.
+func (f *File) Verify() error {
+	extent := f.Extent()
+	file, err := f.disk.Open(f.path)
+	if err != nil {
+		return describe(f.path, err)
+	}
+	if err = f.examine(file); err == nil {
+		err = f.readHeads(file, extent, func(record.Stored) {})
+	}
+	return errors.Join(err, file.Close())
+}
 
 // readHeads calls visit with all records up to an extent, without their bodies.
-func (f *File) readHeads(extent Extent, visit func(stored record.Stored)) error {
+func (f *File) readHeads(file disk.File, extent Extent, visit func(stored record.Stored)) error {
 	records := 0
-	err := f.use(func(file disk.File) error {
-		content := &window{file: file, end: extent.Length}
-		for position := int64(record.HeaderSize); position < extent.Length; records++ {
-			stored, err := f.readHead(content, position)
-			if err != nil {
-				return err
-			}
-			visit(stored)
-			position += stored.Length
+	content := &window{file: file, end: extent.Length}
+	for position := int64(record.HeaderSize); position < extent.Length; records++ {
+		stored, err := f.readHead(content, position)
+		if err != nil {
+			return err
 		}
-		return nil
-	})
-	if err != nil {
-		return err
+		visit(stored)
+		position += stored.Length
 	}
 	if records != extent.Records {
 		return fmt.Errorf("%w: %s has %d records and not %d", record.ErrDamaged, f.path, records, extent.Records)

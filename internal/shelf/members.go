@@ -26,6 +26,10 @@ type member struct {
 	// guarded by Shelf.writing.
 	flushed datafile.Extent
 	last    uint64
+	// read is the last write up to which no journal is needed for the file, because the file was read after it got them. That a write
+	// succeeded proves nothing about the rest of the file, whose damage would make the write unreadable too. Read is never higher than
+	// last. It is guarded by Shelf.writing.
+	read uint64
 
 	// lookedAt is how far the file went when Maintain looked at it last. isUnfinished is true if it could not do what was necessary
 	// then. Both are guarded by gate.
@@ -96,7 +100,24 @@ func (s *Shelf) openMember(info journal.FileInfo) (*member, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &member{part: info.Part, file: file, damaged: info.Damaged, flushed: extent, last: info.Last}, nil
+	return &member{part: info.Part, file: file, damaged: info.Damaged, flushed: extent, last: info.Last, read: info.Last}, nil
+}
+
+// changesByFile returns the changes of documents among the records, by their data files and in the same order. It looks at each record only
+// once, because there can be many files and many records.
+func (m *members) changesByFile(records []record.Record) (map[*member][]record.Record, error) {
+	changes := make(map[*member][]record.Record, len(m.sorted))
+	for _, found := range records {
+		if !isIn(part.Part{}, found) {
+			continue
+		}
+		target, err := m.find(part.Hash(found.ID))
+		if err != nil {
+			return nil, err
+		}
+		changes[target] = append(changes[target], found)
+	}
+	return changes, nil
 }
 
 // size returns the size of the file. The file is closed again until it is needed, because a collection can have more files than a program
