@@ -455,6 +455,26 @@ func TestImage(t *testing.T) {
 	}
 }
 
+func TestImageHasLicences(t *testing.T) {
+	e := newEnvironment(t)
+	name := e.prefix + "licences"
+	e.docker("create", "--name", name, "--label", label, run, "version")
+	defer e.docker("rm", "--volumes", name)
+	file := filepath.Join(t.TempDir(), "LICENSES.txt")
+	e.docker("cp", name+":/LICENSES.txt", file)
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("../../cmd/opendivdb/LICENSES.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Error("the image has another LICENSES.txt than the repository")
+	}
+}
+
 func TestClientsSeeChangesOfEachOther(t *testing.T) {
 	e := newEnvironment(t)
 	address := e.serve("main", e.newSystem("main"), anyPort)

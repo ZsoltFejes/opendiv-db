@@ -30,7 +30,7 @@ go test -tags docker -count 1 -v ./test/docker                  # main copy and 
 go test -tags docker -count 1 -v ./test/standalone              # the program in its image, about 25 s; the first time with -timeout 30m
 go test ./replication -run TestRandomInterruptions -seeds 200   # more random interruptions of the backup
 go test ./client -run TestRandomChangesArrive -seeds 200        # more random changes and interruptions of subscriptions
-cmd/opendivdb/build.sh 1.2.3 FOLDER                             # the program for all systems, with checksums; from a clean checkout
+cmd/opendivdb/build.sh 1.2.3 FOLDER                             # the program for all systems, with licenses and checksums; from a clean checkout
 docker build -f cmd/opendivdb/Dockerfile --build-arg VERSION=1.2.3 -t opendivdb .
 ```
 
@@ -103,7 +103,8 @@ The only part that prints, exits, or knows about settings, signals and environme
 - **No secret in an error or a log**, also not one that somebody wrote in the wrong place. Errors about settings show keys and lines but no values, errors of files go through `withoutPath`, and secrets in options are functions (`hidden`), because `fmt` prints everything else.
 - **A certificate that exists is never changed**, because the clients trust exactly that one.
 - **The program creates files that only its user can read** (`keepFilesPrivate`), because a database may be without encryption. What others may read, such as the certificate and its folder, needs an explicit `Chmod`.
-- **`cmd/opendivdb/Dockerfile.dockerignore` lets only `go.mod`, `go.sum` and `*.go` through**, so that no key or database gets into the image. A file for `go:embed` must be added there.
+- **`cmd/opendivdb/Dockerfile.dockerignore` lets only `go.mod`, `go.sum`, `*.go` and `LICENSES.txt` through**, so that no key or database gets into the image. A file for `go:embed` must be added there.
+- **`cmd/opendivdb/LICENSES.txt` has the unchanged licenses of everything in the program.** After a module was added or updated, or a newer Go has other texts, `TestLicences` says what is missing.
 - **Numbers in filters** (`number.go`): integers are compared exactly, because `float64` confuses large ones. Floats are compared as `float64`, because the file holds their shortest text and not their exact value.
 
 ## File format

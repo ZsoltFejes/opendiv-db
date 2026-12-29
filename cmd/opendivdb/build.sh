@@ -1,5 +1,6 @@
 #!/bin/bash
-# Builds the program for every system for which it is offered, and writes the checksums of the files:
+# Builds the program for every system for which it is offered, adds the licenses that have to come with it, and writes the
+# checksums of the files:
 #
 #   build.sh VERSION FOLDER
 #
@@ -34,7 +35,7 @@ content=$(ls -A "$folder")
 [ -z "$content" ] || fail "$folder is not empty"
 
 # Files that were not finished must not look like a complete download. The folder was empty, so they are all from here.
-trap 'rm -f "$folder"/opendivdb-* "$folder/checksums.txt"' EXIT
+trap 'rm -f "$folder"/opendivdb-* "$folder/LICENSES.txt" "$folder/checksums.txt"' EXIT
 
 cd "$(dirname "$0")"
 go version
@@ -48,11 +49,12 @@ for system in linux darwin; do
 		GOOS=$system GOARCH=$processor go build -trimpath -ldflags "-X main.version=$version" -o "$folder/opendivdb-$system-$processor" .
 	done
 done
+cp LICENSES.txt "$folder/LICENSES.txt"
 
 cd "$folder"
 if command -v shasum >/dev/null; then
-	shasum -a 256 opendivdb-* >checksums.txt
+	shasum -a 256 opendivdb-* LICENSES.txt >checksums.txt
 else
-	sha256sum opendivdb-* >checksums.txt
+	sha256sum opendivdb-* LICENSES.txt >checksums.txt
 fi
 trap - EXIT

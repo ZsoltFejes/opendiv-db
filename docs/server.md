@@ -662,7 +662,7 @@ The repository has a `Dockerfile`. No image is published, so build it in the fol
 docker build -f cmd/opendivdb/Dockerfile --build-arg VERSION=1.0.0 -t opendivdb .
 ```
 
-The image has only the program, no shell. It runs as user 1000 and keeps everything in `/data`.
+The image has only the program and the licenses of what it contains (`/LICENSES.txt`), no shell. It runs as user 1000 and keeps everything in `/data`.
 
 This example runs the main copy and a backup on one computer to try out everything. In an empty folder, create the secrets and a folder for the settings:
 

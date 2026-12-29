@@ -13,6 +13,7 @@ RUN mkdir /data
 
 FROM scratch
 COPY --from=build /opendivdb /opendivdb
+COPY cmd/opendivdb/LICENSES.txt /LICENSES.txt
 # A new volume takes over the owner of the folder that it is mounted on.
 COPY --from=build --chown=1000:1000 /data /data
 # Without a volume, the database and the certificate would be lost with the container, for example in an update, and nothing would
