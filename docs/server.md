@@ -454,11 +454,13 @@ Do this when both systems still run, for example to move to another computer. In
 
 **1. Prepare.** Choose a quiet moment. While clients write without a pause, the backup can be behind, and `serve` waits only 4 seconds for it. If there are several backups, stop all except the one that takes over, because the main copy cannot say which one has everything. If one of the others was not stopped but lost its network, wait two minutes until the main copy has noticed that.
 
-Compare the settings, the secrets and the certificate of both systems. This prints the same values on both if they are the same:
+Compare the settings, the secrets and the certificate of both systems. This prints the same value on both if all of them are the same:
 
 ```sh
-openssl dgst -sha256 opendivdb.yml secrets/* certificate/*
+cat opendivdb.yml secrets/* certificate/* | openssl dgst -sha256
 ```
+
+Do not print a value for each file: that of `encryption_key` alone can be enough to decrypt the documents.
 
 **2. Look at the log of the backup.** The latest line about its state must be one of these three, after the time:
 
@@ -541,7 +543,8 @@ And **never delete a folder of a database** before you have looked for the docum
 |---|---|
 | The computer or the drive of the main copy is broken | [The main copy is gone](#the-main-copy-is-gone) |
 | The main copy had no power or its system crashed, and it can start again | [After a power failure](#after-a-power-failure) |
-| `document is not readable` | [A damaged document](#a-damaged-document) |
+| `document is not readable` | [A damaged document](#a-damaged-document). After a power failure, go to [that section](#after-a-power-failure) first, because documents can be missing too |
+| Documents or a whole collection are missing on the main copy, for example after a line `not copied` without `id` | [Documents that only the copy has](#documents-that-only-the-copy-has) |
 | `the backup stopped to protect its documents` | [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
 | `its file .opendivdb-identity is damaged or from another version of the program` | [A damaged identity file](#a-damaged-identity-file) |
 
@@ -554,7 +557,11 @@ The backup can take over. Some of the last changes can be missing then, and no l
    - if clients wrote without a pause, because the backup can be behind then,
    - if there was no `up to date` line since the start or since an earlier interruption: the backup had not compared everything yet, and documents of any age can be missing,
    - if there are lines `not copied`: these documents are missing or older.
-3. If you have several backups, compare their logs. Take the one that was connected and up to date last and has no `not copied`. Keep the folders of all others as they are until you have checked the documents.
+3. If you have several backups, choose the one that was connected longest. Keep the folders of all others as they are until you have checked the documents.
+   - In the log of each backup, find the time from step 2, the first `nothing can be copied at the moment` after the latest `up to date` line. Take the backup where it is the latest, and if there is hardly a difference, one without `not copied`.
+   - The time of the `up to date` line itself does not count. It is only written after a start or an interruption, so it is old in a backup that always worked.
+   - A log that ends without `nothing can be copied at the moment` does not say how long the backup worked. Its system may have failed long before the main copy.
+   - Check your choice by counting the files in each copy: `find data -type f | wc -l`. If another backup has clearly more, find out why before you go on.
 4. Stop `backup`, if it still runs, and make the copy of its folder. Its last line does not tell you whether anything is missing here, not even with `not_copied=0`.
 5. Go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
 
@@ -605,7 +612,7 @@ If no backup and no other copy has the file, leave out step 3. The document is l
 
 The main copy is another database than before, or an earlier state of it. Nothing was changed in the backup. Stop `serve` before programs write more into the wrong database, and find out which case it is:
 
-- **The main copy has the wrong folder**, for example because its volume was not connected. Correct that, and start `serve` and `backup` again. What programs have saved in the meantime is in the other folder, so keep that. If its documents are missing in the right one, bring them there as in [Documents that only the copy has](#documents-that-only-the-copy-has), with this folder as `data-copy`.
+- **The main copy has the wrong folder**, for example because its volume was not connected. What programs have saved in the meantime is in the wrong folder, so move that away **before** you connect the volume, which would hide it. Then correct the mistake, and start `serve` and `backup` again. To bring the documents that are only in the wrong folder into the right one, follow [Documents that only the copy has](#documents-that-only-the-copy-has), with the wrong folder as `data-copy`. If a document is in both, the right folder keeps its own version, so changes that were saved into the wrong one have to be made again.
 - **The backup has the better documents**, for example because the main copy had to be restored from an old copy. Go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
 - **The main copy is right**, for example after a switch-over to another backup. Move the folder `data` of the backup away and start `backup` again.
 
