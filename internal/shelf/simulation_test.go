@@ -190,7 +190,10 @@ type world struct {
 	random   *rand.Rand
 	disk     *simulated.Disk
 	settings shelf.Settings
-	history  history
+	// memoryLimit and openFiles are those of the budget of each program.
+	memoryLimit int64
+	openFiles   int
+	history     history
 	// writes counts all writes, so that each has other data.
 	writes int
 	// isAnnounced says that there was a notice for the last write.
@@ -260,6 +263,10 @@ func newWorld(seed, kind uint64, work *replacements) (*world, error) {
 	w.settings.NeedsWork = func() { w.hasWork = true }
 	w.settings.Limits = allLimits[w.random.IntN(len(allLimits))]
 	w.settings.Limits.Journal = []int64{500, 3000, 10_000, 0}[w.random.IntN(4)]
+	if w.random.IntN(2) == 0 {
+		// Files are closed and opened, and indexes dropped and loaded, all the time.
+		w.memoryLimit, w.openFiles = 1+w.random.Int64N(2000), 1+w.random.IntN(3)
+	}
 	w.settings.Keys = encryption.Plain{}
 	if w.random.IntN(2) == 0 {
 		keys, err := encryption.NewKeys("only for tests, 26 characters", fmt.Sprint(seed))
@@ -270,6 +277,12 @@ func newWorld(seed, kind uint64, work *replacements) (*world, error) {
 	}
 	w.history.begin(map[string]string{})
 	return w, errors.Join(w.disk.CreateFolder("db"), w.disk.FlushFolder(""))
+}
+
+// start opens the collection as a new program does.
+func (w *world) start() (*shelf.Shelf, error) {
+	w.settings.Budget = shelf.NewBudget(w.memoryLimit, w.openFiles)
+	return shelf.Open(w.disk, folder, w.settings)
 }
 
 // isExpected reports whether an error comes from what the simulation does to the disk.
@@ -437,7 +450,7 @@ func (w *world) open(count *crashes, isPowerFailure *bool) (*shelf.Shelf, error)
 		if attempt < 5 && w.random.IntN(8) == 0 {
 			w.limitSpace(w.random.IntN(20_000))
 		}
-		s, err := shelf.Open(w.disk, folder, w.settings)
+		s, err := w.start()
 		w.disk.SetSpace(-1)
 		if attempt >= 5 {
 			w.disk.SetFailures(0)

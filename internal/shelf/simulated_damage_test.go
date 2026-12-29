@@ -201,7 +201,7 @@ func (w *world) interruptOpen() (isPowerFailure bool, err error) {
 	default:
 		w.disk.StopAfter(w.random.IntN(50))
 	}
-	_, err = shelf.Open(w.disk, folder, w.settings)
+	_, err = w.start()
 	w.disk.SetFailures(0)
 	w.disk.SetSpace(-1)
 	if err != nil && !isExpected(err) && !errors.Is(err, record.ErrDamaged) {
@@ -416,7 +416,7 @@ func (w *world) useDamaged(seed uint64, count *damages, damage hit, last ending)
 // prepare fills a collection. Only sometimes, its data file is read before the damage.
 func (w *world) prepare() (*shelf.Shelf, error) {
 	for remaining := w.random.IntN(3); ; remaining-- {
-		s, err := shelf.Open(w.disk, folder, w.settings)
+		s, err := w.start()
 		if err != nil {
 			return nil, err
 		}
@@ -449,7 +449,7 @@ type opened struct {
 
 // openDamaged opens the collection after the damage. It returns nil if the collection cannot be used any more.
 func (w *world) openDamaged(count *damages, damage hit, isPowerFailure bool) (*opened, error) {
-	s, err := shelf.Open(w.disk, folder, w.settings)
+	s, err := w.start()
 	if errors.Is(err, shelf.ErrUnavailable) && errors.Is(err, record.ErrDamaged) && damage.isInJournal() && !damage.mustOpen {
 		count.everything.Add(1)
 		return nil, nil
@@ -499,7 +499,7 @@ func (w *world) goOn(o *opened, times int) error {
 		}
 		w.interrupt(isPowerFailure)
 		var err error
-		if o.shelf, err = shelf.Open(w.disk, folder, w.settings); err != nil {
+		if o.shelf, err = w.start(); err != nil {
 			return fmt.Errorf("does not open later: %w", err)
 		}
 		later, err := readAll(o.shelf)

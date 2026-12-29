@@ -366,7 +366,7 @@ func TestRecoveryReadsOnlyTheEndOfDataFiles(t *testing.T) {
 	written := len(d.Content(path)) - flushed
 	before := d.BytesRead(path)
 	s = open(t, d, plain())
-	if read := d.BytesRead(path) - before; read > int64(written+record.HeaderSize) {
+	if read := d.BytesRead(path) - before; read > int64(written+3*record.HeaderSize) { // It is opened three times.
 		t.Errorf("recovery read %d bytes of a data file of which %d were not flushed", read, written)
 	}
 	if got := contents(t, s); len(got) != 101 {

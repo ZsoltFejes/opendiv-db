@@ -171,6 +171,7 @@ func (s *Shelf) settle(one *member) error {
 	// Others go on writing, so what is known now is less than what is on the drive later.
 	flushed, last := one.file.Extent(), s.next-1
 	s.writing.Unlock()
+	defer s.settings.Budget.update(s, one.file)
 	if !one.isDamaged {
 		if err := one.file.Flush(); err != nil {
 			return s.refuse(err)

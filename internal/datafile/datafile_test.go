@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -99,8 +100,8 @@ func TestLastVersionCounts(t *testing.T) {
 	file.Drop()
 	expect(t, file, want)
 	expect(t, reopen(t, d, file, false), want)
-	if usage, _ := file.Usage(); usage.Documents != 2 || file.Extent().Records != 6 {
-		t.Errorf("the file has %d documents in %d records, want 2 in 6", usage.Documents, file.Extent().Records)
+	if usage, _ := file.Usage(); usage.Entries != 2 || file.Extent().Records != 6 {
+		t.Errorf("the file has %d documents in %d records, want 2 in 6", usage.Entries, file.Extent().Records)
 	}
 	for id, state := range map[string]datafile.State{"apple": datafile.Exists, "pear": datafile.Missing, "other": datafile.Missing} {
 		if _, got, err := file.Read(id); err != nil || got != state {
@@ -259,7 +260,7 @@ func TestWritingWithoutIndex(t *testing.T) {
 	written, err := file.Write(document(2, "pear", "2"))
 	check(t, err)
 	file.Commit(written)
-	if _, loaded := file.Usage(); loaded || d.BytesRead("db/"+datafile.Name(7)) != 0 {
+	if _, loaded := file.Usage(); loaded || d.BytesRead("db/"+datafile.Name(7)) != record.HeaderSize {
 		t.Error("the write loaded the index")
 	}
 	expect(t, file, map[string]string{"apple": "1", "pear": "2"})
@@ -485,6 +486,136 @@ func TestVerifyReadsTheFile(t *testing.T) {
 		if err := file.Verify(); !errors.Is(err, record.ErrDamaged) {
 			t.Errorf("without the last byte, Verify returned %v, want ErrDamaged", err)
 		}
+	}
+}
+
+// Somebody damages or replaces a file while it is closed. The index is still in memory, so without looking at the file again, only one
+// document would seem to be damaged, and a write would leave a gap.
+func TestFileIsExaminedWhenItIsOpenedAgain(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	first, err := file.Write(document(1, "apple", "1"))
+	check(t, err)
+	file.Commit(first)
+	check(t, file.Append(document(2, "pear", "2")))
+	path := "db/" + datafile.Name(7)
+	content := d.Content(path)
+	other, err := datafile.Create(d, "db", 8, false, encryption.Plain{})
+	check(t, err)
+	for range 5 {
+		check(t, other.Append(document(1, "apple", "other")))
+	}
+	for name, test := range map[string]struct {
+		content   []byte
+		isDamaged bool
+	}{
+		"unchanged":      {content, false},
+		"shorter":        {content[:len(content)-1], true},
+		"missing":        {nil, true},
+		"another file":   {d.Content("db/" + datafile.Name(8)), true},
+		"wrong header":   {append(bytes.Repeat([]byte{1}, record.HeaderSize), content[record.HeaderSize:]...), false},
+		"something else": {append(slices.Clone(content), 1), false},
+	} {
+		d.SetContent(path, content)
+		check(t, file.Load())
+		check(t, file.Verify()) // This opens it.
+		if closed, err := file.CloseHandle(); !closed || err != nil {
+			t.Fatalf("CloseHandle returned %t, %v", closed, err)
+		}
+		d.SetContent(path, test.content)
+		_, _, err := file.Read("apple")
+		if errors.Is(err, record.ErrDamaged) != test.isDamaged || errors.Is(err, record.ErrBodyDamaged) || !test.isDamaged && err != nil {
+			t.Errorf("%s: Read returned %v, want that the whole file is damaged: %t", name, err, test.isDamaged)
+		}
+		if file.IsOpen() == test.isDamaged {
+			t.Errorf("%s: the file is open: %t", name, file.IsOpen())
+		}
+	}
+}
+
+func TestMemoryIsKnown(t *testing.T) {
+	d := newDisk(t)
+	file := create(t, d, "db")
+	for number := range 3 {
+		check(t, file.Append(document(uint64(number), fmt.Sprint(number), "1")))
+		if usage, _ := file.Usage(); file.Memory() != usage.Memory || usage.Memory == 0 {
+			t.Errorf("with %d documents, the index has %d bytes, want %d", number+1, file.Memory(), usage.Memory)
+		}
+	}
+	before := file.Memory()
+	if file.Drop(); file.Memory() != 0 {
+		t.Errorf("without an index, there are %d bytes", file.Memory())
+	}
+	if check(t, file.Load()); file.Memory() != before {
+		t.Errorf("loaded again, the index has %d bytes, want %d", file.Memory(), before)
+	}
+}
+
+// readHook calls a function before each read of a file.
+type readHook struct {
+	disk.Disk
+	read func()
+}
+
+type readFile struct {
+	disk.File
+	hook *readHook
+}
+
+func (h *readHook) Open(path string) (disk.File, error) {
+	file, err := h.Disk.Open(path)
+	return readFile{file, h}, err
+}
+
+func (f readFile) ReadAt(target []byte, offset int64) (int, error) {
+	f.hook.read()
+	return f.File.ReadAt(target, offset)
+}
+
+// Whoever frees memory must not wait until somebody else has read a whole file.
+func TestDropWaitsForNobody(t *testing.T) {
+	d := newDisk(t)
+	hook := &readHook{Disk: d}
+	created := create(t, d, "db")
+	check(t, created.Append(document(1, "apple", "1")))
+	file := reopen(t, hook, created, false)
+	calls := 0
+	hook.read = func() { calls++; file.Drop() }
+	check(t, file.Load())
+	if _, loaded := file.Usage(); calls == 0 || !loaded {
+		t.Errorf("after %d calls of Drop, the index is loaded: %t", calls, loaded)
+	}
+}
+
+// Memory for a write is used again, but not kept if it is unusually large.
+func TestMemoryForWrites(t *testing.T) {
+	file := create(t, disk.System{}, t.TempDir())
+	write := func(r record.Record) {
+		written, err := file.Write(r)
+		check(t, err)
+		file.Commit(written)
+	}
+	measure := func() runtime.MemStats {
+		var memory runtime.MemStats
+		runtime.ReadMemStats(&memory)
+		return memory
+	}
+	const size, count = 1 << 20, 40
+	usual := document(1, "apple", strings.Repeat("x", size))
+	write(usual)
+	before := measure()
+	for range count {
+		write(usual)
+	}
+	if used := measure().TotalAlloc - before.TotalAlloc; used > count*size/2 {
+		t.Errorf("%d writes of 1 MB needed %d bytes", count, used)
+	}
+	runtime.GC()
+	before = measure()
+	write(document(1, "apple", strings.Repeat("x", 32<<20)))
+	runtime.GC() // The memory that a pool keeps survives this one.
+	if kept := int64(measure().HeapAlloc) - int64(before.HeapAlloc); kept > 8<<20 {
+		t.Errorf("after a write of 32 MB, %d bytes stay in memory", kept)
 	}
 }
 

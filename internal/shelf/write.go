@@ -83,6 +83,7 @@ func (s *Shelf) change(id string, prepare func(file *datafile.File) (record.Reco
 		written, number, err := s.changeIn(target, prepare)
 		hasWork = target.hasGrown(s.settings.Limits) || hasWork
 		target.gate.Unlock()
+		s.settings.Budget.update(s, target.file)
 		if err != nil && !s.isCurrent(target) {
 			continue // The file was closed meanwhile.
 		}

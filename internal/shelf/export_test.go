@@ -1,6 +1,7 @@
 package shelf
 
 import (
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"slices"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
@@ -115,3 +116,36 @@ func (s *Shelf) JournalNumber() uint64 {
 	}
 	return s.journal.Number()
 }
+
+// Memory returns how much the indexes in memory need.
+func (s *Shelf) Memory() (size int64) {
+	for _, one := range s.members.Load().sorted {
+		size += one.file.Memory()
+	}
+	return size
+}
+
+// Files returns how many data files use memory or are open.
+func (b *Budget) Files() int {
+	most := 0
+	for _, one := range []*share{b.memory, b.handles} {
+		one.mutex.Lock()
+		most = max(most, len(one.entries))
+		one.mutex.Unlock()
+	}
+	return most
+}
+
+// Share is one of the limits of a Budget.
+type Share = share
+
+// NewShare returns a limit for something that weigh measures and giveUp frees.
+func NewShare(limit int64, weigh func(*datafile.File) int64, giveUp func(*datafile.File) error) *Share {
+	return &share{limit: limit, weigh: weigh, giveUp: giveUp}
+}
+
+// Update notes a use of a file without an owner.
+func (s *share) Update(file *datafile.File) { s.update(nil, file) }
+
+// Limits returns the limits for the memory and for the open files.
+func (b *Budget) Limits() (memory, openFiles int64) { return b.memory.limit, b.handles.limit }

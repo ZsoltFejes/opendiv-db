@@ -23,6 +23,8 @@ type program struct {
 	work      *replacements
 	// journal is the number of the current journal, or 0 if the collection was just opened.
 	journal uint64
+	// openFiles is the limit of the budget. If it is small, files are closed and opened all the time.
+	openFiles int
 }
 
 func newProgram(seed uint64, limit int) (*program, error) {
@@ -35,7 +37,7 @@ func (p *program) open() (*shelf.Shelf, error) {
 	p.disk.StopAfter(max(0, p.limit-p.disk.Operations()))
 	p.journal = 0
 	limits := shelf.Limits{Documents: 3, Bytes: 1 << 20, OldBytes: 60, Journal: 400}
-	return shelf.Open(p.disk, folder, shelf.Settings{Keys: encryption.Plain{}, Limits: limits})
+	return shelf.Open(p.disk, folder, shelf.Settings{Keys: encryption.Plain{}, Limits: limits, Budget: shelf.NewBudget(int64(p.openFiles), p.openFiles)})
 }
 
 func (p *program) write(s *shelf.Shelf, document int, data string) error {
@@ -237,6 +239,7 @@ func TestStopAtEveryOperation(t *testing.T) {
 				for limit, isComplete := share, false; !isComplete; limit += shares {
 					p, err := newProgram(uint64(limit), limit+2) // The first two operations prepare the disk.
 					check(t, err)
+					p.openFiles = share % 2 // 0 stands for the default.
 					err = p.run()
 					work = p.work
 					if isComplete = err == nil; !isComplete && !errors.Is(err, simulated.ErrStopped) {

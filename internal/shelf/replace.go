@@ -130,6 +130,10 @@ func (s *Shelf) replace(old *member, wanted []successor) (created []*member, err
 	_ = old.file.Retire() // Everything that is needed was flushed, so an error means nothing.
 	s.retired = append(s.retired, old.file)
 	s.forgetClosed()
+	s.settings.Budget.update(s, old.file)
+	for _, one := range created {
+		s.settings.Budget.update(s, one.file)
+	}
 	return created, nil
 }
 

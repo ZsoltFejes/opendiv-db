@@ -47,6 +47,8 @@ type Settings struct {
 	// FlushWrites makes every change wait until it is on the drive.
 	FlushWrites bool
 	Limits      Limits
+	// Budget can be the same for several collections. If it is nil, the collection has its own with the defaults.
+	Budget *Budget
 	// Changed is called after each change, in the order of the changes, and must not use the Shelf. It can be nil.
 	Changed func(id string)
 	// NeedsFlush is called for the first change since the last flush, and must not use the Shelf. It can be nil.
@@ -112,9 +114,15 @@ type Shelf struct {
 // not possible.
 func Open(d disk.Disk, folder string, settings Settings) (*Shelf, error) {
 	settings.Limits = settings.Limits.orDefaults()
+	if settings.Budget == nil {
+		settings.Budget = NewBudget(0, 0)
+	}
 	s := &Shelf{disk: d, folder: folder, settings: settings}
 	if err := s.open(); err != nil {
 		return nil, errors.Join(fmt.Errorf("%w: %w", ErrUnavailable, err), s.release())
+	}
+	for _, one := range s.members.Load().sorted {
+		s.settings.Budget.update(s, one.file) // New files have an index.
 	}
 	return s, nil
 }
@@ -347,13 +355,15 @@ func (s *Shelf) release() error {
 	defer s.writing.Unlock()
 	s.isClosing = true
 	var problems []error
+	files := s.retired
 	if open := s.members.Swap(&members{}); open != nil {
 		for _, one := range open.sorted {
-			problems = append(problems, one.file.Close())
+			files = append(files, one.file)
 		}
 	}
-	for _, file := range s.retired {
+	for _, file := range files {
 		problems = append(problems, file.Close())
+		s.settings.Budget.forget(file)
 	}
 	if s.journal != nil {
 		problems = append(problems, s.journal.Close())

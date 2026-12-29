@@ -31,7 +31,6 @@ const entryOverhead = 56
 // index has the place of the last record of each document.
 type index struct {
 	entries      map[string]entry
-	documents    int
 	currentBytes int64
 	memory       int64
 }
@@ -61,16 +60,14 @@ func (i *index) add(stored record.Stored, keepDeletions bool) {
 }
 
 func (i *index) count(changed entry, id string, sign int) {
-	if changed.kind != record.Deletion {
-		i.documents += sign
-	}
 	i.currentBytes += int64(sign) * int64(changed.length)
 	i.memory += int64(sign) * int64(len(id)+entryOverhead)
 }
 
 // Usage says what a file has.
 type Usage struct {
-	Documents int
+	// Entries counts the documents, and in a file that follows a damaged one the deletions too.
+	Entries int
 	// CurrentBytes and OldBytes are the sizes of the records that count and of all others.
 	CurrentBytes, OldBytes int64
 	// Memory is about how much the index needs.
@@ -96,18 +93,20 @@ func (f *File) Measure() (usage Usage, err error) {
 // usage is called with content held.
 func (f *File) usage(index *index) Usage {
 	return Usage{
-		Documents:    index.documents,
+		Entries:      len(index.entries),
 		CurrentBytes: index.currentBytes,
 		OldBytes:     f.extent.Length - record.HeaderSize - index.currentBytes,
 		Memory:       index.memory,
 	}
 }
 
-// Drop frees the memory of the index. It is loaded again when it is needed.
+// Drop frees the memory of the index, unless somebody uses it just now. It is loaded again when it is needed.
 func (f *File) Drop() {
-	f.content.Lock()
+	if !f.content.TryLock() {
+		return
+	}
 	defer f.content.Unlock()
-	f.index = nil
+	f.setIndex(nil)
 }
 
 // Load reads the index if it is not in memory. It returns record.ErrDamaged if something in the file is not what was written,
@@ -122,7 +121,7 @@ func (f *File) Load() error {
 	if err := f.readHeads(f.extent, func(stored record.Stored) { loaded.add(stored, f.follows) }); err != nil {
 		return err
 	}
-	f.index = loaded
+	f.setIndex(loaded)
 	return nil
 }
 
@@ -240,13 +239,17 @@ func (f *File) Read(id string) (record.Stored, State, error) {
 		return record.Stored{}, state, err
 	}
 	content := make([]byte, place.length)
+	var readErr error
 	if err := f.use(func(file disk.File) error {
 		if count, err := file.ReadAt(content, place.position); count < len(content) {
-			return describe(f.path, err)
+			readErr = describe(f.path, err)
 		}
 		return nil
-	}); err != nil && !errors.Is(err, record.ErrDamaged) {
-		return record.Stored{}, state, err
+	}); err != nil {
+		return record.Stored{}, state, err // Nothing in the file can be used.
+	}
+	if readErr != nil && !errors.Is(readErr, record.ErrDamaged) {
+		return record.Stored{}, state, readErr
 	}
 	stored, err := f.decode(content, id, place)
 	return stored, state, err
@@ -269,7 +272,7 @@ func (f *File) decode(content []byte, id string, place entry) (record.Stored, er
 // IDs returns the IDs of all documents in no particular order, also of those that are unreadable.
 func (f *File) IDs() (ids []string, err error) {
 	err = f.withIndex(func(index *index) {
-		ids = make([]string, 0, index.documents)
+		ids = make([]string, 0, len(index.entries))
 		for id, entry := range index.entries {
 			if entry.kind != record.Deletion {
 				ids = append(ids, id)

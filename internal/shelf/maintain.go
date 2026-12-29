@@ -42,9 +42,9 @@ func (m *member) hasGrown(limits Limits) bool {
 
 // divide returns the parts of the data files that must take the place of a file. There are none if it can stay.
 func (l Limits) divide(divided part.Part, usage datafile.Usage) []part.Part {
-	isLarge := usage.Documents > l.Documents || usage.CurrentBytes > l.Bytes
+	isLarge := usage.Entries > l.Documents || usage.CurrentBytes > l.Bytes
 	switch {
-	case isLarge && usage.Documents >= 2 && divided.Depth < part.MaxDepth:
+	case isLarge && usage.Entries >= 2 && divided.Depth < part.MaxDepth:
 		first, second := divided.Halves()
 		return []part.Part{first, second}
 	case usage.OldBytes >= l.OldBytes && usage.OldBytes > usage.CurrentBytes:
@@ -103,6 +103,7 @@ func (s *Shelf) maintain(one *member) (hasMore bool, err error) {
 		return false, nil
 	}
 	one.lookedAt = one.file.Extent()
+	defer s.settings.Budget.update(s, one.file)
 	created, err := s.renew(one)
 	one.isUnfinished = err != nil
 	for _, added := range created {
@@ -133,7 +134,11 @@ func (s *Shelf) renew(one *member) (created []*member, err error) {
 	if err := one.file.Flush(); err != nil {
 		return nil, s.refuse(err)
 	}
-	return s.replace(one, wanted)
+	created, err = s.replace(one, wanted)
+	if isFileDamage(err) { // The index was loaded before the file was damaged.
+		return s.startFollower(one)
+	}
+	return created, err
 }
 
 // copyOf returns a function that copies the last record of each document of a part to another file.

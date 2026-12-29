@@ -74,6 +74,7 @@ func (s *Shelf) Read(id string) (Document, error) {
 			return Document{}, err
 		}
 		stored, state, err := source.file.Read(id)
+		s.settings.Budget.update(s, source.file)
 		if err != nil && !s.isCurrent(source) {
 			continue // Other files have its documents now, or the collection was closed.
 		}
@@ -128,6 +129,7 @@ func (s *Shelf) Scan(ended func() error, visit func(document Document) error) er
 			}
 			return visit(Document{ID: stored.ID, Time: stored.Time, Data: stored.Body})
 		})
+		s.settings.Budget.update(s, source.file)
 		if err != nil && !isStarted && !s.isCurrent(source) {
 			continue
 		}
@@ -168,6 +170,7 @@ func (s *Shelf) After(hash uint64, id string) iter.Seq2[Document, error] {
 				return
 			}
 			ids, err := source.file.IDs()
+			s.settings.Budget.update(s, source.file)
 			if err != nil && !s.isCurrent(source) {
 				continue
 			}

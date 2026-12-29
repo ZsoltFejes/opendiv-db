@@ -22,6 +22,9 @@ const Suffix = ".data"
 // bufferSize is how much is read or written at once. A larger record is read or written alone.
 const bufferSize = 1 << 20
 
+// buffers has the memory for the writes of all files, because only few of them are written at the same time.
+var buffers = sync.Pool{New: func() any { return new([]byte) }}
+
 // Name returns the name of the data file with a number.
 func Name(number uint64) string {
 	return fmt.Sprintf("%010d%s", number, Suffix)
@@ -39,8 +42,8 @@ type File struct {
 	disk   disk.Disk
 	path   string
 	header record.Header
+	keys   record.Keys
 	codec  *record.Codec
-	buffer []byte // for writing
 	// isUnsettled says that something can be behind the extent, because a write was neither committed nor discarded.
 	isUnsettled bool
 
@@ -49,11 +52,14 @@ type File struct {
 	extent  Extent
 	follows bool
 	index   *index // nil if it is not loaded
+	// length and memory repeat the length of the extent and the memory of the index for those who must not wait for the lock.
+	length, memory atomic.Int64
 
 	// handle guards file and is held for reading while somebody uses it.
 	handle sync.RWMutex
 	file   disk.File // nil if it is not open
-	closed bool
+	// isOpen and isClosed can be read without the lock. A file that is closed for good is never opened again.
+	isOpen, isClosed atomic.Bool
 	// isRetired says that nobody may begin to use the file any more.
 	isRetired atomic.Bool
 	// written counts the changes of the file, and flushed is the count at the last flush that succeeded.
@@ -72,12 +78,14 @@ func Create(d disk.Disk, folder string, number uint64, follows bool, keys record
 	if err != nil {
 		return nil, err
 	}
-	created.index = newIndex()
-	if created.file, err = d.Create(created.path); err != nil {
+	file, err := d.Create(created.path)
+	if err != nil {
 		return nil, fmt.Errorf("creating data file: %w", err)
 	}
+	created.setIndex(newIndex())
+	created.setFile(file)
 	created.written.Add(1)
-	if _, err := created.file.WriteAt(encoded, 0); err != nil {
+	if _, err := file.WriteAt(encoded, 0); err != nil {
 		return nil, errors.Join(fmt.Errorf("creating data file: %w", err), created.Close(), d.Remove(created.path))
 	}
 	return created, nil
@@ -90,7 +98,10 @@ func Open(d disk.Disk, folder string, header record.Header, extent Extent, follo
 	if err != nil {
 		return nil, err
 	}
-	return &File{disk: d, path: filepath.Join(folder, Name(header.Number)), header: header, codec: codec, extent: extent, follows: follows}, nil
+	path := filepath.Join(folder, Name(header.Number))
+	opened := &File{disk: d, path: path, header: header, keys: keys, codec: codec, extent: extent, follows: follows}
+	opened.length.Store(extent.Length)
+	return opened, nil
 }
 
 // ReadHeader reads the header of a data file that is in no list. It returns record.ErrDamaged if there is none, and
@@ -129,8 +140,28 @@ func (f *File) Extent() Extent {
 func (f *File) StopFollowing() {
 	f.content.Lock()
 	defer f.content.Unlock()
-	f.follows, f.index = false, nil
+	f.follows = false
+	f.setIndex(nil)
 }
+
+// setIndex is called with content held.
+func (f *File) setIndex(index *index) {
+	f.index = index
+	if index == nil {
+		f.memory.Store(0)
+	} else {
+		f.memory.Store(index.memory)
+	}
+}
+
+// setFile is called with handle held.
+func (f *File) setFile(file disk.File) {
+	f.file = file
+	f.isOpen.Store(file != nil)
+}
+
+// Memory returns about how much the index needs, or 0 if it is not loaded. It waits for nobody.
+func (f *File) Memory() int64 { return f.memory.Load() }
 
 // use calls do with the open file, which nobody closes meanwhile.
 func (f *File) use(do func(file disk.File) error) error {
@@ -162,7 +193,7 @@ func (f *File) leave() {
 func (f *File) open() error {
 	f.handle.Lock()
 	defer f.handle.Unlock()
-	if f.closed {
+	if f.isClosed.Load() {
 		return f.closedError()
 	}
 	if f.file != nil {
@@ -175,8 +206,33 @@ func (f *File) open() error {
 	if err != nil {
 		return describe(f.path, err)
 	}
-	f.file = opened
+	if err := f.examine(opened); err != nil {
+		return errors.Join(err, opened.Close())
+	}
+	f.setFile(opened)
 	return nil
+}
+
+// examine returns record.ErrDamaged if a file that was just opened cannot be the one that is known. Otherwise, a write behind the end of
+// a file that got shorter would leave a gap, and documents would be missing in another file. If only the header is damaged, nothing else
+// is lost, because its content is known.
+func (f *File) examine(opened disk.File) error {
+	size, err := opened.Size()
+	if err != nil {
+		return describe(f.path, err)
+	}
+	if length := f.length.Load(); size < length {
+		return fmt.Errorf("%w: %s has %d bytes and not %d", record.ErrDamaged, f.path, size, length)
+	}
+	content, _, err := disk.ReadAround(opened, 0, record.HeaderSize)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", f.path, err)
+	}
+	header, err := record.DecodeHeader(content, f.keys)
+	if errors.Is(err, record.ErrDamaged) || err == nil && header == f.header {
+		return nil
+	}
+	return fmt.Errorf("%w: %s was replaced by another file", record.ErrDamaged, f.path)
 }
 
 func (f *File) closedError() error { return fmt.Errorf("using data file %s: %w", f.path, fs.ErrClosed) }
@@ -193,23 +249,20 @@ func describe(path string, err error) error {
 // Write writes a record behind the end of the file. It counts only after Commit, and Discard takes it back, which is also
 // necessary after an error.
 func (f *File) Write(r record.Record) (record.Stored, error) {
-	encoded, err := f.codec.Append(f.buffer[:0], f.extent.Length, r)
+	buffer := buffers.Get().(*[]byte)
+	defer buffers.Put(buffer)
+	encoded, err := f.codec.Append((*buffer)[:0], f.extent.Length, r)
 	if err != nil {
 		return record.Stored{}, err
 	}
-	f.keepBuffer(encoded)
+	if cap(encoded) <= 2*bufferSize { // An unusually large one is not kept.
+		*buffer = encoded
+	}
 	if err := f.writeAt(encoded, f.extent.Length); err != nil {
 		return record.Stored{}, err
 	}
 	r.Body = nil
 	return record.Stored{Record: r, Position: f.extent.Length, Length: int64(len(encoded))}, nil
-}
-
-// keepBuffer keeps a buffer for the next write unless it is unusually large.
-func (f *File) keepBuffer(buffer []byte) {
-	if cap(buffer) <= 2*bufferSize {
-		f.buffer = buffer
-	}
 }
 
 func (f *File) writeAt(encoded []byte, position int64) error {
@@ -235,8 +288,10 @@ func (f *File) add(written record.Stored) {
 	f.isUnsettled = false
 	f.extent.Length += written.Length
 	f.extent.Records++
+	f.length.Store(f.extent.Length)
 	if f.index != nil {
 		f.index.add(written, f.follows)
+		f.memory.Store(f.index.memory)
 	}
 }
 
@@ -314,16 +369,12 @@ func (f *File) CloseHandle() (closed bool, err error) {
 		return false, nil
 	}
 	err = f.file.Close()
-	f.file = nil
+	f.setFile(nil)
 	return true, err
 }
 
-// IsOpen reports whether the file uses one of the open files of the program.
-func (f *File) IsOpen() bool {
-	f.handle.RLock()
-	defer f.handle.RUnlock()
-	return f.file != nil
-}
+// IsOpen reports whether the file uses one of the open files of the program. It waits for nobody.
+func (f *File) IsOpen() bool { return f.isOpen.Load() }
 
 // Close ends the use of the file without flushing it. It waits until nobody uses it.
 func (f *File) Close() error {
@@ -348,21 +399,17 @@ func (f *File) tryClose() error {
 	return f.close()
 }
 
-// IsClosed reports whether the file was closed for good.
-func (f *File) IsClosed() bool {
-	f.handle.RLock()
-	defer f.handle.RUnlock()
-	return f.closed
-}
+// IsClosed reports whether the file was closed for good. It waits for nobody.
+func (f *File) IsClosed() bool { return f.isClosed.Load() }
 
 // close is called with handle held.
 func (f *File) close() error {
-	f.closed = true
+	f.isClosed.Store(true)
 	if f.file == nil {
 		return nil
 	}
 	err := f.file.Close()
-	f.file = nil
+	f.setFile(nil)
 	return err
 }
 
