@@ -584,8 +584,8 @@ func TestNobodyKnowsWhetherAFolderIsGone(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "db")
-				newDatabase(t, path)
-				check(t, os.Symlink(path+" nowhere", filepath.Join(path, "Fruits")))
+				check(t, errors.Join(os.Mkdir(path, 0o755), os.Symlink(path+" nowhere", filepath.Join(path, "Fruits"))))
+				testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 				isOpen := false
 				opened := open(t, hookedDisk{disk.System{}, func(operation, listed string) error {
 					if isOpen && operation == "list" && listed == path {

@@ -534,14 +534,10 @@ func TestDeletedCollectionWithAnotherKey(t *testing.T) {
 			for _, name := range register.FileNames { // Only Orders stays in the list.
 				check(t, os.Remove(filepath.Join(filepath.Dir(path), name)))
 			}
-			list, err := register.Load(disk.System{}, filepath.Dir(path))
-			check(t, err)
 			id, err := shelf.IDOf(disk.System{}, filepath.Join(filepath.Dir(path), "Orders"))
 			check(t, err)
-			check(t, list.Change(func(entries map[string]register.Entry) {
-				entries["Orders"] = register.Entry{State: register.Deleted, DeletedAt: time.Now().Round(0).UTC(), ID: id}
-			}))
-			check(t, list.Close())
+			deleted := register.Entry{State: register.Deleted, DeletedAt: time.Now().Round(0).UTC(), ID: id}
+			testdamage.List(t, disk.System{}, filepath.Dir(path), "Orders", deleted)
 		}, right, false},
 		"journal damaged": {func(t *testing.T, path string) { damage(t, path, isJournal) }, right, false},
 		"all damaged": {func(t *testing.T, path string) {

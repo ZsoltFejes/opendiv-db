@@ -84,10 +84,11 @@ func TestCollectionsRequest(t *testing.T) {
 		running.write(t, "Größen", "a", 1)
 		running.write(t, "Fruits", "a", 1)
 		running.write(t, "Lost", "a", 1)
-		want := []string{"Fruits", "Größen", "Lost collection_missing"}
-		// While the collection is open, nobody notices that its folder is away.
+		want := []string{"Fruits", "Größen", "Lost unavailable"}
+		// Nobody can say where a link to itself leads. While the collection is deleted, its files are closed, so its folder can be exchanged.
+		lost := filepath.Join(running.folder, "Lost")
 		deleteErr := running.database.DeleteCollection("Lost")
-		moveErr := os.Rename(filepath.Join(running.folder, "Lost"), filepath.Join(t.TempDir(), "away"))
+		moveErr := errors.Join(os.Rename(lost, filepath.Join(t.TempDir(), "away")), os.Symlink(lost, lost))
 		if err := errors.Join(deleteErr, moveErr, running.database.RestoreCollection("Lost")); err != nil {
 			t.Fatal(err)
 		}

@@ -346,7 +346,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 			case cause == 0 && collection != away:
 				reopenMain(func() {
 					loseCollection(t, both.mainFolder, collection)
-					if away != "" { // The new list does not have it, and nobody would use its files when they arrive.
+					if away != "" { // The new list has only what is there. This one is listed again, so that its files are used when they arrive.
 						testdamage.List(t, disk.System{}, both.mainFolder, away, testdamage.Begun)
 					}
 				})

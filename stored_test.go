@@ -233,18 +233,18 @@ func TestCollectionsFindsVolumeAgain(t *testing.T) {
 	})
 }
 
-// A program can start before a volume is there. Then the folder in its place is empty. That is no collection if nobody knows it, and an error
-// if it was one before.
+// A program can start before a volume is there. Then the folder in its place is empty. That is an error if the collection was in use, and no
+// collection if somebody only began to create it.
 func TestCollectionsFindsVolumeThatArrives(t *testing.T) {
-	t.Run("known", func(t *testing.T) { testArrival(t, true) })
-	t.Run("unknown", func(t *testing.T) { testArrival(t, false) })
+	t.Run("in use", func(t *testing.T) { testArrival(t, true) })
+	t.Run("begun", func(t *testing.T) { testArrival(t, false) })
 }
 
-func testArrival(t *testing.T, isKnown bool) {
+func testArrival(t *testing.T, isInUse bool) {
 	synctest.Test(t, func(t *testing.T) {
 		config := opendivdb.Config{Path: t.TempDir()}
 		create(t, config)
-		if !isKnown {
+		if !isInUse {
 			testdamage.List(t, disk.System{}, config.Path, "Fruits", testdamage.Begun)
 		}
 		folder, volume := filepath.Join(config.Path, "Fruits"), filepath.Join(t.TempDir(), "volume")
@@ -255,7 +255,7 @@ func testArrival(t *testing.T, isKnown bool) {
 			}
 		}
 		database := open(t, config)
-		if isKnown {
+		if isInUse {
 			expectCollections(t, database, "!Fruits")
 		} else {
 			expectCollections(t, database)
@@ -267,7 +267,7 @@ func testArrival(t *testing.T, isKnown bool) {
 			t.Fatal(err)
 		}
 		defer subscription.Unsubscribe()
-		if documents, err := subscription.Next(t.Context()); errors.Is(err, opendivdb.ErrUnavailable) != isKnown || len(documents) != 0 {
+		if documents, err := subscription.Next(t.Context()); errors.Is(err, opendivdb.ErrUnavailable) != isInUse || len(documents) != 0 {
 			t.Errorf("without the volume, the subscription returned %v, %v", documents, err)
 		}
 		time.Sleep(2 * time.Second)
@@ -303,6 +303,7 @@ func TestCheckCollection(t *testing.T) {
 	create(t, config)
 	writeFile(t, "", folder, "a file")
 	link(t, filepath.Join(folder, "nowhere"), filepath.Join(folder, "Link"))
+	testdamage.List(t, disk.System{}, folder, "Link", testdamage.Begun)
 	database := open(t, config)
 	for collection, want := range map[string]error{"Fruits": nil, "fruits": opendivdb.ErrNotFound, "Herbs": opendivdb.ErrNotFound,
 		"a file": opendivdb.ErrNotFound, "..": opendivdb.ErrInvalidName, "Link": opendivdb.ErrUnavailable} {

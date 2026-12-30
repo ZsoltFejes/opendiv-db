@@ -366,6 +366,7 @@ func TestWriteIfUnchangedInCollectionThatLeadsNowhere(t *testing.T) {
 	folder := t.TempDir()
 	closeNow(t, open(t, opendivdb.Config{Path: folder}))
 	link(t, "nowhere", filepath.Join(folder, "Users"))
+	testdamage.List(t, disk.System{}, folder, "Users", testdamage.Begun)
 	users := open(t, opendivdb.Config{Path: folder}).Collection("Users")
 	expectRefused(t, folder, users, "bob", opendivdb.Document{}, opendivdb.ErrUnavailable)
 }

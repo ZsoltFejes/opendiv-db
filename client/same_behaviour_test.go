@@ -529,14 +529,14 @@ var sameBehaviour = []struct {
 		p.write("Fruits", "apple", 1)
 		p.write("Größen", "a", 1)
 		p.write("Lost", "a", 1)
-		p.loseFolder("Lost")
+		p.exchangeFolder("Lost", "Lost") // Nobody can say where a link to itself leads.
 		p.noteCollections()
 	}, want: `
 
 		Fruits=
 		Größen=
 		Lost=
-		error collection missing unavailable`},
+		error unavailable`},
 	{name: "link that leads nowhere", run: func(p *place) {
 		if err := os.Symlink(filepath.Join(p.folder, "nowhere"), filepath.Join(p.folder, "Lost")); err != nil {
 			p.t.Fatal(err)
@@ -955,7 +955,7 @@ var sameBehaviour = []struct {
 	}, want: "error read-only\nerror read-only"},
 	{name: "missing collection", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
-		p.loseFolder("Fruits")
+		p.exchangeFolder("Fruits", "nowhere")
 		_, err := p.Collection("Fruits").Document("apple")
 		p.noteError("document", err)
 	}, want: "error collection missing unavailable"},
@@ -972,11 +972,13 @@ var sameBehaviour = []struct {
 	}},
 }
 
-// loseFolder takes the folder of a collection away. While the collection is open, nobody notices that, so it is deleted and restored.
-func (p *place) loseFolder(collection string) {
+// exchangeFolder puts a link to target in the place of the folder of a collection. It does that while the collection is deleted, because its
+// files are closed then.
+func (p *place) exchangeFolder(collection, target string) {
 	p.t.Helper()
+	folder := filepath.Join(p.folder, collection)
 	deleteErr := p.DeleteCollection(collection)
-	moveErr := os.Rename(filepath.Join(p.folder, collection), filepath.Join(p.t.TempDir(), "away"))
+	moveErr := errors.Join(os.Rename(folder, filepath.Join(p.t.TempDir(), "away")), os.Symlink(target, folder))
 	if err := errors.Join(deleteErr, moveErr, p.RestoreCollection(collection)); err != nil {
 		p.t.Fatal(err)
 	}

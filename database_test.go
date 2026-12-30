@@ -244,7 +244,7 @@ func TestSwappedCollectionsNextToAnotherKey(t *testing.T) {
 		rename(t, guests, admins[0])
 		rename(t, away, guests)
 		if suffix == "" {
-			copyFruits(t, other.Path, config.Path)
+			addFruits(t, other.Path, config.Path)
 		}
 		database = open(t, config)
 		for _, collection := range []string{"admins", "guests"} {
