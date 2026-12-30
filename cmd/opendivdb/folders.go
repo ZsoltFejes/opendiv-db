@@ -79,8 +79,7 @@ func folderProblem(err error) error {
 	case errors.Is(err, opendivdb.ErrInUse):
 		return fmt.Errorf(folder+`is used by another program, for example "opendivdb serve" or "opendivdb backup". Stop that first: %w`, opendivdb.ErrInUse)
 	case errors.Is(err, opendivdb.ErrWrongKey):
-		return fmt.Errorf("the encryption key from %s, or the salt from %s, is not the one of the database in database.path: %w",
-			encryptionKeySource.origin(), saltSource.origin(), opendivdb.ErrWrongKey)
+		return wrongKeyProblem(opendivdb.ErrWrongKey)
 	case errors.Is(err, opendivdb.ErrReplica):
 		return fmt.Errorf(folder+`belongs to a backup. If this system should take over, stop the backup and use "opendivdb promote" first: %w`, opendivdb.ErrReplica)
 	case errors.Is(err, opendivdb.ErrNotReplica):
@@ -88,5 +87,14 @@ func folderProblem(err error) error {
 	case errors.Is(err, opendivdb.ErrIdentity):
 		return fmt.Errorf(folder+"cannot be used, because its file .opendivdb-identity is damaged or from another version of the program: %w", opendivdb.ErrIdentity)
 	}
-	return fmt.Errorf(folder+"cannot be used: %w", withoutPath(err))
+	return unusableFolder(withoutPath(err))
+}
+
+func wrongKeyProblem(reason error) error {
+	return fmt.Errorf("the encryption key from %s, or the salt from %s, is not the one of the database in database.path: %w",
+		encryptionKeySource.origin(), saltSource.origin(), reason)
+}
+
+func unusableFolder(reason error) error {
+	return fmt.Errorf("the folder in database.path cannot be used: %w", reason)
 }

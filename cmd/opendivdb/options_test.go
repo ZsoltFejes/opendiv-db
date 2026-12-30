@@ -133,7 +133,7 @@ func TestBackupOptions(t *testing.T) {
 	}
 }
 
-// The system of a backup has the same file for backup, promote and serve.
+// The system of a backup has the same file for backup, promote, rebuild-list and serve.
 func TestSameSettingsForAllCommands(t *testing.T) {
 	loaded, folder := loadText(t, minimalSettings)
 	if _, err := loaded.forBackup(environment(testVariables...)); err != nil {
@@ -141,6 +141,9 @@ func TestSameSettingsForAllCommands(t *testing.T) {
 	}
 	if path, err := loaded.forPromote(); err != nil || path != filepath.Join(folder, "data") {
 		t.Errorf("promote: %q, %v", path, err)
+	}
+	if database, err := loaded.forRebuildList(environment(testVariables...)); err != nil || database().Path != filepath.Join(folder, "data") || database().EncryptionKey != testKey {
+		t.Errorf("rebuild-list: %v", err)
 	}
 	if _, err := loaded.forServe(environment(testVariables...)); err != nil {
 		t.Errorf("serve: %v", err)
@@ -152,6 +155,10 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 	serve := func(s settings, lookUp func(string) (string, bool)) error { _, err := s.forServe(lookUp); return err }
 	backup := func(s settings, lookUp func(string) (string, bool)) error { _, err := s.forBackup(lookUp); return err }
 	promote := func(s settings, _ func(string) (string, bool)) error { _, err := s.forPromote(); return err }
+	rebuild := func(s settings, lookUp func(string) (string, bool)) error {
+		_, err := s.forRebuildList(lookUp)
+		return err
+	}
 	type command = func(settings, func(string) (string, bool)) error
 	without := func(name string) []string {
 		var rest []string
@@ -171,21 +178,21 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 		wanted    []string
 	}{
 		"empty file for serve":        {[]command{serve}, "", testVariables, []string{"address"}},
-		"empty file for the rest":     {[]command{backup, promote}, "", testVariables, []string{"database.path"}},
-		"no path":                     {[]command{serve, backup, promote}, strings.Replace(minimalSettings, `path: "data"`, "flush_writes: true", 1), testVariables, []string{"database.path", "path below \"database:\""}},
+		"empty file for the rest":     {[]command{backup, promote, rebuild}, "", testVariables, []string{"database.path"}},
+		"no path":                     {[]command{serve, backup, promote, rebuild}, strings.Replace(minimalSettings, `path: "data"`, "flush_writes: true", 1), testVariables, []string{"database.path", "path below \"database:\""}},
 		"no main copy":                {[]command{backup}, strings.Replace(minimalSettings, "main:", "listen:", 1), testVariables, []string{"backup.main", "main below \"backup:\""}},
 		"no password":                 {[]command{serve}, minimalSettings, without("OPENDIVDB_PASSWORD"), []string{"password_file", "OPENDIVDB_PASSWORD"}},
 		"no key of the backup":        {[]command{backup}, minimalSettings, without("OPENDIVDB_BACKUP_KEY"), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
 		"no key for backups":          {[]command{serve}, strings.Replace(minimalSettings, "main:", "listen:", 1), without("OPENDIVDB_BACKUP_KEY"), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
-		"no encryption":               {[]command{serve, backup}, minimalSettings, without("OPENDIVDB_ENCRYPTION_KEY"), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "\"encrypted: false\" below \"database:\""}},
-		"key without encryption":      {[]command{serve, backup}, unencrypted, testVariables, []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "database.encrypted"}},
-		"empty key":                   {[]command{serve, backup}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", ""), []string{"OPENDIVDB_ENCRYPTION_KEY", "empty"}},
-		"short key":                   {[]command{serve, backup}, minimalSettings, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", shortKey), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "25 characters", "at least 26"}},
-		"salt without key":            {[]command{serve, backup}, minimalSettings, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
-		"salt without encryption":     {[]command{serve, backup}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
+		"no encryption":               {[]command{serve, backup, rebuild}, minimalSettings, without("OPENDIVDB_ENCRYPTION_KEY"), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "\"encrypted: false\" below \"database:\""}},
+		"key without encryption":      {[]command{serve, backup, rebuild}, unencrypted, testVariables, []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "database.encrypted"}},
+		"empty key":                   {[]command{serve, backup, rebuild}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", ""), []string{"OPENDIVDB_ENCRYPTION_KEY", "empty"}},
+		"short key":                   {[]command{serve, backup, rebuild}, minimalSettings, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", shortKey), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "25 characters", "at least 26"}},
+		"salt without key":            {[]command{serve, backup, rebuild}, minimalSettings, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
+		"salt without encryption":     {[]command{serve, backup, rebuild}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
 		"two passwords":               {[]command{serve}, "password_file: password\n" + minimalSettings, testVariables, []string{"password_file", "OPENDIVDB_PASSWORD"}},
 		"two keys":                    {[]command{serve, backup}, minimalSettings + "  key_file: key\n  listen: \":7400\"\n", testVariables, []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
-		"empty salt":                  {[]command{serve, backup}, minimalSettings, with("OPENDIVDB_SALT", ""), []string{"OPENDIVDB_SALT", "empty"}},
+		"empty salt":                  {[]command{serve, backup, rebuild}, minimalSettings, with("OPENDIVDB_SALT", ""), []string{"OPENDIVDB_SALT", "empty"}},
 		"only a certificate":          {[]command{serve}, "certificate: a\n" + minimalSettings, testVariables, []string{"certificate", "certificate_key"}},
 		"only its key":                {[]command{serve}, "certificate_key: a\n" + minimalSettings, testVariables, []string{"certificate", "certificate_key"}},
 		"no certificate":              {[]command{serve}, strings.Replace(minimalSettings, "self_signed_folder: \"certificate\"", "", 1), testVariables, []string{"certificate", "certificate_key", "self_signed_folder"}},
@@ -236,6 +243,10 @@ func TestSettingsOfTheOtherCommandAreNotNeeded(t *testing.T) {
 	if _, err := loaded.forBackup(environment("OPENDIVDB_BACKUP_KEY", testBackupKey, "OPENDIVDB_PASSWORD", "")); err != nil {
 		t.Errorf("backup needs what only serve uses: %v", err)
 	}
+	loaded, _ = loadText(t, "password_file: missing\ncertificate: missing\ndatabase:\n  path: data\n  encrypted: false\nbackup:\n  key_file: missing\n")
+	if _, err := loaded.forRebuildList(environment("OPENDIVDB_PASSWORD", "", "OPENDIVDB_BACKUP_KEY", "")); err != nil {
+		t.Errorf("rebuild-list needs what only serve and backup use: %v", err)
+	}
 }
 
 // The folder would exist after the certificate was created in it.
@@ -247,7 +258,8 @@ func TestDatabaseIsLinkThatLeadsNowhere(t *testing.T) {
 	_, serveErr := loaded.forServe(environment(testVariables...))
 	_, backupErr := loaded.forBackup(environment(testVariables...))
 	_, promoteErr := loaded.forPromote()
-	for _, err := range []error{serveErr, backupErr, promoteErr} {
+	_, rebuildErr := loaded.forRebuildList(environment(testVariables...))
+	for _, err := range []error{serveErr, backupErr, promoteErr, rebuildErr} {
 		checkError(t, err, "database.path", "link")
 	}
 	if _, err := os.Stat(filepath.Join(folder, "real")); err == nil {
@@ -266,9 +278,14 @@ func TestOptionsDoNotPrintSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	forRebuildList, err := loaded.forRebuildList(lookUp)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, value := range map[string]any{
 		"serve": forServe, "pointer for serve": &forServe,
 		"backup": forBackup, "pointer for backup": &forBackup,
+		"rebuild-list": forRebuildList, "pointer for rebuild-list": &forRebuildList,
 		"exported field":   struct{ Options serveOptions }{forServe},
 		"unexported field": struct{ options backupOptions }{forBackup},
 	} {

@@ -216,7 +216,7 @@ The library refuses names that it does not know, because they come from a newer 
 
 ### The list of the collections
 
-`.opendivdb-collections-1` and `.opendivdb-collections-2` have the same content. For each change, both are written anew under a name that ends in `.new`, flushed, and renamed one after the other. So one of them is complete at any time. If they differ, the one with the higher number counts. If neither can be read, the database does not open.
+`.opendivdb-collections-1` and `.opendivdb-collections-2` have the same content. For each change, both are written anew under a name that ends in `.new`, flushed, and renamed one after the other. So one of them is complete at any time. If they differ, the one with the higher number counts. If neither can be read, the database does not open until [the list is written again](../README.md#rebuilding-the-list-of-the-collections) from the folders that are there.
 
 | Bytes | Content |
 |---|---|

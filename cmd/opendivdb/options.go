@@ -130,6 +130,15 @@ func (s settings) forPromote() (string, error) {
 	return path, nil
 }
 
+// forRebuildList returns the database, which is all that rebuild-list needs. environment looks up a variable like os.LookupEnv.
+func (s settings) forRebuildList(environment func(string) (string, bool)) (hidden[opendivdb.Config], error) {
+	database, err := s.databaseConfig(environment)
+	if err != nil {
+		return nil, s.problem(err)
+	}
+	return hide(database), nil
+}
+
 func (s settings) databasePath() (string, error) {
 	if s.database.path == "" {
 		return "", fmt.Errorf("%s is missing. It is the folder of the database", below("database.path"))

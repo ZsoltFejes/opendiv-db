@@ -35,7 +35,7 @@ func TestUsage(t *testing.T) {
 		if err := run(arguments, &output); err != nil {
 			t.Errorf("%q returned %v", arguments, err)
 		}
-		for _, command := range []string{"serve", "backup", "promote", "collections", "delete-collection", "restore-collection", "version"} {
+		for _, command := range []string{"serve", "backup", "promote", "rebuild-list", "collections", "delete-collection", "restore-collection", "version"} {
 			if !strings.Contains(output.String(), "opendivdb "+command) {
 				t.Errorf("%q does not explain %s: %s", arguments, command, output.String())
 			}
@@ -59,6 +59,7 @@ func TestWrongArguments(t *testing.T) {
 		{[]string{"serve", secret}, "--config"},
 		{[]string{"serve", "--config", "a.yml", "--password", secret}, "--config"},
 		{[]string{"serve", "--=" + secret}, "--config"},
+		{[]string{"rebuild-list", "--config", "a.yml", secret}, "--config"},
 		{[]string{"collections", "--config", "a.yml", secret}, "--config"},
 		{[]string{"delete-collection", "--config", "a.yml"}, "NAME"},
 		{[]string{"delete-collection", secret, "--config", "a.yml"}, "NAME"},
@@ -73,7 +74,7 @@ func TestWrongArguments(t *testing.T) {
 			t.Errorf("%q printed %q", wrong.arguments, output.String())
 		}
 	}
-	for _, command := range []string{"serve", "backup", "promote", "collections"} {
+	for _, command := range []string{"serve", "backup", "promote", "rebuild-list", "collections"} {
 		checkError(t, run([]string{command, "--config", "missing.yml"}, io.Discard), "missing.yml")
 	}
 	for _, command := range []string{"delete-collection", "restore-collection"} {
