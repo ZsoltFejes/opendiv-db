@@ -8,7 +8,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
-// CollectionState is a collection of a database. Err is nil, or says why the collection cannot be used at the moment.
+// CollectionState is a collection of a database, or a folder that can be one. Err is nil, or says why it cannot be used at the moment.
 type CollectionState struct {
 	Name string
 	Err  error

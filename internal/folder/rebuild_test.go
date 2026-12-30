@@ -3,6 +3,7 @@ package folder_test
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io/fs"
 	"maps"
@@ -66,17 +67,46 @@ func damageHeaders(t testing.TB, path string) {
 	}
 }
 
-func expectRebuilt(t testing.TB, path string, settings func(string) shelf.Settings, want map[string]register.Entry) {
+// leftOut is a folder that RebuildList reports, with the error that is the reason.
+type leftOut struct {
+	Name   string
+	Reason error
+}
+
+// expectRebuilt expects this list, and that nothing was left out except folders that have one of these reasons.
+func expectRebuilt(
+	t testing.TB, d disk.Disk, path string, settings func(string) shelf.Settings, want map[string]register.Entry, reasons ...leftOut,
+) {
 	t.Helper()
-	locked := lock(t, disk.System{}, path)
-	rebuilt, err := locked.RebuildList(settings)
+	locked := lock(t, d, path)
+	rebuilt, states, err := locked.RebuildList(settings)
 	if names := slices.Sorted(maps.Keys(want)); err != nil || !slices.Equal(rebuilt, names) {
 		t.Errorf("RebuildList returned %q, %v, want %q", rebuilt, err, names)
+	}
+	isSame := func(state folder.State, wanted leftOut) bool {
+		isExplained := errors.Is(state.Err, shelf.ErrUnavailable) && errors.Is(state.Err, wanted.Reason)
+		// Programs take the path out of the text with the PathError.
+		_, hasPath := errors.AsType[*fs.PathError](state.Err)
+		isFromDisk := errors.Is(wanted.Reason, fs.ErrPermission) || errors.Is(wanted.Reason, fs.ErrNotExist)
+		return state.Name == wanted.Name && isExplained && hasPath == isFromDisk && strings.HasPrefix(state.Err.Error(), fmt.Sprintf("collection %q: ", wanted.Name))
+	}
+	if !slices.EqualFunc(states, reasons, isSame) {
+		t.Errorf("RebuildList left out %v, want %v", states, reasons)
 	}
 	check(t, locked.Close())
 	if entries, err := register.Read(disk.System{}, path); err != nil || !maps.Equal(entries, want) {
 		t.Errorf("the list has %v, %v, want %v", entries, err, want)
 	}
+}
+
+// denyingDisk refuses permission for one path.
+func denyingDisk(denied string) disk.Disk {
+	return hookedDisk{disk.System{}, func(_, used string) error {
+		if used == denied {
+			return &fs.PathError{Op: "open", Path: used, Err: syscall.EACCES}
+		}
+		return nil
+	}}
 }
 
 // What is not in the list is not missed when its folder is gone, so damage is no reason to leave a collection out.
@@ -93,7 +123,7 @@ func TestRebuildListTakesIn(t *testing.T) {
 	for _, name := range []string{"Damaged", "Two collections"} { // Nobody can say which ID is right.
 		want[name] = register.Entry{State: register.Live}
 	}
-	expectRebuilt(t, path, settings, want)
+	expectRebuilt(t, disk.System{}, path, settings, want)
 	expectError(t, open(t, disk.System{}, path, settings), "Damaged", shelf.ErrUnavailable)
 }
 
@@ -106,11 +136,14 @@ func TestRebuildListLeavesOut(t *testing.T) {
 		copyTo(t, filepath.Join(path, name), elsewhere(t, name, withNames(t, "b")))
 	}
 	writeFile(t, "damaged", path, folder.LostAndFound, datafile.Name(1))
-	check(t, errors.Join(os.Mkdir(filepath.Join(path, "Empty"), 0o755), os.Symlink("nowhere", filepath.Join(path, ".link"))))
+	check(t, errors.Join(os.Mkdir(filepath.Join(path, "Empty"), 0o755), os.Symlink("nowhere", filepath.Join(path, "link.tmp"))))
+	writeFile(t, "nobody can see this", path, ".hidden", datafile.Name(1))
 	writeFile(t, "", path, "Interrupted creation", shelf.LockName)
 	writeFile(t, `{"ID":"apple"}`, path, "Version 3", "apple")
 	writeFile(t, "a file", path, "notes.txt")
-	expectRebuilt(t, path, settings, map[string]register.Entry{})
+	expectRebuilt(t, denyingDisk(filepath.Join(path, ".hidden")), path, settings, map[string]register.Entry{},
+		leftOut{".hidden", fs.ErrPermission}, leftOut{"Another key", record.ErrWrongKey}, leftOut{"Renamed", shelf.ErrOtherName},
+		leftOut{"Strangers", record.ErrWrongKey}, leftOut{"link.tmp", fs.ErrNotExist})
 }
 
 // A list that was written from half the facts could lack a collection, and nobody would miss that when its folder is gone.
@@ -145,14 +178,13 @@ func TestRebuildListRefuses(t *testing.T) {
 				test.prepare(t, path)
 			}
 			before := everythingIn(t, path)
-			locked := lock(t, hookedDisk{disk.System{}, func(_, used string) error {
-				if test.denied != "" && used == filepath.Join(path, test.denied) {
-					return &fs.PathError{Op: "open", Path: used, Err: syscall.EACCES}
-				}
-				return nil
-			}}, path)
-			if rebuilt, err := locked.RebuildList(withNames(t, test.letter)); !errors.Is(err, test.want) || rebuilt != nil {
-				t.Errorf("RebuildList returned %q, %v, want %v", rebuilt, err, test.want)
+			d := disk.Disk(disk.System{})
+			if test.denied != "" {
+				d = denyingDisk(filepath.Join(path, test.denied))
+			}
+			rebuilt, states, err := lock(t, d, path).RebuildList(withNames(t, test.letter))
+			if !errors.Is(err, test.want) || rebuilt != nil || states != nil {
+				t.Errorf("RebuildList returned %q, %v, %v, want only %v", rebuilt, states, err, test.want)
 			}
 			expectUnchanged(t, path, before)
 		})
@@ -179,7 +211,7 @@ func TestRebuildListAfterEveryInterruption(t *testing.T) {
 
 					d.StopAfter(operations)
 					if f, err = folder.Lock(d, "db"); err == nil {
-						_, err = f.RebuildList(flushing)
+						_, _, err = f.RebuildList(flushing)
 						_ = f.Close()
 					}
 					isDone = err == nil
@@ -194,7 +226,7 @@ func TestRebuildListAfterEveryInterruption(t *testing.T) {
 						t.Fatalf("stopped after %d operations, the list has %v, want %v", operations, entries, want)
 					}
 					// An empty list would be readable too.
-					rebuilt, err := lock(t, d, "db").RebuildList(flushing)
+					rebuilt, _, err := lock(t, d, "db").RebuildList(flushing)
 					if isWhole && !errors.Is(err, register.ErrReadable) || !isWhole && (err != nil || !slices.Equal(rebuilt, names)) {
 						t.Fatalf("stopped after %d operations, with a whole list %t, the next attempt returned %q, %v", operations, isWhole, rebuilt, err)
 					}
@@ -207,13 +239,13 @@ func TestRebuildListAfterEveryInterruption(t *testing.T) {
 // Nothing has to be rebuilt then, so another error would only lead the owner to change something.
 func TestRebuildListThatCanBeRead(t *testing.T) {
 	path, listed := withoutList(t, withNames(t, "a"), "Fruits")
-	expectRebuilt(t, path, withNames(t, "a"), listed)
+	expectRebuilt(t, disk.System{}, path, withNames(t, "a"), listed)
 	writeFile(t, "damaged", path, register.FileNames[0])
 	expectRefused := func(when, letter string) {
 		t.Helper()
 		before := everythingIn(t, path)
 		locked := lock(t, disk.System{}, path)
-		if rebuilt, err := locked.RebuildList(withNames(t, letter)); !errors.Is(err, register.ErrReadable) {
+		if rebuilt, _, err := locked.RebuildList(withNames(t, letter)); !errors.Is(err, register.ErrReadable) {
 			t.Errorf("%s, RebuildList returned %q, %v, want ErrReadable", when, rebuilt, err)
 		}
 		check(t, locked.Close())
@@ -251,7 +283,7 @@ func TestRebuildListInReplacedDatabase(t *testing.T) {
 				return nil
 			}}, path)
 			isLocked = true
-			if rebuilt, err := locked.RebuildList(plain); !errors.Is(err, folder.ErrReplaced) {
+			if rebuilt, _, err := locked.RebuildList(plain); !errors.Is(err, folder.ErrReplaced) {
 				t.Errorf("RebuildList returned %q, %v, want ErrReplaced", rebuilt, err)
 			}
 			expectUnchanged(t, path, before)

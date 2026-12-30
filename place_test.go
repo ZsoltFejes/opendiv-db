@@ -9,6 +9,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 )
 
 // swap puts one folder in the place of another one, and returns where that is now.
@@ -135,6 +136,26 @@ func TestOpenReplicaDuringReplacement(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+// What was found in one folder must not become the list of another one.
+func TestRebuildListDuringReplacement(t *testing.T) {
+	path, replacement := filepath.Join(t.TempDir(), "db"), emptyFolder(t)
+	if err := openInside(t, disk.System{}, Config{Path: path}).Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range register.FileNames {
+		if err := os.WriteFile(filepath.Join(path, name), []byte("damaged"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swapping := &swappingDisk{swapAfterEntries: func() { swap(t, path, replacement) }}
+	if rebuilt, err := rebuildList(swapping, Config{Path: path}); !errors.Is(err, ErrIdentity) {
+		t.Errorf("rebuildList returned %+v, %v, want ErrIdentity", rebuilt, err)
+	}
+	if entries, err := os.ReadDir(path); err != nil || len(entries) > 0 {
+		t.Errorf("the other folder has %v, %v, want nothing", entries, err)
+	}
 }
 
 // A copy has the right identity file, but what is written to the open files does not arrive in it.
