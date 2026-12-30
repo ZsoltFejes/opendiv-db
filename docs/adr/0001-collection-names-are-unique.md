@@ -25,7 +25,7 @@ So it has to be clear what a name means at any time, and what a backup does if i
 **A live backup follows this, and does not reconstruct what it missed.**
 
 - It removes the files of a collection only if it has received the deletion itself, and the main copy says that exactly this deletion is final. If it missed the deletion, it keeps them and reports that.
-- If it had no contact with the main copy for more than 30 days, it is outdated. It stops following, changes nothing, and asks its owner to make sure that the main copy is healthy, and then to delete the data of the backup for a fresh copy.
+- If it had no contact with the main copy for more than 30 days, it is outdated. It stops following, changes nothing, and asks its owner to make sure that the main copy is healthy, and then to move the data of the backup away for a fresh copy.
 - A backup that is built after a deletion only learns that the collection is deleted. It does not get the documents, so nobody can restore them from it. `Promote` returns for which collections that is so.
 - Promoting a backup is not following. It works whatever the age of the backup is, because it is for the operator to decide whether old data is useful, for example to find something that was deleted by mistake.
 
@@ -40,5 +40,5 @@ So it has to be clear what a name means at any time, and what a backup does if i
 - During the grace period, a program that uses a deleted collection fails with a clear error, and does not silently begin an empty one. After that, its next write creates a new collection.
 - Whoever wants to use the name again has to wait until the grace period is over and the files are removed.
 - If the main copy breaks, and the backup was built after a deletion, the deleted collection is lost.
-- If the grace period is shorter than the time for which a backup was away, the backup can miss a whole deletion. If there is no new collection with the name, it keeps the old documents and reports them. If there is one, it takes both for the same collection: like after any other absence, it removes the old documents, or keeps and reports them if so many are missing that it looks like a loss. Deleting its data for a fresh copy ends that.
+- If the grace period is shorter than the time for which a backup was away, the backup can miss a whole deletion. If there is no new collection with the name, it keeps the old documents and reports them. If there is one, it takes both for the same collection: like after any other absence, it removes the old documents, or keeps and reports them if so many are missing that it looks like a loss. A fresh copy ends that.
 - A backup that was away for more than 30 days has to copy everything again, even if little has changed. That is also so if the main copy was off for that long.

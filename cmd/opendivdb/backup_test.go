@@ -130,7 +130,7 @@ func TestOutdatedBackup(t *testing.T) {
 	for range 2 {
 		copying = other.start("backup")
 		copying.expectEnd(1)
-		copying.expectLastLine("level=ERROR", "stopping", opendivdb.ErrOutdated.Error(), "more than 40 days ago", "main copy is healthy", "delete the data of the backup")
+		copying.expectLastLine("level=ERROR", "stopping", opendivdb.ErrOutdated.Error(), "more than 40 days ago", "main copy is healthy", "move the data of the backup away")
 		copying.expectNone(other.data())
 		copying.expectNone("connected to the main copy")
 	}

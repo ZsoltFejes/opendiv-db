@@ -19,7 +19,9 @@ opendivdb                        the public API: Database, Collection, Query, Su
    │
    ▼
 internal/folder                  the folder of a database: its lock, and which collections there are
-   │
+   │           │
+   │           ▼
+   │        internal/register    the list that says which collections there are, and which were deleted
    ▼
 internal/shelf                   one collection: data files and a journal that agree
    │           │
@@ -30,12 +32,13 @@ datafile    journal              files with documents, and files with the latest
 record      disk                 headers and records with checksums, and the operations of the file system
 ```
 
-Each part knows only those below it. The packages `client` and `server` do not know each other. Both use `internal/protocol`, which has the messages between them.
+Each part knows only those below it. The packages `client` and `server` do not know each other. Both use `internal/protocol`, which has the messages between them. `cmd/opendivdb` uses `client` for the commands that work with a running server.
 
 | Part | Responsible for |
 |---|---|
 | `opendivdb` (the top folder) | Documents with JSON, queries, subscriptions, change notices, and when work in the background is done |
-| `internal/folder` | Which collections exist, opening them, similar names, volumes that come and go |
+| `internal/folder` | Which collections exist, opening them, similar names, volumes that come and go, deleting, restoring and removing collections, and following the deletions of a main copy |
+| `internal/register` | The list of the collections, in two copies |
 | `internal/shelf` | That a confirmed write survives, recovery, splitting, cleaning, and what to do about damage |
 | `internal/datafile` | One data file: adding records, and an index that says where each document is |
 | `internal/journal` | One journal: adding records, and the list of the data files |
@@ -77,9 +80,19 @@ A query goes through all documents of its collection and keeps those that match,
 
 A subscription is a query that runs again after a change in its collection. A notice only says that something changed. `Subscription.Next` then runs the query and returns the result if it differs from the one before. Many changes in a short time therefore need only one new query, and a slow reader never slows down a writer.
 
+## The way of a deletion
+
+`DeleteCollection` first changes the list of the collections on the drive. From then on, everybody who uses the collection gets `ErrCollectionDeleted`. It then waits for the calls that are still running and closes the files. They stay where they are, so `RestoreCollection` only has to change the list and open them again.
+
+The files are removed in the background when the time of `KeepDeleted` is over. [storage.md](storage.md#what-happens-to-a-deleted-collection) says what is checked before that. A backup never decides that by its own clock, see [replication.md](replication.md#deleted-collections).
+
+A collection that is in the list as in use, but whose folder is not there, is missing. That is an error and not an empty collection, so a lost folder or a volume that is away is noticed.
+
+`Config.CollectionChanged` is called while the collection is locked, so it must not use the database. `Close` waits for it.
+
 ## Work in the background
 
-An open database has two goroutines of its own. One flushes journals. The other one starts new journals, and splits and cleans data files. Both do one collection after another. If something fails, for example because the drive is full, the second one tries again after a second, and then after twice as long each time, up to a minute.
+An open database has two goroutines of its own. One flushes journals. The other one starts new journals, splits and cleans data files, and removes the files of deleted collections. Both do one collection after another. If something fails, for example because the drive is full, the second one tries again after a second, and then after twice as long each time, up to a minute.
 
 If writers are faster than this work, they do a part of it themselves, so that journals cannot grow without limit.
 
@@ -102,6 +115,8 @@ If something is missing that no crash can explain, a file was damaged. Then the 
 **A journal for each collection.** Writers to different data files share one flush, and flushing takes far longer than writing. The journal is also a second copy of the latest writes, which repairs most damage from a crash. Because each collection has its own, a collection can be a link to another volume, and a problem of one does not stop the others.
 
 **Data files are limited to about 5,000 documents or 4 MB.** They are replaced as a whole when they are split or cleaned, and small ones need little time and space for that. Damage also affects fewer documents.
+
+**A list of the collections.** The folders alone cannot say whether a collection was deleted, lost, or never there. The list can, so a backup never has to guess it from what is missing.
 
 **One program at a time.** The lock of the folder keeps others out. So everything that is in memory is right, and nobody has to look at the drive whether somebody else changed something. Several programs share a database through the server.
 

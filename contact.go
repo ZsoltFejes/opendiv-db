@@ -30,7 +30,7 @@ func (r *Replica) checkContact(now time.Time) error {
 		return nil
 	}
 	return fmt.Errorf("%w: the last contact was more than %d days ago, and the limit is %d days. Check first that the "+
-		"clock of this computer is right and that the main copy is healthy. Then delete the data of the backup and start it again, so "+
+		"clock of this computer is right and that the main copy is healthy. Then move the data of the backup away and start it again, so "+
 		"that it gets a fresh copy",
 		ErrOutdated, absence/(24*time.Hour), longestAbsence/(24*time.Hour))
 }

@@ -1,6 +1,22 @@
 # How data is stored
 
-This page describes the files of a collection, byte by byte, and how they change. What survives a crash or damage is not described here, but in `durability.md`. How the key of a file is made is described in [encryption.md](encryption.md).
+This page describes the files of a database, byte by byte, and how they change. How the key of a file is made is described in [encryption.md](encryption.md).
+
+## The folder of a database
+
+```
+data/
+    .opendivdb-database        held by the program that uses the database
+    .opendivdb-identity        which database this is, and whether it is a backup
+    .opendivdb-collections-1   the list of the collections
+    .opendivdb-collections-2   a copy of it
+    Orders/                    a collection
+    Customers/
+```
+
+A collection can also be a link to a folder on another volume. The files that begin with `.opendivdb-` belong to the whole database, so copy them with the collections. Without the list, all collections that are there are in use again, also deleted ones.
+
+[The list of the collections](#the-list-of-the-collections) and [the identity file](#the-identity-file) are described below. The lock file is empty.
 
 ## The folder of a collection
 
@@ -18,7 +34,7 @@ Data files and journals share one sequence of numbers, which can have gaps. New 
 - **Data files** have the documents. Each document belongs to exactly one of them, which depends on the hash of its ID.
 - **The journal** has the latest changes once more, and the list of the data files. While a new journal takes the place of an old one, there are two, and after crashes there can be more.
 - **The lock file** is empty. It makes sure that only one program uses the collection at a time.
-- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. Some were not needed for opening the collection, but could not be read completely, or another file was damaged. A crash while a file was written can be the reason, too. In a live backup, they are also the damaged files that it has repaired.
+- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. After a crash, there can be data files that the collection does not need. They are deleted when it is opened, but if one cannot be read completely, or if anything in the collection is damaged, they get this name instead. In a live backup, they are also the damaged files that it has repaired.
 
 Do not copy, change or delete single files of a collection while a program uses it.
 
@@ -51,9 +67,33 @@ A data file is only looked at after more than 5,000 records or 4 MB were added t
 
 Neither changes the old file. The new files are written and flushed, and then one record in the journal puts them in the place of the old one. Reading goes on during that time, and only writes to this one part wait. At the end, all writes wait for one flush of the journal. The old file is deleted together with the journal, because until then it has the second copy of what is in the journal.
 
-**New journal.** A journal has changes of up to a quarter of the size that the data files had when it started, but at least 4 MB and at most 64 MB. Then a new one starts, and all later changes go there. Closing the collection starts a new one too if there were changes. The data files that were changed since the last list are flushed and checked. If one is damaged and the old journal has what is missing, another file takes its place. The damaged one stays in the folder, because it can have something that no other file has. After that, the new journal gets the list of data files, and the old journal is deleted. Writers that are faster than this wait when a journal is a quarter over its limit, so the journals do not grow without limit.
+**New journal.** A journal has changes of up to a quarter of the size that the data files had when it started, but at least 4 MB and at most 64 MB. Then a new one starts, and all later changes go there. Closing the collection starts a new one too if there were changes. The data files that were changed since the last list are flushed and checked. If only the content of some documents is damaged, and the journal has one of them, a new file takes the place of the damaged one, which is deleted like every replaced file. If more is damaged, a new file with what the journal has takes all later writes. The damaged one stays in the folder then, because it can have something that no other file has. After that, the new journal gets the list of data files, and the old journal is deleted. Writers that are faster than this wait when a journal is a quarter over its limit, so the journals do not grow without limit.
 
 A collection can therefore take up more space than its documents: about twice as much if they change often, up to about 8 MB more for each data file, up to about 150 MB for journals, and the replaced data files until the next journal.
+
+## What happens to a deleted collection
+
+The list says for each collection in which state it is:
+
+| State | Meaning |
+|---|---|
+| `live` | It is in use. If its folder is not there, it is missing |
+| `deleted` | Somebody deleted it. All files are still there, and it can be restored |
+| `removing` | The time for restoring is over. Some of its files can be there |
+| `gone` | Its files are removed. The name is free |
+
+The time for restoring only passes while the database is open. It is written to the list once an hour and when the database is closed, so a crash can make it up to an hour longer.
+
+Before a removal, the state becomes `removing` on the drive. From then on, nobody can restore the collection, and an interrupted removal goes on after the next start. Files are only removed if all of this is true:
+
+- The folder of the database is still the one that was opened.
+- The files in the folder have the ID that the list has. If the list has none, only a folder without documents is removed.
+- No other program uses the collection, and no other name of the database that is in use or can be restored leads to the same folder.
+- The folder is not empty, because then its volume can be away. If there is no folder at all, there is nothing to remove, and the state becomes `gone`.
+
+Only files that the library made are removed, and the folder only if nothing else is in it. When the files are gone, the state becomes `gone`, and the lock file of the collection goes last. If something is in the way, the database tries it again, at first after a second and later once a minute.
+
+**If you put an older list back,** collections that were deleted since then are in use again, and restored ones can be deleted again. Look at `DeletedCollections` at once then, because their time goes on.
 
 ## Files
 
@@ -158,7 +198,7 @@ Records of kind 4, 5 and 6 are there twice, because the whole collection depends
   - `First`: the number of the first write in the journal. All earlier ones were on the drive when it was created.
   - `Files`: the data files at that time. It is missing in a journal that takes the place of another one while the collection is in use. The first list in that journal has them, and until it is there, the old journal is kept.
   - `Damaged`: data files that were found damaged before the journal was written.
-  - `Copied`: the last write that was copied from older journals after a crash.
+  - `Copied`: the last write, except lists, that was copied from older journals after a crash.
 
 A data file is described by:
 
@@ -173,11 +213,52 @@ A data file is described by:
 
 The library refuses names that it does not know, because they come from a newer version.
 
+### The list of the collections
+
+`.opendivdb-collections-1` and `.opendivdb-collections-2` have the same content. For each change, both are written anew under a name that ends in `.new`, flushed, and renamed one after the other. So one of them is complete at any time. If they differ, the one with the higher number counts. If neither can be read, the database does not open.
+
+| Bytes | Content |
+|---|---|
+| 0–5 | `ODIVDB` |
+| 6 | `L` |
+| 7 | Version of the format, `4` |
+| 8–15 | Number of the change |
+| 16–47 | SHA-256 of all other bytes |
+| 48– | JSON: an array with an object for each collection, sorted by name |
+
+| Name | Content |
+|---|---|
+| `Name`, `State` | The collection, and its state, see [above](#what-happens-to-a-deleted-collection) |
+| `DeletedAt` | When it was deleted, by the clock of the main copy |
+| `Passed` | How much of the time for restoring has passed, in nanoseconds |
+| `ID` | The ID of the collection in hexadecimal, if it is known |
+| `FinalDeletedAt` | `DeletedAt` of the last deletion with this name for which the removal of the files began. A new collection with the name keeps it, so that a backup does not take one for the other |
+| `Documents` | How many documents it had when it was deleted. It is missing if nobody knows |
+| `IsAbsent` | `true` if there were no files when it was deleted |
+
+The list is not encrypted, and neither are the names of the folders.
+
+### The identity file
+
+`.opendivdb-identity` has two slots of 40 bytes for the counter of the last of the `Runs`, at 0 and at 4,096. Each has the number (8 bytes, the most significant byte first) and the SHA-256 hash of these 8 bytes. A change overwrites the older slot, so the other one is complete at any time. The higher one counts, and not the counter in `Runs`. At 8,192 follow the SHA-256 hash of the rest in hexadecimal (64 bytes), and the rest in the format of Go's `encoding/gob`: `Version`, which is 1, and `State` with these fields:
+
+| Name | Content |
+|---|---|
+| `ID` | The random ID of this folder |
+| `Role` | `main` or `backup` |
+| `Source` | In a backup: the `ID` of its main copy |
+| `Runs` | The times for which the main copy was open and sent something to a backup, each with a random ID and a counter. A backup has only the last one that it heard of |
+| `Kept` | In a backup: collections in which it keeps documents that the main copy may have lost |
+| `Missing` | In a backup: collections that the main copy misses although nobody deleted them |
+| `LastContact` | In a backup: when the main copy last answered, at most an hour too early |
+
+[replication.md](replication.md) says what they are for. The file is made when a database first needs it, so one that never had to do with a backup has none.
+
 ### Reading a collection
 
 This is how the current state is found if nothing is damaged and no program uses the collection:
 
-1. Read the journal with the highest number that has a list, and those with higher numbers. If none has one, begin with the `Files` of the start.
-2. Take the data files of the last list. Each later record of kind 5 takes one away and adds others. After a crash, its new files can be in the list already.
+1. Read all journals. After a crash, there can be several, and the same record can be in more than one of them. One without a complete header has nothing.
+2. Take the data files of the last list, or the `Files` of the start if there is no list. Each later record of kind 5 takes one away and adds others. After a crash, its new files can be in the list already.
 3. In each data file, read the records up to `Length`. For each ID, the record with the highest write number counts.
-4. Take the writes in the journals that have higher numbers, in ascending order. Stop where a number is missing.
+4. Go through the writes in the journals in the order of their numbers, and stop where a number is missing. For each data file, those that belong to its part and have a higher number than its `Last` count too.

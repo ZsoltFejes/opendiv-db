@@ -377,7 +377,7 @@ func (f *follower) takeMarks(ctx context.Context) error {
 
 // errMissedDeletion reports a collection that the main copy removed for ever, and of which the backup keeps its copy.
 var errMissedDeletion = errors.New("the main copy has deleted the collection for ever, but the backup did not hear of the deletion while it could " +
-	"still be taken back, or has a newer collection with the name, so it keeps its copy. If that is not needed, delete the data of the backup and start it again, so that it gets a fresh copy")
+	"still be taken back, or has a newer collection with the name, so it keeps its copy. If that is not needed, move the data of the backup away and start it again, so that it gets a fresh copy")
 
 // followTakeover ends the reports about collections that are not in use any more, and the comparison of them. It starts another comparison if a
 // collection is in use that the backup did not follow until now.
