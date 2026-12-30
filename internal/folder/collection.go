@@ -255,13 +255,15 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	if c.isRemoved() && least > nothing && found != unknown && found < withoutJournal {
 		return nil, shelf.ErrNotFound // Files of others were left, or the file that is locked.
 	}
+	// Files of an unfinished creation do not count: nobody could write to them, and another attempt removes them.
+	hadFiles := before >= foreign && !f.list.Entry(c.name).IsNew
 	switch {
 	case err != nil && found == unknown:
-		if before < foreign && least > nothing && f.isGone(c.name) {
-			return nil, shelf.ErrNotFound // Nobody ever saw anything in it.
+		if !hadFiles && least > nothing && f.isGone(c.name) {
+			return nil, shelf.ErrNotFound
 		}
 		return nil, err
-	case before >= foreign && found < foreign:
+	case hadFiles && found < foreign:
 		return nil, errFilesGone
 	}
 	result.found, result.hasLooked = found, true
@@ -272,6 +274,15 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 		return nil, shelf.ErrNotFound
 	case found == unfinished || found == withoutJournal:
 		if err := f.checkKeyFor(c.name, found); err != nil {
+			return nil, err
+		}
+	}
+	if found < withoutJournal {
+		// The files are about to be created. If the program ends before the collection can be used, the list says whose they are, and that nobody
+		// wrote to them.
+		begun := f.liveEntry(c.name, record.CollectionID{})
+		begun.IsNew = true
+		if err := f.setEntry(c.name, begun); err != nil {
 			return nil, err
 		}
 	}
@@ -295,10 +306,24 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 		return opened, nil
 	}
 	// With another ID, the owner put other files there. Without a note of that, nobody removes them later, but they can be used.
-	if err := f.setEntry(c.name, current); err != nil && listed.State != register.Live {
+	if err := f.setEntry(c.name, current); err != nil && !listed.IsExpected() {
 		return nil, errors.Join(err, opened.Close())
 	}
 	return opened, nil
+}
+
+// closeIfNew closes the collection again if the list still has it with IsNew. Reason is why the list could not be changed. Otherwise, somebody
+// could write to the collection, and nobody would notice later that it is missing. The next attempt to open it changes the list.
+func (c *collection) closeIfNew(reason error) {
+	c.opening.Lock()
+	defer c.opening.Unlock()
+	latest := *c.latest.Load()
+	if latest.shelf == nil || !c.folder.list.Entry(c.name).IsNew {
+		return
+	}
+	latest.err = unavailableError(c.name, errors.Join(reason, latest.close()))
+	latest.shelf, latest.endedAt = nil, time.Now()
+	c.latest.Store(&latest)
 }
 
 // describeOwner adds to shelf.ErrOtherName which collection in the list has the files of this folder, if there is one.

@@ -753,22 +753,33 @@ func TestDeleteOnFullDrive(t *testing.T) {
 
 // A new collection that is not in the list must not be used, or nobody would notice when it is missing.
 func TestNewCollectionCannotBeListed(t *testing.T) {
-	d := newDisk(1)
-	isBroken := false
-	f := open(t, hookedDisk{d, func(operation, path string) error {
-		if isBroken && operation == "create" && strings.Contains(path, register.FileNames[0]) {
-			return syscall.ENOSPC
-		}
-		return nil
-	}}, "db", plain)
-	isBroken = true
-	if _, err := f.CreateCollection("Fruits"); !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, shelf.ErrUnavailable) {
-		t.Errorf("CreateCollection returned %v, want ENOSPC", err)
+	for name, one := range map[string]struct {
+		failing  int // which change of the list fails
+		hasFiles bool
+	}{"before its first file": {1, false}, "before it can be used": {2, true}} {
+		t.Run(name, func(t *testing.T) {
+			d := newDisk(1)
+			isCreating, changes := false, 0
+			f := open(t, hookedDisk{d, func(operation, path string) error {
+				if isCreating && operation == "create" && strings.Contains(path, register.FileNames[0]) {
+					if changes++; changes == one.failing {
+						return syscall.ENOSPC
+					}
+				}
+				return nil
+			}}, "db", plain)
+			isCreating = true
+			if _, err := f.CreateCollection("Fruits"); !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, shelf.ErrUnavailable) {
+				t.Errorf("CreateCollection returned %v, want ENOSPC", err)
+			}
+			if files := contentsOf(t, d, "db/Fruits"); len(files) > 0 != one.hasFiles {
+				t.Errorf("the folder has %d files, want some: %t", len(files), one.hasFiles)
+			}
+			expectStates(t, f)
+			create(t, f, "Fruits")
+			expectCollection(t, f, "Fruits")
+		})
 	}
-	expectStates(t, f)
-	isBroken = false
-	create(t, f, "Fruits")
-	expectCollection(t, f, "Fruits")
 }
 
 func TestDeletionDuringClose(t *testing.T) {

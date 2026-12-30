@@ -43,6 +43,7 @@ type content struct {
 type listed struct {
 	Name      string
 	State     State
+	IsNew     bool          `json:",omitempty"`
 	DeletedAt time.Time     `json:",omitzero"`
 	Passed    time.Duration `json:",omitzero"`  // nanoseconds
 	ID        string        `json:",omitempty"` // hexadecimal
@@ -58,7 +59,7 @@ func encodeEntries(revision uint64, entries map[string]Entry) ([]byte, error) {
 	for _, name := range slices.Sorted(maps.Keys(entries)) {
 		entry := entries[name]
 		one := listed{
-			Name: name, State: entry.State, DeletedAt: entry.DeletedAt, Passed: entry.Passed,
+			Name: name, State: entry.State, IsNew: entry.IsNew, DeletedAt: entry.DeletedAt, Passed: entry.Passed,
 			FinalDeletedAt: entry.FinalDeletedAt, IsAbsent: entry.IsAbsent,
 		}
 		if entry.IsCounted {
@@ -130,7 +131,7 @@ func decode(encoded []byte) (content, error) {
 			return content{}, fmt.Errorf("%w: collection %q is %q", ErrNewerVersion, one.Name, one.State)
 		}
 		entry := Entry{
-			State: one.State, DeletedAt: one.DeletedAt, Passed: one.Passed,
+			State: one.State, IsNew: one.IsNew, DeletedAt: one.DeletedAt, Passed: one.Passed,
 			FinalDeletedAt: one.FinalDeletedAt, IsAbsent: one.IsAbsent,
 		}
 		if one.Documents != nil {

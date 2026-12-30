@@ -216,9 +216,9 @@ func (f *Folder) SettleList() error {
 	return f.list.Settle()
 }
 
-// expects reports whether there must be a collection with this name, because it is in the list and nobody deleted it. That is the same
+// expects reports whether there must be a collection with this name, because it was in use and nobody deleted it. That is the same
 // in a replica: copying the collection again would hide that something is missing, and maybe fill the place of a volume that is away.
-func (f *Folder) expects(name string) bool { return f.list.Entry(name).State == register.Live }
+func (f *Folder) expects(name string) bool { return f.list.Entry(name).IsExpected() }
 
 func (f *Folder) notifyChange(name string) {
 	if f.changed != nil {
@@ -248,7 +248,10 @@ func (c *collection) delete() error {
 	case errors.Is(before.err, shelf.ErrNotFound), c.belongsToOthers():
 		return missingError(c.name)
 	}
-	entry := register.Entry{State: register.Deleted, DeletedAt: time.Now().Round(0).UTC(), FinalDeletedAt: f.list.Entry(c.name).FinalDeletedAt}
+	listed := f.list.Entry(c.name)
+	entry := register.Entry{
+		State: register.Deleted, IsNew: listed.IsNew, DeletedAt: time.Now().Round(0).UTC(), FinalDeletedAt: listed.FinalDeletedAt,
+	}
 	c.describe(&entry)
 	if err := c.beginDeletion(entry); err != nil {
 		return fmt.Errorf("deleting collection %q: %w", c.name, err)
@@ -331,7 +334,7 @@ func (c *collection) restore() error {
 
 // endDeletion brings a collection back that has this entry. It is called with opening held.
 func (c *collection) endDeletion(deleted register.Entry) error {
-	restored := register.Entry{State: register.Live, ID: deleted.ID, FinalDeletedAt: deleted.FinalDeletedAt}
+	restored := register.Entry{State: register.Live, IsNew: deleted.IsNew, ID: deleted.ID, FinalDeletedAt: deleted.FinalDeletedAt}
 	if err := c.folder.setEntry(c.name, restored); err != nil {
 		return err
 	}

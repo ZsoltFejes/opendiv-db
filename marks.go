@@ -16,7 +16,7 @@ import (
 type MarkState string
 
 const (
-	// MarkLive says that nobody deleted the collection. It can be missing nevertheless.
+	// MarkLive says that nobody deleted the collection. It can be missing nevertheless, or its creation has not ended yet.
 	MarkLive = MarkState(register.Live)
 	// MarkDeleted says that the collection was deleted and can be restored.
 	MarkDeleted = MarkState(register.Deleted)
@@ -45,8 +45,8 @@ func newMark(collection string, listed register.Entry) CollectionMark {
 	}
 }
 
-// Marks returns the marks of all collections that the database has, or had, in alphabetical order. A collection without a mark never
-// existed, or its creation has just ended, or RebuildList did not find it.
+// Marks returns the marks of all collections that the database has, or had, in alphabetical order. A collection has one as soon as its creation
+// begins. One without a mark never existed, or RebuildList did not find it.
 //
 // The marks belong to the revision that is returned with them, see MarksRevision.
 func (s *Source) Marks() (marks []CollectionMark, revision uint64, err error) {

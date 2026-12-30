@@ -147,9 +147,11 @@ func (f *Folder) TakeOver(main map[string]register.Entry) (taken Taken, err erro
 	return taken, nil
 }
 
-// deletedLike returns the entry of a collection that was deleted when that of the main copy was. It keeps the rest.
+// deletedLike returns the entry of a collection that was deleted when that of the main copy was. It keeps the rest, except for IsNew: the main
+// copy can have had documents that never arrived here, so after a restoration the collection must be missing.
 func deletedLike(own, main register.Entry) register.Entry {
-	own.State, own.DeletedAt, own.Passed = register.Deleted, main.DeletedAt.Round(0).UTC(), main.Passed // Entries are compared as a whole.
+	own.State, own.IsNew = register.Deleted, false
+	own.DeletedAt, own.Passed = main.DeletedAt.Round(0).UTC(), main.Passed // Entries are compared as a whole.
 	return own
 }
 
