@@ -67,7 +67,7 @@ The rest of this page is about the package. What it says about documents, filter
 - A collection can be a link to a folder on another volume. Two names cannot lead to the same folder: the second one is reported with `ErrInUse`.
 - `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
 - A program that stops during a write leaves the old document intact. A power failure can undo the writes and deletes of about the last second. With `FlushWrites`, a change that was confirmed is on the drive.
-- Damage never gives you a wrong document. The documents that are affected return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. Saving a damaged document again repairs it.
+- Damage never gives you a wrong document. The documents that are affected return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. If the error names a single document, saving that again repairs it. If it names a part of a collection, the folder has to be replaced, see [Damaged documents](docs/server.md#damaged-documents).
 - Errors can be checked with `errors.Is`:
 
 | Error | Meaning |
@@ -223,7 +223,7 @@ database, err := opendivdb.Open(config)
 
 IDs, times and content are encrypted with AES-256-GCM. Create the key with `openssl rand -hex 32` and do not invent one, because whoever has the files can try out guesses. **Without the key and the salt, nobody can read the documents any more**, so keep a copy of both in another place. Names of collections are not encrypted, because they are names of folders.
 
-`Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`. An older copy of a whole collection is not noticed. The key of an existing database cannot be changed. [encryption.md](docs/encryption.md) has the details.
+`Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`. What is not noticed is an older copy of a whole collection, or the folder of one collection in the place of another. The key of an existing database cannot be changed. [encryption.md](docs/encryption.md) has the details.
 
 ## Live backup
 
@@ -282,7 +282,7 @@ It still copies new and changed documents of this collection, and follows all ot
 
 **Smaller losses are followed like any deletion.** So if the main copy may have lost something, for example in a power failure, stop the backup and copy its folder before the main copy runs again. [After a power failure](docs/server.md#after-a-power-failure) describes how to go on.
 
-If documents are damaged on the main copy, the backup reports it and keeps its good versions. Read them from `backup.Database()` and write them on the main copy again, which repairs them. Never delete a damaged file.
+If documents are damaged on the main copy, the backup reports it and keeps its good versions. If the error names single documents, read them from `backup.Database()` and write them on the main copy again, which repairs them. If it names a part of a collection, that is not enough: replace the folder of the collection by that of the backup, as described in [Damaged documents](docs/server.md#damaged-documents). Never delete a damaged file.
 
 ### When a collection is deleted
 
@@ -290,7 +290,7 @@ The backup follows `DeleteCollection` and `RestoreCollection`. It removes the fi
 
 - If the backup missed the whole deletion, it keeps its files and reports that in `Status`. If you do not need them, move the folder of the backup away and start it with an empty one.
 - A backup that starts after a deletion does not get the documents of the deleted collection. Only the main copy can restore it.
-- What was written shortly before a deletion may never have arrived in the backup, if that was behind.
+- What was written shortly before a deletion may never arrive in the backup, if that was behind, and neither `Status` nor `WaitForBackup` says so. If you may need the collection after changing over, restore it on the main copy before that.
 
 ### When the backup was away for too long
 

@@ -67,7 +67,7 @@ func promotionNotes(promotion opendivdb.Promotion) string {
 	}
 	return listing(`These collections were deleted. While "opendivdb serve" runs, "opendivdb restore-collection" can bring them back, but not for ever:
 the time that has passed counts against database.keep_deleted in the settings file of THIS system. If it is over, "opendivdb serve" removes
-the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve".`, restorable) +
+the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve". What was written just before the deletion can be missing here.`, restorable) +
 		listing("These collections were deleted too, but there are NO documents of them here. Restoring them here brings nothing back:", empty) +
 		listing("These collections were missing on the main copy although nobody had deleted them. This database has what was copied before:",
 			quoted(promotion.Missing)) +

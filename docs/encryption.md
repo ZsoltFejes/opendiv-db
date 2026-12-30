@@ -24,7 +24,7 @@ The key of an existing database cannot be changed. Create a new database with th
 
 Each file has its own key because random nonces must not repeat with the same key. With a single key for the whole database, that would become too likely after about 2 billion records. A file never has that many.
 
-AES-GCM also notices every change of a record. Records that are missing at the end of a file are noticed because the list of data files has the length of each. The kind and number of the file, the position and the lengths of the record are authenticated with its head, and the head is authenticated with the body. So a record cannot be changed, moved within its file, copied to another file, or combined with the body of another one. Because all files of a collection have its ID, a file of another collection is not accepted either.
+AES-GCM also notices every change of a record. Records that are missing at the end of a file are noticed because the list of data files has the length of each. The kind and number of the file, the position and the lengths of the record are authenticated with its head, and the head is authenticated with the body. So a record cannot be changed, moved within its file, copied to another file, or combined with the body of another one. Because all files of a collection have its ID, a single file of another collection is not accepted either.
 
 The header of each file has a value that is derived from the same main key, salt and ID, but for another purpose. It shows whether the key is right and says nothing about the key itself. `Open` returns `ErrWrongKey` because of this value. The header also has a checksum, so that a damaged header is not mistaken for a wrong key.
 
@@ -45,6 +45,7 @@ These are the inputs of HKDF-SHA-256:
 ## What it does not protect from
 
 - **Names of collections** are names of folders, so everybody can read them.
+- **Exchanging whole collections.** The name is not part of what is checked. Whoever can write to the folder of the database can exchange the folders of two collections, or put a copy of one in the place of another. The documents are then read under the other name, without an error, and a live backup follows that. So if the collection decides what somebody may do, protect the folder from being changed.
 - **Sizes and times.** The files show about how many documents there are, how long each one is, and when something was written.
 - **An older state.** Whoever can write to the folder can replace a whole collection by an older copy of it. The library cannot tell that from restoring a backup. A live backup notices it if the whole database was replaced.
 - **Deleting files.** That is noticed as damage or as a missing collection, but the documents are gone.

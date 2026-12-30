@@ -57,7 +57,7 @@ func TestPromotion(t *testing.T) {
 	want := `
 These collections were deleted. While "opendivdb serve" runs, "opendivdb restore-collection" can bring them back, but not for ever:
 the time that has passed counts against database.keep_deleted in the settings file of THIS system. If it is over, "opendivdb serve" removes
-the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve".
+the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve". What was written just before the deletion can be missing here.
 - "Fruits", deleted on 2026-12-01 10:20 UTC, documents: 2, time passed: 2 days and 2 hours
 
 These collections were deleted too, but there are NO documents of them here. Restoring them here brings nothing back:

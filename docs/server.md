@@ -447,7 +447,7 @@ If the name begins with `-`, write `--` in front of it, for example `-- -x`. Pro
 - **After that, its files are removed for ever**, and the name is free. If you make the time in the settings shorter, that counts for collections that are deleted already, from the next start on.
 - **Nothing removes a collection earlier.** If you need its space at once, you have to wait, or choose a shorter time for the whole database.
 - **Never delete the folder of a collection.** The database then takes it for lost, and so does the backup.
-- **A backup follows** when a collection is deleted, restored or removed. One that was started after a deletion does not have the documents of that collection, so only the main copy can restore it.
+- **A backup follows** when a collection is deleted, restored or removed. One that was started after a deletion does not have the documents of that collection, so only the main copy can restore it. What was written shortly before a deletion may never arrive in the backup, and nothing reports that.
 
 The commands connect to the server like any program. With an address without a host, such as `":7500"`, they connect to `localhost`, and otherwise to the one in `address`. The certificate must be valid for that. A [self-signed one](#certificates) always is for `localhost`.
 
@@ -492,7 +492,7 @@ The backup cannot be read over the network. It is there to take over.
 
 ## Switching over to the backup
 
-Do this when both systems still run, for example to move to another computer. In the right order, no confirmed change is lost.
+Do this when both systems still run, for example to move to another computer. In the right order, no confirmed change is lost, except in deleted collections: the backup may not have what was written shortly before the deletion. **If you may still need a deleted collection, restore it before you begin.** You can delete it again when the backup is up to date.
 
 **There must never be two main copies at the same time.** Programs would write to one or the other, and nothing can bring the two together again. That is why the program never switches over by itself.
 
@@ -579,7 +579,7 @@ It must answer `The backup is an ordinary database now.` **Read the rest of the 
 
 - The line of `serve` says that a connected backup has stored every change that the main copy could give it. It does not count documents that could not be copied.
 - The number in the line of `backup` closes that gap, but **only together with the good line of `serve` from the same switch-over**. Alone, `not_copied=0` can mean that the backup did not know about the latest changes.
-- Together, they say that the backup equals the main copy. They do not say that the main copy was complete: if it lost something before, for example a few documents that were not on the drive when the power failed, the backup has followed that like any deletion. Compare numbers that you know, such as the number of documents in important collections, before you delete the old folder.
+- Together, they say that the backup equals the main copy, except for deleted collections. They do not say that the main copy was complete: if it lost something before, for example a few documents that were not on the drive when the power failed, the backup has followed that like any deletion. Compare numbers that you know, such as the number of documents in important collections, before you delete the old folder.
 
 ## When something went wrong
 

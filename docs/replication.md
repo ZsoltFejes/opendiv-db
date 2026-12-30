@@ -53,7 +53,7 @@ If the backup cannot remove files, for example because a volume is away, it repo
 There are limits:
 
 - A backup that did not have a collection when it was deleted only has the mark. Nobody can restore the documents from it.
-- What was written shortly before a deletion may never have been copied, if the backup was behind.
+- What was written shortly before a deletion may never have been copied, if the backup was behind. Neither `Status` nor `WaitForBackup` reports that. If the collection is restored on the main copy, the backup gets everything.
 - If the backup missed a whole deletion, and there is a new collection with the name, it takes both for the same one. A comparison then treats the old documents like others that are missing on the main copy.
 - If somebody puts an old list of the collections back in the backup, it does not remove the files of a newer collection. It reports them, and does not copy the collection until its owner decides.
 - A collection without documents is not copied.
