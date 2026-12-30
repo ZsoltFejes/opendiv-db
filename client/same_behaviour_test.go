@@ -528,19 +528,22 @@ var sameBehaviour = []struct {
 		p.noteCollections()
 		p.write("Fruits", "apple", 1)
 		p.write("Größen", "a", 1)
-		if err := os.Symlink(filepath.Join(p.folder, "nowhere"), filepath.Join(p.folder, "Lost")); err != nil {
-			p.t.Fatal(err)
-		}
-		_, err := p.Collection("Lost").Write("a", 1)
-		p.noteError("write through a link that leads nowhere", err)
+		p.write("Lost", "a", 1)
+		p.loseFolder("Lost")
 		p.noteCollections()
 	}, want: `
-		error unavailable
 
 		Fruits=
 		Größen=
 		Lost=
-		error unavailable`},
+		error collection missing unavailable`},
+	{name: "link that leads nowhere", run: func(p *place) {
+		if err := os.Symlink(filepath.Join(p.folder, "nowhere"), filepath.Join(p.folder, "Lost")); err != nil {
+			p.t.Fatal(err)
+		}
+		_, err := p.Collection("Lost").Write("a", 1)
+		p.noteError("write", err)
+	}, want: "error unavailable"},
 	{name: "damaged document", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
 		p.write("Fruits", "pear", 1)
@@ -952,14 +955,10 @@ var sameBehaviour = []struct {
 	}, want: "error read-only\nerror read-only"},
 	{name: "missing collection", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
-		p.noteError("delete", p.DeleteCollection("Fruits"))
-		if err := os.Rename(filepath.Join(p.folder, "Fruits"), filepath.Join(p.t.TempDir(), "away")); err != nil {
-			p.t.Fatal(err)
-		}
-		p.noteError("restore", p.RestoreCollection("Fruits"))
+		p.loseFolder("Fruits")
 		_, err := p.Collection("Fruits").Document("apple")
 		p.noteError("document", err)
-	}, want: "\n\nerror collection missing unavailable"},
+	}, want: "error collection missing unavailable"},
 	{name: "results of subscriptions are never nil", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
 		subscription := p.subscribe(p.Collection("Fruits"))
@@ -971,6 +970,16 @@ var sameBehaviour = []struct {
 			}
 		}
 	}},
+}
+
+// loseFolder takes the folder of a collection away. While the collection is open, nobody notices that, so it is deleted and restored.
+func (p *place) loseFolder(collection string) {
+	p.t.Helper()
+	deleteErr := p.DeleteCollection(collection)
+	moveErr := os.Rename(filepath.Join(p.folder, collection), filepath.Join(p.t.TempDir(), "away"))
+	if err := errors.Join(deleteErr, moveErr, p.RestoreCollection(collection)); err != nil {
+		p.t.Fatal(err)
+	}
 }
 
 func (p *place) noteCollections() {

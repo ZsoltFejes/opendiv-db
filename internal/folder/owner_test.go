@@ -17,6 +17,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 // expectNotRemoved expects that Remove changes nothing in a folder, and that whoever uses the collection learns why.
@@ -144,6 +145,7 @@ func linked(t testing.TB) (path string, f *folder.Folder, usable, alias string) 
 	create(t, f, "Fruits")
 	check(t, f.Close())
 	check(t, os.Symlink("Fruits", filepath.Join(path, "Obst")))
+	testdamage.List(t, disk.System{}, path, "Obst", testdamage.InUse)
 	f = open(t, disk.System{}, path, plain)
 	usable, alias = "Fruits", "Obst"
 	if _, err := f.Collection(usable); err != nil {
@@ -193,7 +195,9 @@ func TestRemoveWithUnknownLink(t *testing.T) {
 	check(t, f.Delete("Fruits"))
 	check(t, os.Symlink("Fruits", filepath.Join(path, "Obst")))
 	expectNotRemoved(t, f, "Fruits", filepath.Join(path, "Fruits"), folder.ErrShared)
-	f = reopen(t, disk.System{}, f, path)
+	check(t, f.Close())
+	testdamage.List(t, disk.System{}, path, "Obst", testdamage.InUse)
+	f = open(t, disk.System{}, path, plain)
 	expectApple(t, f, "Obst")
 	expectNotRemoved(t, f, "Fruits", filepath.Join(path, "Fruits"), disk.ErrInUse)
 	check(t, f.Close())
@@ -218,6 +222,7 @@ func TestAdviceForSecondLink(t *testing.T) {
 			create(t, f, "Fruits")
 			check(t, f.Close())
 			check(t, os.Symlink("Fruits", obst))
+			testdamage.List(t, disk.System{}, path, "Obst", testdamage.InUse)
 			f = open(t, disk.System{}, path, plain)
 			check(t, f.Delete(deleted))
 			f = reopen(t, disk.System{}, f, path) // Now the other one can be used.
@@ -332,11 +337,13 @@ func TestUnknownIDNextToSimilarName(t *testing.T) {
 	for _, entry := range entries {
 		writeFile(t, "damaged", fruits, entry.Name())
 	}
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.InUse)
 	f = open(t, disk.System{}, path, plain)
 	expectStates(t, f, "!Fruits", "Orders")
 	check(t, f.Close())
 	check(t, os.RemoveAll(fruits))
 	copyTo(t, filepath.Join(path, "fruits"), elsewhere(t, "fruits", plain))
+	testdamage.List(t, disk.System{}, path, "fruits", testdamage.InUse)
 	f = open(t, disk.System{}, path, plain)
 	check(t, f.Delete("Fruits"))
 	if entry := listOf(t, path)["Fruits"]; entry.State != register.Deleted || entry.ID != ([16]byte{}) {
@@ -368,9 +375,8 @@ func TestListHasIDs(t *testing.T) {
 	create(t, f, "Fruits")
 	expectID("after creating", register.Live, fruits)
 	check(t, f.Close())
-	// If it is not in the list, it is found.
-	removeList(t, path)
-	check(t, register.Create(disk.System{}, path, nil))
+	// If the list has no ID, the one of the files is found.
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.InUse)
 	f = open(t, disk.System{}, path, plain)
 	expectID("after finding", register.Live, fruits)
 	check(t, f.Close())
@@ -413,9 +419,10 @@ func TestListHasIDs(t *testing.T) {
 // A collection that nobody can open has an ID too.
 func TestDeleteAndRemoveUnusable(t *testing.T) {
 	path := t.TempDir()
-	check(t, register.Create(disk.System{}, path, nil))
 	copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", withKeys(newKeys(t, "a"))))
 	copyTo(t, filepath.Join(path, "Orders"), elsewhere(t, "Orders", plain))
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.InUse)
+	testdamage.List(t, disk.System{}, path, "Orders", testdamage.InUse)
 	f := open(t, disk.System{}, path, plain)
 	expectStates(t, f, "!Fruits", "Orders")
 	check(t, f.Delete("Fruits"))
@@ -458,6 +465,7 @@ func TestWrongKeyForDeletedCollections(t *testing.T) {
 			// An unfinished collection would get its files as soon as it is opened.
 			check(t, os.Mkdir(filepath.Join(path, "New"), 0o755))
 			writeFile(t, "", path, "New", shelf.LockName)
+			testdamage.List(t, disk.System{}, path, "New", testdamage.Begun)
 			if test.change != nil {
 				// Outside of the database, or the folder would be another collection of it.
 				check(t, test.change(filepath.Join(path, "Fruits")))
@@ -479,9 +487,10 @@ func TestWrongKeyForDeletedCollections(t *testing.T) {
 	}
 	// One that can be used says more.
 	path := t.TempDir()
-	check(t, register.Create(disk.System{}, path, nil))
 	copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", withKeys(newKeys(t, "a"))))
 	copyTo(t, filepath.Join(path, "Orders"), elsewhere(t, "Orders", plain))
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.InUse)
+	testdamage.List(t, disk.System{}, path, "Orders", testdamage.InUse)
 	f := open(t, disk.System{}, path, plain)
 	check(t, f.Delete("Fruits"))
 	f = reopen(t, disk.System{}, f, path)
@@ -555,6 +564,7 @@ func TestDeletedCollectionWithAnotherKey(t *testing.T) {
 				create(t, f, "Fruits")
 				check(t, f.Close())
 				copyTo(t, filepath.Join(path, "Orders"), elsewhere(t, "Orders", withKeys(other)))
+				testdamage.List(t, disk.System{}, path, "Orders", testdamage.InUse)
 				f = open(t, disk.System{}, path, withKeys(right))
 				check(t, f.Delete("Orders"))
 				check(t, f.Close())
@@ -592,6 +602,7 @@ func TestWrongKeyAndInterruptedCreation(t *testing.T) {
 	check(t, f.Close())
 	writeFile(t, "", path, "New", shelf.LockName)
 	writeFile(t, "", path, "New", "0000000001.data")
+	testdamage.List(t, disk.System{}, path, "New", testdamage.Begun)
 	before := everythingIn(t, path)
 	f = lock(t, disk.System{}, path)
 	if err := f.OpenCollections(withKeys(newKeys(t, "b"))); !errors.Is(err, record.ErrWrongKey) {

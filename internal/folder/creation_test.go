@@ -17,19 +17,8 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
-
-// begun is what the list has of a collection while it is created.
-var begun = register.Entry{State: register.Live, IsNew: true}
-
-// setListed changes the list of a database that nobody uses.
-func setListed(t testing.TB, d disk.Disk, path, name string, entry register.Entry) {
-	t.Helper()
-	list, err := register.Load(d, path)
-	check(t, err)
-	check(t, list.Change(func(entries map[string]register.Entry) { entries[name] = entry }))
-	check(t, list.Close())
-}
 
 // readListed returns what the files of the list have, also while somebody uses the database.
 func readListed(t testing.TB, d disk.Disk, path, name string) register.Entry {
@@ -50,7 +39,7 @@ func TestCreationIsListedFirst(t *testing.T) {
 			d := newDisk(1)
 			check(t, open(t, d, "db", plain).Close())
 			if one.before != (register.Entry{}) {
-				setListed(t, d, "db", "Fruits", one.before)
+				testdamage.List(t, d, "db", "Fruits", one.before)
 			}
 			want := register.Entry{State: register.Live, IsNew: true, FinalDeletedAt: one.before.FinalDeletedAt}
 			isCreating, files := false, 0
@@ -163,7 +152,7 @@ func TestUnfinishedCreationIsNotMissing(t *testing.T) {
 			t.Run(name+" in a "+role, func(t *testing.T) {
 				path := t.TempDir()
 				newDatabase(t, path)
-				setListed(t, disk.System{}, path, "Fruits", begun)
+				testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 				if hasFolder {
 					check(t, os.Mkdir(filepath.Join(path, "Fruits"), 0o755))
 				}
@@ -195,8 +184,8 @@ func TestFinishedCreationMustBeListed(t *testing.T) {
 		id := created.ID()
 		create(t, f, "Orders")
 		check(t, f.Close())
-		setListed(t, d, "db", "Fruits", begun)
-		setListed(t, d, "db", "Orders", register.Entry{State: register.Live, ID: [16]byte{1}})
+		testdamage.List(t, d, "db", "Fruits", testdamage.Begun)
+		testdamage.List(t, d, "db", "Orders", register.Entry{State: register.Live, ID: [16]byte{1}})
 		isFull, attempts := true, 0
 		f = open(t, hookedDisk{d, func(operation, path string) error {
 			if isFull && operation == "create" && strings.Contains(path, register.FileNames[0]) {
@@ -314,12 +303,12 @@ func TestUnusableCreationIsNotMissing(t *testing.T) {
 	create(t, f, "Orders")
 	check(t, f.Close())
 	copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", withKeys(newKeys(t, "b"))))
-	setListed(t, disk.System{}, path, "Fruits", begun)
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 	f = open(t, disk.System{}, path, settings)
 	expectStates(t, f, "!Fruits", "Orders")
 	check(t, f.Close())
-	if entry := readListed(t, disk.System{}, path, "Fruits"); entry != begun {
-		t.Errorf("the list has %+v, want %+v", entry, begun)
+	if entry := readListed(t, disk.System{}, path, "Fruits"); entry != testdamage.Begun {
+		t.Errorf("the list has %+v, want %+v", entry, testdamage.Begun)
 	}
 	check(t, os.RemoveAll(filepath.Join(path, "Fruits")))
 	f = open(t, disk.System{}, path, settings)
@@ -342,7 +331,7 @@ func TestUnfinishedCreationHidesNoWrongKey(t *testing.T) {
 			create(t, f, "Orders")
 			check(t, f.Delete("Orders"))
 			check(t, f.Close())
-			setListed(t, disk.System{}, path, "Fruits", begun)
+			testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 			check(t, prepare(filepath.Join(path, "Fruits")))
 			f = lock(t, disk.System{}, path)
 			if err := f.OpenCollections(withKeys(newKeys(t, "b"))); !errors.Is(err, record.ErrWrongKey) {
@@ -358,7 +347,7 @@ func TestUnfinishedCreationHidesNoWrongKey(t *testing.T) {
 func TestDeletionAfterUnfinishedCreation(t *testing.T) {
 	path := t.TempDir()
 	newDatabase(t, path)
-	setListed(t, disk.System{}, path, "Fruits", begun)
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 	f := openReplica(t, disk.System{}, path)
 	takeOver(t, f, fruits(deletedFirst))
 	if entry := listed(t, f)["Fruits"]; entry != (register.Entry{State: register.Deleted, DeletedAt: first, IsAbsent: true}) {

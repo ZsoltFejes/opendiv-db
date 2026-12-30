@@ -18,6 +18,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 // absences has all ways in which a collection can be missing. The functions return what brings it back.
@@ -309,6 +310,7 @@ func TestMissingCollectionWithSimilarFolder(t *testing.T) {
 			create(t, f, "Fruits")
 			check(t, f.Close())
 			check(t, os.Rename(filepath.Join(path, "Fruits"), filepath.Join(path, "fruits")))
+			testdamage.List(t, disk.System{}, path, "fruits", testdamage.InUse)
 			expectAbsent(t, path, "Fruits")
 			f = open(t, disk.System{}, path, plain)
 			f.LookNow()

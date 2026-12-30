@@ -19,6 +19,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 const (
@@ -500,6 +501,7 @@ func TestTimeOfSecondLinkEndsFirst(t *testing.T) {
 		if err := os.Symlink("Fruits", filepath.Join(path, "Obst")); err != nil {
 			t.Fatal(err)
 		}
+		testdamage.List(t, disk.System{}, path, "Obst", testdamage.InUse)
 		database = openSystem()
 		usable, alias := "Fruits", "Obst"
 		if database.Collection(usable).Check() != nil {

@@ -199,32 +199,33 @@ func TestKilledWriter(t *testing.T) {
 		}
 		lines := bufio.NewReader(output)
 		var next [killedWriters]int64 // the round of each goroutine that may have been done without being printed
-		// It is killed after a random time since the first write.
-		killing := time.AfterFunc(time.Minute, func() { _ = writer.Process.Kill() })
-		for isStarted := false; ; {
+		// It is killed after a random number of operations and not after a time, so that a busy computer does as many. The next ones have begun
+		// then. The timer is only for a writer that hangs.
+		confirmed, enough := 0, 1+rand.IntN(200)
+		hanging := time.AfterFunc(time.Minute, func() { _ = writer.Process.Kill() })
+		for {
 			line, err := lines.ReadString('\n')
 			if err != nil { // The last line can be cut.
 				break
 			}
 			var number int64
-			var writer int
+			var goroutine int
 			var done int64
-			if _, err := fmt.Sscanf(line, "confirmed %d %d %d", &writer, &done, &number); err != nil {
+			if _, err := fmt.Sscanf(line, "confirmed %d %d %d", &goroutine, &done, &number); err != nil {
 				t.Errorf("the writer printed %q", line)
 				continue
 			}
-			id, isDeletion := operationOf(writer, done)
-			last[id], next[writer] = state{number: number, isDeleted: isDeletion}, done+1
+			id, isDeletion := operationOf(goroutine, done)
+			last[id], next[goroutine] = state{number: number, isDeleted: isDeletion}, done+1
 			count++
 			if isDeletion {
 				deletions++
 			}
-			if !isStarted {
-				isStarted = true
-				killing.Reset(time.Duration(rand.IntN(100)) * time.Millisecond)
+			if confirmed++; confirmed == enough {
+				_ = writer.Process.Kill()
 			}
 		}
-		killing.Stop()
+		hanging.Stop()
 		if err := writer.Wait(); err == nil {
 			t.Fatal("the writer ended without being killed")
 		}
@@ -261,7 +262,7 @@ func TestKilledWriter(t *testing.T) {
 			return
 		}
 	}
-	// Usually there are thousands. A computer that is busy with other things does fewer.
+	// There are about 2000, unless the writers ended too early.
 	if count < 200 || deletions < 20 {
 		t.Errorf("only %d operations were confirmed, of which %d were deletions", count, deletions)
 	}

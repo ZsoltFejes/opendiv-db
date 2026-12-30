@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 const identityFile = ".opendivdb-identity"
@@ -51,12 +53,14 @@ func promote(t testing.TB, replica *opendivdb.Replica, folder string) {
 	}
 }
 
-// copyFruits copies the collection Fruits from the folder of one database to that of another one. Both must be closed.
+// copyFruits copies the collection Fruits from the folder of one database to that of another one, and adds it to the list there. Both must be
+// closed.
 func copyFruits(t testing.TB, from, to string) {
 	t.Helper()
 	if err := os.CopyFS(filepath.Join(to, "Fruits"), os.DirFS(filepath.Join(from, "Fruits"))); err != nil {
 		t.Fatal(err)
 	}
+	testdamage.List(t, disk.System{}, to, "Fruits", testdamage.InUse)
 }
 
 // contents returns the content and time of every file and folder in folder.
