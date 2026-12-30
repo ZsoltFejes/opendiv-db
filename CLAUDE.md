@@ -78,7 +78,7 @@ JSON over HTTPS. Only our SDK uses it, so it is not documented as stable. `inter
 
 ### `cmd/opendivdb`
 
-The only part that prints, exits, or knows about settings, signals and environment variables. `settings.go` reads the file, `options.go` checks what a command needs, and `serve.go`, `backup.go` and `promote.go` are the commands. `statuslog.go` turns the status of a backup into lines of the log. `closing.go` closes the database within the time that is left when the program stops. `collections.go` has the three commands that ask a running server, and `deletionlog.go` the lines about deleted collections.
+The only part that prints, exits, or knows about settings, signals and environment variables. `settings.go` reads the file, `options.go` checks what a command needs, and `serve.go`, `backup.go`, `promote.go` and `rebuildlist.go` are the commands. `statuslog.go` turns the status of a backup into lines of the log. `closing.go` closes the database within the time that is left when the program stops. `collections.go` has the three commands that ask a running server, and `deletionlog.go` the lines about deleted collections.
 
 ## Rules that are easy to break
 

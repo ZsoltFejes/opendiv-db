@@ -115,7 +115,7 @@ func (d databaseFolder) withoutPath(err error) error {
 	return reason
 }
 
-// reasonText is the text of an error of the storage for the log. It leaves out only the paths, so it still says what to do about the error.
+// reasonText is the text of an error of the storage. It leaves out only the paths, so it still says what to do about the error.
 func (d databaseFolder) reasonText(err error) string {
 	return d.withoutPath(errors.New(textWithoutPaths(err))).Error()
 }

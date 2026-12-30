@@ -621,7 +621,7 @@ func TestFolderInUse(t *testing.T) {
 	other := followed(t, serving)
 	copying := other.start("backup")
 	copying.waitFor("up to date for the first time")
-	for _, second := range []*program{main.start("serve"), other.start("backup"), other.start("promote")} {
+	for _, second := range []*program{main.start("serve"), main.start("rebuild-list"), other.start("backup"), other.start("promote"), other.start("rebuild-list")} {
 		second.expectEnd(1)
 		second.waitFor("opendivdb: ", "database.path", "Stop that first", opendivdb.ErrInUse.Error())
 		second.expectNone("backup.key_file")

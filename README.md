@@ -228,7 +228,7 @@ IDs, times and content are encrypted with AES-256-GCM. Create the key with `open
 
 ## Rebuilding the list of the collections
 
-A database keeps a list of its collections in the files `.opendivdb-collections-1` and `.opendivdb-collections-2`. If one is damaged, the other one repairs it. If both are damaged, `Open` returns an error, and `RebuildList` writes the list again from the folders that are there:
+A database keeps a list of its collections in the files `.opendivdb-collections-1` and `.opendivdb-collections-2`. If one is damaged, the other one repairs it. If both are damaged, `Open` returns an error. The program `opendivdb` has [a command](docs/server.md#a-damaged-list-of-the-collections) that writes the list again from the folders that are there. In Go, `RebuildList` does the same:
 
 ```go
 rebuilt, err := opendivdb.RebuildList(config) // the same config as for Open
@@ -244,7 +244,7 @@ for _, folder := range rebuilt.LeftOut {
 - Before that, stop the program that uses the database, and put everything in its place, for example mount all volumes. If the database has a live backup, stop that too.
 - Compare the names with what you expect. A collection whose folder is missing or empty, for example because its volume is not mounted, is not in the list, and nothing reports it any more. If its folder is lost, it has to come from a backup. Collections that were deleted are in use again if their files are still there.
 - `LeftOut` has the folders that are not in the list although they have files of a collection or cannot be read, with the reason. Either the files belong to a collection with another name or key, or the folder cannot be read and its name begins with a dot or ends in `.tmp`, like those of operating systems and other programs. Every other folder that cannot be read is an error, and no list is written.
-- Give a renamed folder its old name back, and move the folder of another database away. Do that before you open the database, because `Open` takes such folders into the list, and reports them as missing if you move them later.
+- Give a renamed folder its old name back. If there is a folder with that name already, the other one can be an old copy, so move it away. Move the folder of another database away too. Do that before you open the database, because `Open` takes such folders into the list, and reports them as missing if you move them later.
 - If your own collections are in `LeftOut` with `ErrWrongKey`, the key or the salt was the wrong one. `RebuildList` never replaces a list that can be read, but returns `ErrListReadable`. So move both files away before you try again.
 - Without encryption, nobody can tell a copied or renamed folder from the original, so it is in the list.
 - Start the live backup again only when no collection is missing on the main copy. Otherwise, it can remove documents that only it still has.

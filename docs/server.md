@@ -361,9 +361,10 @@ A renewed certificate is used only after `serve` was started again. Subscription
 ## Starting, stopping and the log
 
 ```
-opendivdb serve    --config FILE    runs the database
-opendivdb backup   --config FILE    runs a live backup of a database on another system
-opendivdb promote  --config FILE    makes the backup an ordinary database; the backup must be stopped
+opendivdb serve         --config FILE    runs the database
+opendivdb backup        --config FILE    runs a live backup of a database on another system
+opendivdb promote       --config FILE    makes the backup an ordinary database; the backup must be stopped
+opendivdb rebuild-list  --config FILE    writes a damaged list of the collections again; the program that uses the database must be stopped
 opendivdb version
 
 opendivdb collections         --config FILE         lists the collections, also the deleted ones that can be restored
@@ -612,6 +613,7 @@ And **never delete a folder of a database** before you have looked for the docum
 | The computer or the drive of the backup is broken | The main copy is not affected. Do steps 2 to 4 of [Live backup](#live-backup) with another one |
 | `the backup stopped to protect its documents` | [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
 | `its file .opendivdb-identity is damaged or from another version of the program` | [A damaged identity file](#a-damaged-identity-file). After a power failure, go to [that section](#after-a-power-failure) first too |
+| `the list of the collections is damaged` | [A damaged list of the collections](#a-damaged-list-of-the-collections). After a power failure, go to [that section](#after-a-power-failure) first too |
 
 ### The main copy is gone
 
@@ -787,6 +789,21 @@ The main copy is another database than before, or an earlier state of it. Nothin
 - **On the main copy:** Move the file away and start `serve`. The database counts as another one then, so move the folder `data` of each backup away and start `backup` again.
 - **On the backup:** Move the folder `data` away and start `backup` again.
 - **On the backup, and the main copy is gone:** Move only the file away. The folder is an ordinary database then, so leave out `promote` and start `serve`. Set `database.keep_deleted` to `never` before, because nobody tells you which deleted collections it would remove. A collection that was empty can be missing then. Delete it, or go on without the name.
+
+### A damaged list of the collections
+
+`serve`, `backup` and `promote` end with `the list of the collections is damaged` if neither `.opendivdb-collections-1` nor `.opendivdb-collections-2` can be read. The documents are not affected. `rebuild-list` writes the list again from the folders that are there. [Rebuilding the list of the collections](../README.md#rebuilding-the-list-of-the-collections) says which ones it takes. On the main copy:
+
+1. Stop `backup` if there is one.
+2. Put everything in its place, for example connect all volumes.
+3. Write the list: `./opendivdb rebuild-list --config opendivdb.yml`
+4. If it names folders that are not in the list, do what it says about them. A collection that seems to be missing can be one of them, under another name.
+5. Compare the names in the list with what you expect. If the folder of a collection is really lost, copy it from the backup, as described at the end of [Documents that only the copy has](#documents-that-only-the-copy-has). Then write the list again, as the command says.
+6. Start `serve`. **Start `backup` only when no collection is missing.** Otherwise, it can remove documents that only it still has.
+
+On the backup, stop `backup`, use the same command, and start `backup` again. It copies what is missing from the main copy. If the main copy is gone, compare the names, and go on with [The main copy is gone](#the-main-copy-is-gone). `promote` does not say then which collections are missing.
+
+In [containers](#containers), `rebuild-list` also needs the volume with the secrets, unlike `promote`.
 
 ## Containers
 
@@ -985,7 +1002,7 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `the password has 5 characters and needs at least 16` | Create one with `openssl rand -hex 32` |
 | `reading the file named in password_file, where a relative path starts at the folder of the settings: no such file or directory` | Correct the path. With `permission denied`, the user who runs the program may not read the file |
 | `database.encrypted is false, but there is an encryption key` | Remove the line `encrypted: false`, or the key if the database is not encrypted |
-| `the encryption key from …, or the salt from …, is not the one of the database in database.path` | Nothing was changed. Bring the right one back |
+| `the encryption key from …, or the salt from …, is not the one of the database in database.path` | Nothing was changed. Bring the right one back. If the error names a collection that comes from another database, move its folder away instead |
 | `the folder in database.path is used by another program` | Maybe a second `serve` or a `backup`. Stop it first |
 | `there is no certificate` | Set `self_signed_folder`, or `certificate` and `certificate_key` |
 | `it is not valid for name 1 in server_names` | You added a name. Delete `server.crt` and `server.key`, start again, and give the other `server.crt` to all clients |
@@ -993,11 +1010,13 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `the files named in certificate and certificate_key cannot be used` | They do not belong together, or the certificate of the server is not the first one in its file |
 | `the key in the file named in certificate_key has a passphrase` | Use the command in the error to write a copy without one |
 | `address: listen tcp :7500: bind: address already in use` | Another program has the port, maybe a second `serve` |
-| `the folder in database.path cannot be used: permission denied` | The user who runs the program needs to read and write there |
+| `the folder in database.path cannot be used`, with `permission denied` at the end | The user who runs the program needs to read and write there |
 | `the folder in database.path belongs to a backup` | `serve` does not open a backup. If this system should take over, follow [Switching over to the backup](#switching-over-to-the-backup) |
 | `the folder in database.path cannot be used for a backup` | It is an ordinary database, and maybe the only one with some of its documents. Never delete it. Move it away, or set `database.path` to another folder |
 | `the folder in database.path is not the folder of a backup` | `promote` was used already, or `database.path` is wrong. Nothing was changed |
 | `the folder in database.path cannot be used, because its file .opendivdb-identity is damaged or from another version of the program` | See [A damaged identity file](#a-damaged-identity-file) |
+| `the list of the collections is damaged` | See [A damaged list of the collections](#a-damaged-list-of-the-collections) |
+| `the folder in database.path was not changed`, with `the list of the collections can be read, so there is nothing to rebuild` | `rebuild-list` is not needed. The error says what to do if you have to run it again, for example after a wrong key |
 | `the backup is outdated and cannot follow the main copy any more` | See [Live backup](#live-backup) |
 | `the backup stopped to protect its documents`, with `the main copy is not the database that was copied before` or `the main copy was restored to an earlier state than the backup has` | See [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
 
