@@ -77,7 +77,7 @@ The list says for each collection in which state it is:
 
 | State | Meaning |
 |---|---|
-| `live` | It is in use. If its folder is not there, it is missing |
+| `live` | It is in use. If its folder is not there, it is missing. With [`IsNew`](#the-list-of-the-collections), it is still being created |
 | `deleted` | Somebody deleted it. All files are still there, and it can be restored |
 | `removing` | The time for restoring is over. Some of its files can be there |
 | `gone` | Its files are removed. The name is free |
@@ -232,12 +232,15 @@ A new database gets an empty list when it is opened, before it can have a collec
 | Name | Content |
 |---|---|
 | `Name`, `State` | The collection, and its state, see [above](#what-happens-to-a-deleted-collection) |
+| `IsNew` | `true` if its creation has begun and nobody could write to it yet. A main copy keeps it if the collection is deleted then |
 | `DeletedAt` | When it was deleted, by the clock of the main copy |
 | `Passed` | How much of the time for restoring has passed, in nanoseconds |
 | `ID` | The ID of the collection in hexadecimal, if it is known |
 | `FinalDeletedAt` | `DeletedAt` of the last deletion with this name for which the removal of the files began. A new collection with the name keeps it, so that a backup does not take one for the other |
 | `Documents` | How many documents it had when it was deleted. It is missing if nobody knows |
 | `IsAbsent` | `true` if there were no files when it was deleted |
+
+The list is written twice while a collection is created: with `IsNew` before the collection has its first file, and with its ID and without `IsNew` before the first document is written. If the program ends in between, nothing is lost. If the folder has files of the collection by then, the creation is finished when the collection is opened or created the next time. If it has none, there is no collection until somebody creates it.
 
 The list is not encrypted, and the key does not protect it from being changed. The names of the folders are not encrypted either.
 

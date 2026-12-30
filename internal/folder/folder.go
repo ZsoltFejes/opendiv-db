@@ -141,7 +141,7 @@ func (f *Folder) Absent() ([]string, error) {
 	}
 	var absent []string
 	for _, name := range slices.Sorted(maps.Keys(listed)) {
-		if listed[name].State != register.Live || CheckCollection(name) != nil {
+		if !listed[name].IsExpected() || CheckCollection(name) != nil {
 			continue
 		}
 		// On some disks, the path of a folder that is gone leads to one with a similar name.
@@ -167,7 +167,7 @@ func (f *Folder) Absent() ([]string, error) {
 // folder cannot be read and its name does not look like that of another program, and register.ErrUnreadable if the list is damaged.
 //
 // A collection whose creation was interrupted gets the key of settings, whatever that is. So it is only opened when another one could be
-// opened, or if there are no others that could show that the key is wrong.
+// opened, or if there are no others that could show that the key is wrong. And it can only be used when the list says that it must be there.
 //
 // If two names lead to the same folder, only one of them can be opened, and it is not certain which.
 func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings) error {
@@ -233,8 +233,12 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 		}
 	}
 	f.removeLeftovers(all)
-	// If this fails, the collections can be used nevertheless, for example on a full drive. Close tries once more.
-	_ = f.listCollections()
+	// If this fails, for example on a full drive, the collections can be used nevertheless, except for new ones. Close tries once more.
+	if err := f.listCollections(); err != nil {
+		for _, one := range all {
+			one.closeIfNew(err)
+		}
+	}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.settings = settings
@@ -253,13 +257,14 @@ func (f *Folder) removeLeftovers(collections []*collection) {
 
 // listCollections adds all collections to the list that are there and that nobody deleted. Somebody can have copied their folders into the
 // database, or the program ended while it created them. In a replica, those that cannot be opened are left out, because nobody knows whether
-// they are copies, and with their IDs in the list, their files could be removed later. It is called with creating held.
+// they are copies, and with their IDs in the list, their files could be removed later. The same is true everywhere for those whose creation was
+// interrupted, because nothing is lost if they go missing. It is called with creating held.
 func (f *Folder) listCollections() error {
 	var found []*collection
 	f.mutex.RLock()
 	for name, one := range f.collections {
 		latest := one.latest.Load()
-		isThere := latest.shelf != nil || !f.isReplica && latest.found >= withoutJournal
+		isThere := latest.shelf != nil || !f.isReplica && latest.found >= withoutJournal && !f.list.Entry(name).IsNew
 		if latest.deletion == nil && CheckCollection(name) == nil && isThere {
 			found = append(found, one)
 		}
@@ -350,7 +355,7 @@ func (f *Folder) checkKeyOfDeleted(collections map[string]*collection) error {
 			return nil
 		case latest.deletion == nil:
 			isWrong := errors.Is(err, record.ErrWrongKey)
-			isUncertain = isUncertain || !isWrong && (one.isUnopened() || f.list.Entry(name).State == register.Live)
+			isUncertain = isUncertain || !isWrong && (one.isUnopened() || f.expects(name))
 		case errors.Is(err, record.ErrWrongKey):
 			wrong = fmt.Errorf("deleted collection %q: %w", name, err)
 		}
@@ -434,7 +439,7 @@ func (f *Folder) find(name string) (*collection, error) {
 // example because its volume is not mounted. For a volume with a collection that this database never had, nothing tells the two cases apart.
 // Then the collection is created below the place of the volume, and cannot be seen while the volume is there.
 //
-// The collection is in the list, and that is on the drive, before anybody can use it.
+// The collection is in the list, and that is on the drive, before it has any file. Before anybody can use it, the list says that it must be there.
 func (f *Folder) CreateCollection(name string) (*shelf.Shelf, error) {
 	created, err := f.createCollection(name)
 	if errors.Is(err, errRestorable) {

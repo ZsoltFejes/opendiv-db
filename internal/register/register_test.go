@@ -94,6 +94,7 @@ func TestEntriesAreThereAgain(t *testing.T) {
 		"Empty":                          {State: register.Deleted, DeletedAt: deletedAt, IsCounted: true, FinalDeletedAt: deletedAt.Add(-time.Hour)},
 		"Counted":                        {State: register.Deleted, DeletedAt: deletedAt, Documents: 7, IsCounted: true},
 		"Away":                           {State: register.Deleted, DeletedAt: deletedAt, IsAbsent: true},
+		"Begun":                          {State: register.Live, IsNew: true, FinalDeletedAt: deletedAt},
 	}
 	for name, entry := range want {
 		set(t, list, name, entry)

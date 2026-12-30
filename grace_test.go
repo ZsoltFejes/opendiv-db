@@ -345,7 +345,7 @@ func TestTimeIsNotedOnceAnHour(t *testing.T) {
 				t.Errorf("%s, the list was written %d times, want %d to %d", when, count, least, most)
 			}
 		}
-		expectChanges("for three new collections", 3, 3)
+		expectChanges("for three new collections, before the first file and before the first write", 6, 6)
 		time.Sleep(100 * hour)
 		expectChanges("without a deleted collection", 0, 0)
 		deleteInside(t, database, "Fruits")

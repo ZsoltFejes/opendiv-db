@@ -39,7 +39,7 @@ var (
 type State string
 
 const (
-	// Live is a collection in use.
+	// Live is a collection in use, or one that is being created, see Entry.IsNew.
 	Live State = "live"
 	// Deleted is a collection that somebody deleted, and that can be restored.
 	Deleted State = "deleted"
@@ -52,6 +52,9 @@ const (
 // Entry is what the list has about a collection.
 type Entry struct {
 	State State
+	// IsNew is true if the creation of the collection has begun, and nobody could write to it yet. So nothing is lost if it has no files. It
+	// stays true if somebody deletes the collection then, for the case that it is restored, but not if a replica takes over a deletion.
+	IsNew bool
 	// DeletedAt is when somebody deleted the collection, by the clock of that computer. It also tells deletions apart: a replica removes files
 	// only if the time is the same as that of a final deletion. Whether it is earlier or later decides nothing, because clocks can be wrong. It
 	// has no monotonic time.
@@ -74,8 +77,11 @@ type Entry struct {
 	IsAbsent bool
 }
 
+// IsExpected reports whether there must be files of the collection, because it was in use and nobody deleted it.
+func (e Entry) IsExpected() bool { return e.State == Live && !e.IsNew }
+
 // isSameMark reports whether both say the same about what happened to a collection. A name that is not in the list is like that of a collection
-// in use that nobody ever deleted.
+// in use that nobody ever deleted, and so is one whose creation has begun.
 func (e Entry) isSameMark(other Entry) bool {
 	e.State, other.State = cmp.Or(e.State, Live), cmp.Or(other.State, Live)
 	return e.State == other.State && e.DeletedAt.Equal(other.DeletedAt) && e.FinalDeletedAt.Equal(other.FinalDeletedAt)

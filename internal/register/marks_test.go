@@ -25,6 +25,7 @@ func TestMarksRevision(t *testing.T) {
 		entry register.Entry
 		isNew bool
 	}{
+		{"a creation has begun", register.Entry{State: register.Live, IsNew: true}, false},
 		{"a new collection", register.Entry{State: register.Live, ID: [16]byte{1}}, false},
 		{"other files", register.Entry{State: register.Live, ID: [16]byte{2}}, false},
 		{"deleted", register.Entry{State: register.Deleted, DeletedAt: deletedAt, ID: [16]byte{2}}, true},

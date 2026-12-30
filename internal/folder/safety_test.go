@@ -689,10 +689,20 @@ func TestFolderIsReplacedDuringCreation(t *testing.T) {
 func TestCreationFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newDisk(1)
-		opened := open(t, d, "db", plain)
+		isFilling := false
+		opened := open(t, hookedDisk{d, func(operation, _ string) error {
+			if isFilling && operation == "lock" { // The list has the collection now, and its files need more than the rest of the space.
+				const large = 1 << 40
+				d.SetSpace(large)
+				free, err := d.Free("db")
+				d.SetSpace(large - free + 100)
+				return err
+			}
+			return nil
+		}}, "db", plain)
 		for _, isWaiting := range []bool{false, true} {
 			name := map[bool]string{false: "Fruits", true: "Orders"}[isWaiting]
-			d.SetSpace(int64(len(d.Content("db/Fruits/0000000001.data"))) + 100)
+			isFilling = true
 			if _, err := opened.CreateCollection(name); !errors.Is(err, shelf.ErrUnavailable) || !errors.Is(err, syscall.ENOSPC) {
 				t.Fatalf("CreateCollection returned %v, want ErrUnavailable and ENOSPC", err)
 			}
@@ -703,6 +713,7 @@ func TestCreationFails(t *testing.T) {
 				expectStates(t, opened, "Fruits", "!Orders")
 				time.Sleep(time.Second)
 			}
+			isFilling = false
 			d.SetSpace(-1)
 			create(t, opened, name)
 			expectCollection(t, opened, name)
