@@ -29,6 +29,8 @@ var (
 	ErrUnreadable = errors.New("the list of the collections is damaged")
 	// ErrNewerVersion reports a list that a newer version of this library wrote. It is not damaged.
 	ErrNewerVersion = errors.New("the list of the collections has a format that this version does not know")
+	// ErrReadable reports that a new list cannot take the place of the one that is there, because that can be read.
+	ErrReadable = errors.New("the list of the collections can be read, so there is nothing to rebuild")
 	// ErrClosed reports a change after Close.
 	ErrClosed = errors.New("the list of the collections is closed")
 )
@@ -93,6 +95,11 @@ type version struct {
 // can stand for having seen nothing.
 const firstRevision = 1
 
+// firstVersion returns the version that a list begins with.
+func firstVersion(entries map[string]Entry) *version {
+	return &version{entries: entries, marks: firstRevision, changed: make(chan struct{}), revisions: make(map[string]uint64)}
+}
+
 // next returns the version with other entries.
 func (v *version) next(entries map[string]Entry) *version {
 	revisions := maps.Clone(v.revisions)
@@ -134,13 +141,35 @@ func Load(d disk.Disk, folder string) (*Register, error) {
 		return nil, err
 	}
 	r.revision = contents[latest].revision
-	r.current.Store(&version{
-		entries: contents[latest].entries, marks: firstRevision, changed: make(chan struct{}), revisions: make(map[string]uint64),
-	})
+	r.current.Store(firstVersion(contents[latest].entries))
 	if isThere && contents[0].revision != contents[1].revision {
 		r.repair(1 - latest)
 	}
 	return r, nil
+}
+
+// CheckLost returns nil if a folder has no list, or none that can be read, so that a new one can take its place. It returns ErrReadable if a
+// copy can be read, ErrNewerVersion if a newer version wrote one, and another error if nobody can say that. It changes nothing.
+func CheckLost(d disk.Disk, folder string) error {
+	_, _, isThere, err := (&Register{disk: d, folder: folder}).read()
+	switch {
+	case err == nil && isThere:
+		return ErrReadable
+	case errors.Is(err, ErrUnreadable):
+		return nil
+	}
+	return err
+}
+
+// Create writes a new list into a folder whose list is lost. It is on the drive when Create returns nil. With an error of CheckLost, nothing
+// was changed. After another one, the new list can be in its place already, and is complete then.
+func Create(d disk.Disk, folder string, entries map[string]Entry) error {
+	if err := CheckLost(d, folder); err != nil {
+		return err
+	}
+	r := &Register{disk: d, folder: folder}
+	r.current.Store(firstVersion(nil))
+	return r.write(maps.Clone(entries))
 }
 
 // Read returns the list in a folder and never changes anything. Its errors are those of Load.
