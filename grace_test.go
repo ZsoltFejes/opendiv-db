@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -210,6 +211,48 @@ func TestRestoredCollectionIsNotRemoved(t *testing.T) {
 		time.Sleep(day - 1)
 		expectLeft(t, d, database, "Fruits", 1)
 		closeInside(t, database)
+	})
+}
+
+func TestCollectionChanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		isAway := atomic.Bool{}
+		d := &removalDisk{Disk: newDisk(), before: func(path string) error {
+			if isAway.Load() && strings.HasPrefix(path, "/db/Fruits/") {
+				return errors.New("only for this test")
+			}
+			return nil
+		}}
+		var told []string
+		database := openInside(t, d, Config{KeepDeleted: day, CollectionChanged: func(collection string, state MarkState, reason error) {
+			told = append(told, fmt.Sprint(collection, " ", state, " ", reason))
+		}})
+		expect := func(want ...string) {
+			t.Helper()
+			synctest.Wait()
+			if !slices.Equal(told, want) {
+				t.Errorf("the changes are %q, want %q", told, want)
+			}
+			told = nil
+		}
+		writeInside(t, database, "Fruits", "apple", 1)
+		for range 2 { // The second call changes nothing.
+			deleteInside(t, database, "Fruits")
+		}
+		expect("Fruits deleted <nil>")
+		for range 2 {
+			if err := database.RestoreCollection("Fruits"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		expect("Fruits live <nil>")
+		deleteInside(t, database, "Fruits")
+		isAway.Store(true)
+		time.Sleep(day)
+		expect("Fruits deleted <nil>", "Fruits removing removing file: only for this test")
+		isAway.Store(false)
+		time.Sleep(time.Minute)
+		expect("Fruits gone <nil>")
 	})
 }
 

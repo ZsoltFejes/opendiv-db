@@ -13,7 +13,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"gopkg.in/yaml.v3"
 )
 
@@ -46,6 +48,8 @@ type databaseSettings struct {
 	flushWrites bool
 	// memoryLimit is in bytes.
 	memoryLimit int64
+	// keepDeleted is zero if it is not in the file.
+	keepDeleted time.Duration
 }
 
 type backupSettings struct {
@@ -133,6 +137,7 @@ func (s *settings) readers() reader {
 			"encrypted":           yesOrNo(&s.database.encrypted),
 			"flush_writes":        yesOrNo(&s.database.flushWrites),
 			"memory_limit":        megabytes(&s.database.memoryLimit),
+			"keep_deleted":        daysOrNever(&s.database.keepDeleted),
 		}),
 		"backup": section(map[string]reader{
 			"listen":   address(&s.backup.listen, canListen, `a port such as ":7400", or an address of this computer with a port such as "localhost:7400"`),
@@ -324,6 +329,27 @@ func megabytes(destination *int64) reader {
 			return wrongValue(key, value, "is too large")
 		}
 		*destination = number * megabyte
+		return nil
+	}
+}
+
+func daysOrNever(destination *time.Duration) reader {
+	return func(key string, value *yaml.Node) error {
+		value = target(value)
+		if isNull(value) {
+			return noValue(key, value)
+		}
+		if isText(value) && value.Value == "never" {
+			*destination = opendivdb.KeepForever
+			return nil
+		}
+		const day = 24 * time.Hour
+		const most = int64(opendivdb.KeepForever / day)
+		var days int64
+		if wholeNumber(&days)(key, value) != nil || days > most {
+			return wrongValue(key, value, fmt.Sprintf("must be a whole number of days, from 1 to %d, or never", most))
+		}
+		*destination = time.Duration(days) * day
 		return nil
 	}
 }

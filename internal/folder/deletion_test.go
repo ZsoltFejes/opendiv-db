@@ -787,12 +787,18 @@ func TestCloseStopsRemoval(t *testing.T) {
 		}
 		return nil
 	}}
-	f = open(t, hooked, "db", plain)
+	f = lock(t, hooked, "db")
+	var told []register.State
+	f.NotifyDeletions(func(_ string, state register.State, _ error) { told = append(told, state) })
+	check(t, f.OpenCollections(plain))
 	create(t, f, "Fruits")
 	check(t, f.Delete("Fruits"))
 	isRemoving = true
 	if err := f.Remove("Fruits", always); !errors.Is(err, shelf.ErrClosed) {
 		t.Errorf("Remove returned %v, want ErrClosed", err)
+	}
+	if !slices.Equal(told, []register.State{register.Deleted}) {
+		t.Errorf("the changes are %v, want only the deletion, because the next program goes on with the removal", told)
 	}
 	closing.Wait()
 	if removed != 1 {

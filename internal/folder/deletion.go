@@ -228,6 +228,12 @@ func (f *Folder) notifyChange(name string) {
 	}
 }
 
+func (f *Folder) notifyDeletion(name string, state register.State, reason error) {
+	if f.deletionChanged != nil {
+		f.deletionChanged(name, state, reason)
+	}
+}
+
 func (c *collection) delete() error {
 	if deleted := c.latest.Load().deletion; deleted != nil && deleted.isRemoving() { // The lock would wait until the files are removed.
 		return nil
@@ -249,6 +255,7 @@ func (c *collection) delete() error {
 	if err := c.beginDeletion(entry); err != nil {
 		return fmt.Errorf("deleting collection %q: %w", c.name, err)
 	}
+	f.notifyDeletion(c.name, register.Deleted, nil)
 	if err := before.close(); err != nil {
 		return fmt.Errorf("%w, but closing its files failed: %w", deletedError(c.name, nil), err)
 	}
@@ -320,6 +327,7 @@ func (c *collection) restore() error {
 	if err := c.endDeletion(before.deletion.entry); err != nil {
 		return fmt.Errorf("restoring collection %q: %w", c.name, err)
 	}
+	f.notifyDeletion(c.name, register.Live, nil)
 	return nil
 }
 
@@ -348,8 +356,12 @@ func (c *collection) remove(isOver func(deleted Deletion) bool) error {
 		return nil
 	}
 	if err := c.removeFiles(deleted); err != nil {
+		if !errors.Is(err, shelf.ErrClosed) { // Otherwise, the database is being closed, and the next one goes on.
+			f.notifyDeletion(c.name, register.Removing, err)
+		}
 		return fmt.Errorf("removing the files of the deleted collection %q: %w", c.name, err)
 	}
+	f.notifyDeletion(c.name, register.Gone, nil)
 	return nil
 }
 

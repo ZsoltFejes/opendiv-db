@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -53,7 +54,7 @@ func TestServeWithMinimalSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (opendivdb.Config{Path: filepath.Join(folder, "data"), EncryptionKey: testKey}); options.database() != want {
+	if want := (opendivdb.Config{Path: filepath.Join(folder, "data"), EncryptionKey: testKey}); !reflect.DeepEqual(options.database(), want) {
 		t.Errorf("the database is %+v, want %+v", options.database(), want)
 	}
 	if options.address != ":7500" || options.server().Password != testPassword {
@@ -96,9 +97,9 @@ func TestServeWithAllSettings(t *testing.T) {
 	}
 	wantDatabase := opendivdb.Config{
 		Path: filepath.Join(folder, "data"), EncryptionKey: testKey, Salt: testSalt,
-		MemoryLimit: 40 << 20, FlushWrites: true,
+		MemoryLimit: 40 << 20, FlushWrites: true, KeepDeleted: 30 * 24 * time.Hour,
 	}
-	if options.database() != wantDatabase {
+	if !reflect.DeepEqual(options.database(), wantDatabase) {
 		t.Errorf("the database is %+v, want %+v", options.database(), wantDatabase)
 	}
 	if limits := options.server(); limits.MaxDocumentSize != 5000 || limits.MaxConnections != 20 || limits.MaxSubscriptions != 30 {
@@ -123,8 +124,8 @@ func TestBackupOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := opendivdb.Config{Path: filepath.Join(folder, "data"), MemoryLimit: 40 << 20, FlushWrites: true}
-	if options.database() != want {
+	want := opendivdb.Config{Path: filepath.Join(folder, "data"), MemoryLimit: 40 << 20, FlushWrites: true, KeepDeleted: 30 * 24 * time.Hour}
+	if !reflect.DeepEqual(options.database(), want) {
 		t.Errorf("the database is %+v, want %+v", options.database(), want)
 	}
 	if options.mainAddress != "db.example:7400" || options.key() != testBackupKey {

@@ -45,6 +45,8 @@ type Folder struct {
 	arrived, changed func(collection string)
 	// unsettled can be nil, see NotifyUnsettled.
 	unsettled func()
+	// deletionChanged can be nil, see NotifyDeletions.
+	deletionChanged func(collection string, state register.State, reason error)
 	// isReplica is explained at SetReplica.
 	isReplica bool
 	// list is set by OpenCollections before there is any collection.
@@ -252,6 +254,13 @@ func (f *Folder) NotifyChanges(changed func(collection string)) { f.changed = ch
 // returns nil, a crash can bring back what the list said before, or a change that failed. The caller of unsettled can hold locks of the Folder,
 // so it must not use that. NotifyUnsettled must be called before OpenCollections.
 func (f *Folder) NotifyUnsettled(unsettled func()) { f.unsettled = unsettled }
+
+// NotifyDeletions lets the Folder call changed after Delete, Restore or Remove has changed the state of a collection, and after each Remove
+// that failed, with the state Removing and the reason. It does not tell what TakeOver does. The caller of changed holds locks of the Folder, so
+// it must not use that. NotifyDeletions must be called before OpenCollections.
+func (f *Folder) NotifyDeletions(changed func(collection string, state register.State, reason error)) {
+	f.deletionChanged = changed
+}
 
 // SetReplica says that the folder has a copy of another database. Then a collection that is missing is like one that never existed, so
 // that it can be copied again, and no time passes for those that are deleted. SetReplica must be called before OpenCollections.

@@ -35,6 +35,11 @@ type Config struct {
 	// open. Zero means 90 days, the shortest time is one day, and KeepForever means that no removal ever begins. It also counts for collections
 	// that were deleted before it was changed. Only a removal that has begun is finished in any case. In a replica, it has no effect.
 	KeepDeleted time.Duration
+	// CollectionChanged is called when a collection was deleted (MarkDeleted), restored (MarkLive) or removed for ever (MarkGone), and after
+	// each attempt to remove its files that failed (MarkRemoving, with the reason). It must not use the database, because the collection is
+	// locked meanwhile, and it must return soon, because Close waits for it. Several goroutines can call it at the same time. It can be nil,
+	// and a replica never calls it.
+	CollectionChanged func(collection string, state MarkState, reason error)
 }
 
 // LoadConfig reads a Config from a YAML file with the keys path, encryption_key, memory_limit (in MB), flush_writes and keep_deleted

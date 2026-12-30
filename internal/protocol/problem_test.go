@@ -15,7 +15,7 @@ var allErrors = []error{
 	opendivdb.ErrInvalidFilter, opendivdb.ErrReplica, opendivdb.ErrNotReplica, opendivdb.ErrReadOnly, opendivdb.ErrUnavailable,
 	opendivdb.ErrIdentity, opendivdb.ErrSubscriptionClosed, opendivdb.ErrInUse, opendivdb.ErrClosed,
 	protocol.ErrTooLarge, protocol.ErrTooManySubscriptions, protocol.ErrWrongPassword, protocol.ErrInvalidMessage,
-	protocol.ErrIncompleteMessage,
+	protocol.ErrIncompleteMessage, opendivdb.ErrCollectionDeleted,
 }
 
 // transfer returns what the client gets for an error of the server.
@@ -36,6 +36,7 @@ func TestProblemKeepsError(t *testing.T) {
 		opendivdb.ErrInvalidFilter:       http.StatusBadRequest,
 		opendivdb.ErrReadOnly:            http.StatusForbidden,
 		opendivdb.ErrUnavailable:         http.StatusServiceUnavailable,
+		opendivdb.ErrCollectionDeleted:   http.StatusGone,
 		protocol.ErrTooLarge:             http.StatusRequestEntityTooLarge,
 		protocol.ErrTooManySubscriptions: http.StatusTooManyRequests,
 		protocol.ErrWrongPassword:        http.StatusUnauthorized,

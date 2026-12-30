@@ -19,6 +19,12 @@ const usage = `Usage:
   opendivdb promote  --config FILE    makes the backup an ordinary database; the backup must be stopped
   opendivdb version
 
+While serve runs, these commands work with its database, on the same system and with the same settings:
+  opendivdb collections         --config FILE         lists the collections, also the deleted ones that can be restored
+  opendivdb delete-collection   --config FILE NAME    deletes a collection; it can be restored for the time in database.keep_deleted
+  opendivdb restore-collection  --config FILE NAME    brings a deleted collection back
+If NAME begins with "-", write "-- NAME".
+
 serve and backup run until SIGTERM or SIGINT (Ctrl+C). They can take 10 seconds to stop then, because serve completes requests and
 waits for the backup, and both close the database. A second signal ends the program at once.
 The exit code is 0 after a signal, and 1 after an error or a second signal.
@@ -36,9 +42,16 @@ func main() {
 
 // commands are those that need the settings, which are in file. They print their result to output.
 var commands = map[string]func(file string, output io.Writer) error{
-	"serve":   serveCommand,
-	"backup":  backupCommand,
-	"promote": promoteCommand,
+	"serve":       serveCommand,
+	"backup":      backupCommand,
+	"promote":     promoteCommand,
+	"collections": collectionsCommand,
+}
+
+// namedCommands also need the name of a collection.
+var namedCommands = map[string]func(file, name string, output io.Writer) error{
+	"delete-collection":  deleteCollectionCommand,
+	"restore-collection": restoreCollectionCommand,
 }
 
 // run does what the arguments say. No error shows an argument, because somebody can have written a password there.
@@ -57,15 +70,19 @@ func run(arguments []string, output io.Writer) error {
 		return printTo(output, version+"\n")
 	}
 	command, found := commands[name]
-	if !found {
+	namedCommand, needsName := namedCommands[name]
+	if !found && !needsName {
 		return wrongUsage("this command does not exist")
 	}
-	file, err := settingsFile(options)
+	file, collection, err := parseOptions(options, needsName)
 	if errors.Is(err, flag.ErrHelp) {
 		return printTo(output, usage)
 	}
 	if err != nil {
 		return err
+	}
+	if needsName {
+		return namedCommand(file, collection, output)
 	}
 	return command(file, output)
 }
@@ -79,19 +96,20 @@ func wrongUsage(problem string) error {
 	return errors.New(problem + "\n\n" + usage)
 }
 
-// settingsFile returns the file from the option --config, or flag.ErrHelp if somebody asks for help.
-func settingsFile(options []string) (string, error) {
+// parseOptions returns the file from the option --config, and the name of a collection behind it if the command needs one. It returns
+// flag.ErrHelp if somebody asks for help.
+func parseOptions(options []string, needsName bool) (file, collection string, err error) {
 	flags := flag.NewFlagSet("", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	file := flags.String("config", "", "")
-	err := flags.Parse(options)
-	switch {
-	case errors.Is(err, flag.ErrHelp):
-		return "", err
-	case err != nil || flags.NArg() > 0 || *file == "":
-		return "", wrongUsage("the command needs --config FILE and nothing else")
+	flags.StringVar(&file, "config", "", "")
+	err = flags.Parse(options)
+	if errors.Is(err, flag.ErrHelp) {
+		return "", "", err
 	}
-	return *file, nil
+	if err != nil || file == "" || flags.NArg() > 1 || needsName != (flags.NArg() == 1) {
+		return "", "", wrongUsage("the command needs --config FILE, then the NAME of a collection if it is about one, and nothing else")
+	}
+	return file, flags.Arg(0), nil
 }
 
 // newLog returns the log of the commands that keep running.

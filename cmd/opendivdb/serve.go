@@ -79,11 +79,14 @@ type servers struct {
 // an error, the database and the listeners that it opened are still open.
 func openServers(ctx context.Context, options serveOptions, log *slog.Logger) (servers, error) {
 	opened := servers{log: log}
-	database, err := opendivdb.Open(options.database())
+	databaseConfig := options.database()
+	path := filepath.Clean(databaseConfig.Path)
+	databaseConfig.CollectionChanged = logDeletions(log, path)
+	database, err := opendivdb.Open(databaseConfig)
 	if err != nil {
 		return opened, folderProblem(err)
 	}
-	opened.database = databaseFolder{Closer: database, path: filepath.Clean(options.database().Path)}
+	opened.database = databaseFolder{Closer: database, path: path}
 	if err := opened.database.logUnusable(database, log); err != nil {
 		return opened, err
 	}

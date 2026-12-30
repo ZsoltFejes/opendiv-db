@@ -14,6 +14,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -69,6 +70,11 @@ func newRepository(locked *folder.Folder, keys record.Keys, config Config, isRea
 	locked.NotifyArrivals(r.changes.arrive)
 	locked.NotifyChanges(r.changes.wake)
 	locked.NotifyUnsettled(func() { r.maintainer.request(deletedCollections) })
+	if config.CollectionChanged != nil {
+		locked.NotifyDeletions(func(collection string, state register.State, reason error) {
+			config.CollectionChanged(collection, MarkState(state), reason)
+		})
+	}
 	if isReadOnly {
 		locked.SetReplica()
 	}

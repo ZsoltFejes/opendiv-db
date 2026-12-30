@@ -25,6 +25,9 @@ type (
 	anyDatabase interface {
 		Collection(name string) anyCollection
 		Collections() ([]opendivdb.CollectionState, error)
+		DeleteCollection(name string) error
+		RestoreCollection(name string) error
+		DeletedCollections() ([]opendivdb.DeletedCollection, error)
 	}
 	anyCollection interface {
 		Add(value any) (opendivdb.Document, error)
@@ -108,6 +111,15 @@ func (d remoteDatabase) Collection(name string) anyCollection {
 func (d remoteDatabase) Collections() ([]opendivdb.CollectionState, error) {
 	return d.Database.Collections(d.ctx)
 }
+func (d remoteDatabase) DeleteCollection(name string) error {
+	return d.Database.DeleteCollection(d.ctx, name)
+}
+func (d remoteDatabase) RestoreCollection(name string) error {
+	return d.Database.RestoreCollection(d.ctx, name)
+}
+func (d remoteDatabase) DeletedCollections() ([]opendivdb.DeletedCollection, error) {
+	return d.Database.DeletedCollections(d.ctx)
+}
 func (c remoteCollection) Add(value any) (opendivdb.Document, error) {
 	return c.Collection.Add(c.ctx, value)
 }
@@ -172,15 +184,17 @@ type note struct {
 
 // comparedErrors are the errors that both ways have to return in the same situations.
 var comparedErrors = map[string]error{
-	"not found":      opendivdb.ErrNotFound,
-	"changed":        opendivdb.ErrChanged,
-	"invalid name":   opendivdb.ErrInvalidName,
-	"unreadable":     opendivdb.ErrUnreadable,
-	"invalid filter": opendivdb.ErrInvalidFilter,
-	"read-only":      opendivdb.ErrReadOnly,
-	"unavailable":    opendivdb.ErrUnavailable,
-	"unsubscribed":   opendivdb.ErrSubscriptionClosed,
-	"canceled":       context.Canceled,
+	"not found":          opendivdb.ErrNotFound,
+	"changed":            opendivdb.ErrChanged,
+	"invalid name":       opendivdb.ErrInvalidName,
+	"unreadable":         opendivdb.ErrUnreadable,
+	"invalid filter":     opendivdb.ErrInvalidFilter,
+	"read-only":          opendivdb.ErrReadOnly,
+	"unavailable":        opendivdb.ErrUnavailable,
+	"unsubscribed":       opendivdb.ErrSubscriptionClosed,
+	"canceled":           context.Canceled,
+	"collection deleted": opendivdb.ErrCollectionDeleted,
+	"collection missing": opendivdb.ErrCollectionMissing,
 }
 
 // String returns the IDs and the data of the documents, or the error.
@@ -878,6 +892,74 @@ var sameBehaviour = []struct {
 		p.delete("Fruits", "plum")
 		p.next("last", subscription)
 	}},
+	{name: "delete and restore a collection", run: func(p *place) {
+		p.write("Fruits", "apple", 1)
+		p.write("Vegetables", "leek", 2)
+		fruits := p.Collection("Fruits")
+		subscription := p.subscribe(fruits)
+		p.next("before", subscription)
+		p.noteDeleted()
+		for range 2 {
+			p.noteError("delete the collection", p.DeleteCollection("Fruits"))
+		}
+		p.noteDeleted()
+		p.noteCollections()
+		_, err := fruits.Write("apple", 3)
+		p.noteError("write", err)
+		_, err = fruits.Document("apple")
+		p.noteError("document", err)
+		p.noteError("delete a document", fruits.Delete("apple"))
+		_, err = fruits.Where("N", opendivdb.Equal, 1).Documents()
+		p.noteError("query", err)
+		p.next("subscription after deleting", subscription)
+		p.next("later subscription", p.subscribe(fruits))
+		for range 2 {
+			p.noteError("restore", p.RestoreCollection("Fruits"))
+		}
+		p.noteDeleted()
+		p.noteCollections()
+		p.next("subscription after restoring", subscription)
+	}, want: `apple=1
+
+
+
+
+		Fruits: 1 documents, false, 2160h0m0s=
+
+		Vegetables=
+		error collection deleted
+		error collection deleted
+		error collection deleted
+		error collection deleted
+		error collection deleted
+		error collection deleted
+
+
+
+
+		Fruits=
+		Vegetables=
+		apple=1`},
+	{name: "collections that cannot be deleted or restored", run: func(p *place) {
+		for _, name := range []string{"Missing", "", "a/b", "a\xffb"} {
+			p.noteError("delete", p.DeleteCollection(name))
+			p.noteError("restore", p.RestoreCollection(name))
+		}
+	}, want: strings.Repeat("error not found\n", 2) + strings.Repeat("error invalid name\n", 6)},
+	{name: "delete a collection of a replica", replica: true, run: func(p *place) {
+		p.noteError("delete", p.DeleteCollection("Fruits"))
+		p.noteError("restore", p.RestoreCollection("Fruits"))
+	}, want: "error read-only\nerror read-only"},
+	{name: "missing collection", run: func(p *place) {
+		p.write("Fruits", "apple", 1)
+		p.noteError("delete", p.DeleteCollection("Fruits"))
+		if err := os.Rename(filepath.Join(p.folder, "Fruits"), filepath.Join(p.t.TempDir(), "away")); err != nil {
+			p.t.Fatal(err)
+		}
+		p.noteError("restore", p.RestoreCollection("Fruits"))
+		_, err := p.Collection("Fruits").Document("apple")
+		p.noteError("document", err)
+	}, want: "\n\nerror collection missing unavailable"},
 	{name: "results of subscriptions are never nil", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
 		subscription := p.subscribe(p.Collection("Fruits"))
@@ -900,6 +982,19 @@ func (p *place) noteCollections() {
 		if state.Err != nil {
 			p.noteError("state of "+state.Name, state.Err)
 		}
+	}
+}
+
+func (p *place) noteDeleted() {
+	p.t.Helper()
+	collections, err := p.DeletedCollections()
+	if collections == nil {
+		p.t.Error("the list of deleted collections is nil")
+	}
+	p.noteError("deleted collections", err)
+	for _, deleted := range collections {
+		text := fmt.Sprintf("%s: %d documents, %t, %v", deleted.Name, deleted.Documents, deleted.IsMissing, deleted.TimeLeft)
+		p.note("deleted", opendivdb.Document{ID: text, UpdatedAt: deleted.DeletedAt}, nil)
 	}
 }
 

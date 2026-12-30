@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +33,7 @@ replication_nodes:
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	want := opendivdb.Config{Path: "db", EncryptionKey: testKey, MemoryLimit: 20 << 20, FlushWrites: true, KeepDeleted: 30 * 24 * time.Hour}
-	if config != want {
+	if !reflect.DeepEqual(config, want) {
 		t.Errorf("LoadConfig returned %+v, want %+v", config, want)
 	}
 }
@@ -44,7 +45,7 @@ func TestLoadConfigWithPathOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if want := (opendivdb.Config{Path: "db"}); config != want {
+	if want := (opendivdb.Config{Path: "db"}); !reflect.DeepEqual(config, want) {
 		t.Errorf("LoadConfig returned %+v, want %+v", config, want)
 	}
 }

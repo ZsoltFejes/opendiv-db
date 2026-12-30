@@ -17,6 +17,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
 
@@ -130,7 +131,8 @@ func TestChangeIsNotRepeated(t *testing.T) {
 			_, err := fruits.WriteIfUnchanged(ctx, "apple", previous, 2)
 			return err
 		},
-		"Delete": func(fruits *Collection) error { return fruits.Delete(ctx, "apple") },
+		"Delete":           func(fruits *Collection) error { return fruits.Delete(ctx, "apple") },
+		"DeleteCollection": func(fruits *Collection) error { return fruits.database.DeleteCollection(ctx, "Fruits") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -142,13 +144,19 @@ func TestChangeIsNotRepeated(t *testing.T) {
 				if previous, err = fruits.Write(ctx, "apple", 1); err != nil {
 					t.Fatal(err)
 				}
-				changes := running.database.WatchChanges()
-				defer changes.Stop()
+				saved, err := running.database.Collection("Fruits").Subscribe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer saved.Unsubscribe()
+				if _, err := saved.Next(ctx); err != nil {
+					t.Fatal(err)
+				}
 
 				close(deaf)
 				ended := make(chan error, 1)
 				go func() { ended <- change(fruits) }()
-				if _, err := changes.Next(ctx); err != nil {
+				if _, err := saved.Next(ctx); err != nil && !errors.Is(err, opendivdb.ErrCollectionDeleted) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
@@ -672,6 +680,9 @@ func everyMethod(ctx context.Context, database *Database) map[string]error {
 	_, errs["reading documents of Fruits"] = fruits.Documents(ctx)
 	errs["deleting document Fruits/apple"] = fruits.Delete(ctx, "apple")
 	_, errs["subscribing to Fruits"] = fruits.Subscribe(ctx)
+	errs[`deleting collection "Fruits"`] = database.DeleteCollection(ctx, "Fruits")
+	errs[`restoring collection "Fruits"`] = database.RestoreCollection(ctx, "Fruits")
+	_, errs["listing deleted collections"] = database.DeletedCollections(ctx)
 	return errs
 }
 
@@ -682,6 +693,19 @@ func TestErrorsSayWhatFailed(t *testing.T) {
 			if !errors.Is(err, syscall.ECONNREFUSED) || !strings.HasPrefix(err.Error(), name) {
 				t.Errorf("the error is %v, want %q and connection refused", err, name)
 			}
+		}
+	})
+}
+
+func TestErrorSaysOnceWhatFailed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const text = `deleting collection "Fruits": drive is full`
+		database := foreign(t, func(writer http.ResponseWriter, _ *http.Request) {
+			writer.WriteHeader(http.StatusInternalServerError)
+			_ = protocol.Encode(writer, protocol.Failure{Problem: protocol.Problem{Code: "unknown", Message: text}})
+		}, nil).open(t)
+		if err := database.DeleteCollection(t.Context(), "Fruits"); err == nil || err.Error() != text {
+			t.Errorf("the error is %v, want %s", err, text)
 		}
 	})
 }

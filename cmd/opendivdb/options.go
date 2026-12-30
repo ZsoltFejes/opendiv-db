@@ -49,18 +49,17 @@ func (s settings) forServe(environment func(string) (string, bool)) (serveOption
 	return options, nil
 }
 
+var errMissingAddress = errors.New(`address is missing. It is where clients can connect, for example ":7500"`)
+
 func (s settings) serveOptions(environment func(string) (string, bool)) (serveOptions, error) {
 	if s.address == "" {
-		return serveOptions{}, errors.New(`address is missing. It is where clients can connect, for example ":7500"`)
+		return serveOptions{}, errMissingAddress
 	}
 	database, err := s.databaseConfig(environment)
 	if err != nil {
 		return serveOptions{}, err
 	}
-	password, err := passwordSource.read(s.passwordFile, environment)
-	if err == nil && password == "" {
-		err = passwordSource.missing()
-	}
+	password, err := s.password(environment)
 	if err != nil {
 		return serveOptions{}, err
 	}
@@ -176,7 +175,16 @@ func (s settings) databaseConfig(environment func(string) (string, bool)) (opend
 		Salt:          salt,
 		MemoryLimit:   s.database.memoryLimit,
 		FlushWrites:   s.database.flushWrites,
+		KeepDeleted:   s.database.keepDeleted,
 	}, nil
+}
+
+func (s settings) password(environment func(string) (string, bool)) (string, error) {
+	password, err := passwordSource.read(s.passwordFile, environment)
+	if err == nil && password == "" {
+		err = passwordSource.missing()
+	}
+	return password, err
 }
 
 func (s settings) backupKey(environment func(string) (string, bool)) (string, error) {

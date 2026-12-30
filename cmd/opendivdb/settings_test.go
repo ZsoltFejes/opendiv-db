@@ -9,6 +9,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 const allSettings = `
@@ -31,6 +34,7 @@ database:
   encrypted: false
   flush_writes: true
   memory_limit: 40
+  keep_deleted: 30
 
 backup:
   listen: ":7400"
@@ -94,6 +98,7 @@ func TestAllSettings(t *testing.T) {
 			encrypted:         false,
 			flushWrites:       true,
 			memoryLimit:       40 << 20,
+			keepDeleted:       30 * 24 * time.Hour,
 		},
 		backup: backupSettings{
 			listen:  ":7400",
@@ -103,6 +108,17 @@ func TestAllSettings(t *testing.T) {
 	}
 	if loaded := mustLoad(t, file); !reflect.DeepEqual(loaded, want) {
 		t.Errorf("loadSettings returned\n%+v, want\n%+v", loaded, want)
+	}
+}
+
+func TestKeepDeleted(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"1": 24 * time.Hour, "106751": 106751 * 24 * time.Hour, "never": opendivdb.KeepForever, `"never"`: opendivdb.KeepForever,
+	} {
+		loaded, _ := loadText(t, "database:\n  keep_deleted: "+value)
+		if loaded.database.keepDeleted != want {
+			t.Errorf("%s means %v, want %v", value, loaded.database.keepDeleted, want)
+		}
 	}
 }
 
@@ -211,6 +227,12 @@ func TestWrongSettings(t *testing.T) {
 		"database:\n  memory_limit: -1":                    {"database.memory_limit", "whole number"},
 		"database:\n  memory_limit: 1.5":                   {"database.memory_limit", "whole number"},
 		"database:\n  memory_limit: 8796093022208":         {"database.memory_limit", "too large"},
+		"database:\n  keep_deleted:":                       {"line 2", "database.keep_deleted", "no value"},
+		"database:\n  keep_deleted: 0":                     {"line 2", "database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: -1":                    {"database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: 1.5":                   {"database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: 106752":                {"database.keep_deleted", "from 1 to 106751", "never"},
+		"database:\n  keep_deleted: [never]":               {"database.keep_deleted", "from 1", "never"},
 		"database:\n  encrypted: 0":                        {"database.encrypted", "true or false"},
 		"database:\n  encrypted: \"false\"":                {"database.encrypted", "true or false"},
 		"database:\n  flush_writes: maybe":                 {"database.flush_writes", "true or false"},
@@ -311,6 +333,7 @@ func TestWrongSettingsDoNotShowSecrets(t *testing.T) {
 		"max_connections: hunter2",
 		"max_connections: !hunter2 5",
 		"database: {memory_limit: !hunter2 5}",
+		"database: {keep_deleted: hunter2}",
 		"server_names: hunter2",
 		"backup:\n  key: hunter2",
 		"address: a\n---\npassword: *hunter2",

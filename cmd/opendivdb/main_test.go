@@ -30,12 +30,12 @@ func TestWrongCommand(t *testing.T) {
 }
 
 func TestUsage(t *testing.T) {
-	for _, arguments := range [][]string{{"help"}, {"--help"}, {"-h"}, {"serve", "--help"}, {"backup", "-h"}, {"promote", "--config", "x", "-help"}} {
+	for _, arguments := range [][]string{{"help"}, {"--help"}, {"-h"}, {"serve", "--help"}, {"backup", "-h"}, {"promote", "--config", "x", "-help"}, {"delete-collection", "-h"}} {
 		var output strings.Builder
 		if err := run(arguments, &output); err != nil {
 			t.Errorf("%q returned %v", arguments, err)
 		}
-		for _, command := range []string{"serve", "backup", "promote", "version"} {
+		for _, command := range []string{"serve", "backup", "promote", "collections", "delete-collection", "restore-collection", "version"} {
 			if !strings.Contains(output.String(), "opendivdb "+command) {
 				t.Errorf("%q does not explain %s: %s", arguments, command, output.String())
 			}
@@ -59,6 +59,10 @@ func TestWrongArguments(t *testing.T) {
 		{[]string{"serve", secret}, "--config"},
 		{[]string{"serve", "--config", "a.yml", "--password", secret}, "--config"},
 		{[]string{"serve", "--=" + secret}, "--config"},
+		{[]string{"collections", "--config", "a.yml", secret}, "--config"},
+		{[]string{"delete-collection", "--config", "a.yml"}, "NAME"},
+		{[]string{"delete-collection", secret, "--config", "a.yml"}, "NAME"},
+		{[]string{"restore-collection", "--config", "a.yml", "Fruits", secret}, "NAME"},
 		{[]string{"version", "--config", "a.yml"}, "version"},
 	} {
 		var output strings.Builder
@@ -69,8 +73,12 @@ func TestWrongArguments(t *testing.T) {
 			t.Errorf("%q printed %q", wrong.arguments, output.String())
 		}
 	}
-	for _, command := range []string{"serve", "backup", "promote"} {
+	for _, command := range []string{"serve", "backup", "promote", "collections"} {
 		checkError(t, run([]string{command, "--config", "missing.yml"}, io.Discard), "missing.yml")
+	}
+	for _, command := range []string{"delete-collection", "restore-collection"} {
+		checkError(t, run([]string{command, "--config", "missing.yml", "Fruits"}, io.Discard), "missing.yml")
+		checkError(t, run([]string{command, "--config", "missing.yml", "--", "-Fruits"}, io.Discard), "missing.yml")
 	}
 }
 

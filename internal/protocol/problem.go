@@ -27,12 +27,14 @@ var (
 const unknownCode = "unknown"
 
 // knownErrors has the errors that a client can get. The other errors of the package come from opening, copying or
-// identifying a database, or from a subscription that was ended on the same side.
+// identifying a database, or from a subscription that was ended on the same side. An error can be several of them, and the first one counts.
 var knownErrors = []struct {
 	err    error
 	code   string
 	status int
 }{
+	{opendivdb.ErrCollectionDeleted, "collection_deleted", http.StatusGone},
+	{opendivdb.ErrCollectionMissing, "collection_missing", http.StatusServiceUnavailable},
 	{opendivdb.ErrNotFound, "not_found", http.StatusNotFound},
 	{opendivdb.ErrChanged, "changed", http.StatusPreconditionFailed},
 	{opendivdb.ErrInvalidName, "invalid_name", http.StatusBadRequest},
@@ -82,6 +84,9 @@ func (p Problem) Err() error {
 		if known.code == p.Code {
 			received.cause = known.err
 		}
+	}
+	if received.cause == opendivdb.ErrCollectionMissing {
+		received.cause = errors.Join(received.cause, opendivdb.ErrUnavailable) // The package always returns both.
 	}
 	return received
 }
