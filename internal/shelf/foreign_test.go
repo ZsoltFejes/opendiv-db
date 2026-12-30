@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
@@ -77,8 +78,9 @@ func expectNothingWrong(t *testing.T, s *shelf.Shelf, ids []string) (unreadable 
 	return unreadable
 }
 
-// expectNamed expects that the collection does not open, that the error has the names of these files, and that all files stay as they are.
-func expectNamed(t *testing.T, d *simulated.Disk, settings shelf.Settings, names ...string) {
+// expectNamed expects that the collection does not open, that the error has the names of these files, and that all files stay as they are. It
+// returns the error.
+func expectNamed(t *testing.T, d *simulated.Disk, settings shelf.Settings, names ...string) error {
 	t.Helper()
 	before := allFiles(t, d)
 	_, err := shelf.Open(d, folder, settings)
@@ -94,6 +96,7 @@ func expectNamed(t *testing.T, d *simulated.Disk, settings shelf.Settings, names
 		t.Errorf("with the foreign files %v, Open changed the files", names)
 	}
 	d.Restart()
+	return err
 }
 
 // expectMine expects that the collection opens with all documents.
@@ -185,12 +188,6 @@ func TestDataFileWithoutID(t *testing.T) {
 			check(t, err)
 			return append(encoded, content[record.HeaderSize:]...)
 		}},
-		"newer version": {isLost: true, do: func(content []byte) []byte {
-			content[7]++
-			sum := crc32.Checksum(content[:record.HeaderSize-4], crc32.MakeTable(crc32.Castagnoli))
-			binary.LittleEndian.PutUint32(content[record.HeaderSize-4:], sum)
-			return content
-		}},
 	} {
 		for _, fileCount := range []int{1, 4} { // The journal alone can say it too.
 			eachPair(t, fileCount, func(t *testing.T, d *simulated.Disk, settings shelf.Settings, ids []string) {
@@ -205,6 +202,27 @@ func TestDataFileWithoutID(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The file is not damaged, so a newer version of the library must find it and the journal as they were, and read everything.
+func TestDataFileOfNewerVersion(t *testing.T) {
+	for _, fileCount := range []int{1, 4} {
+		eachPair(t, fileCount, func(t *testing.T, d *simulated.Disk, settings shelf.Settings, ids []string) {
+			found := files(t, d, datafile.Suffix)
+			path := found[len(found)-1] // Earlier ones can be there although others took their place.
+			own, newer := d.Content(path), d.Content(path)
+			newer[7]++
+			sum := crc32.Checksum(newer[:record.HeaderSize-4], crc32.MakeTable(crc32.Castagnoli))
+			binary.LittleEndian.PutUint32(newer[record.HeaderSize-4:], sum)
+			d.SetContent(path, newer)
+			err := expectNamed(t, d, settings, filepath.Base(path))
+			if !errors.Is(err, record.ErrNewerVersion) || errors.Is(err, record.ErrDamaged) {
+				t.Errorf("Open returned %v, want ErrNewerVersion and not ErrDamaged", err)
+			}
+			d.SetContent(path, own)
+			expectMine(t, d, settings, ids)
+		})
 	}
 }
 
@@ -362,6 +380,24 @@ func TestFileThatNobodyMayOpen(t *testing.T) {
 	if _, err := shelf.Open(locked, folder, plain()); !errors.Is(err, fs.ErrPermission) || errors.Is(err, record.ErrDamaged) {
 		t.Errorf("Open returned %v, want only ErrPermission", err)
 	}
+}
+
+// There is no journal yet because the program that created the collection was interrupted, so only the data file knows the ID.
+func TestOnlyFileCannotBeOpenedForAMoment(t *testing.T) {
+	d := newDisk(t)
+	open(t, d, plain())
+	d.Restart()
+	d.SetContent(files(t, d, journal.Suffix)[0], nil)
+	before := allFiles(t, d)
+	_, err := shelf.Open(&lockedHook{d, 1, syscall.EMFILE}, folder, plain())
+	if !errors.Is(err, shelf.ErrUnavailable) || !errors.Is(err, syscall.EMFILE) {
+		t.Errorf("Open returned %v, want ErrUnavailable and EMFILE", err)
+	}
+	if !maps.Equal(allFiles(t, d), before) {
+		t.Error("Open changed the files")
+	}
+	d.Restart()
+	write(t, open(t, d, plain()), "new", "1")
 }
 
 // lockedHook is a drive that cannot open data files for the first few times.

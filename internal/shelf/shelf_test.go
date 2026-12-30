@@ -68,9 +68,10 @@ func TestStore(t *testing.T) {
 		document shelf.Document
 		changed  bool
 	}{{first, true}, {first, false}, {newer, true}, {first, true}, {other, true}, {other, false}} {
-		changed, err := s.Store(test.document)
-		if err != nil || changed != test.changed {
-			t.Errorf("Store of %v returned %t, %v, want %t", test.document, changed, err, test.changed)
+		before := len(announced)
+		check(t, s.Store(test.document))
+		if changed := len(announced) > before; changed != test.changed {
+			t.Errorf("Store of %v announced a change: %t, want %t", test.document, changed, test.changed)
 		}
 		if got, err := s.Read("apple"); err != nil || !got.Time.Equal(test.document.Time) || string(got.Data) != string(test.document.Data) {
 			t.Errorf("after Store of %v, Read returned %v, %v", test.document, got, err)
@@ -226,7 +227,7 @@ func TestClosed(t *testing.T) {
 	check(t, s.Close())
 	for name, use := range map[string]func() error{
 		"Write":  func() error { _, err := s.Write("apple", []byte("2")); return err },
-		"Store":  func() error { _, err := s.Store(shelf.Document{ID: "apple", Data: []byte("2")}); return err },
+		"Store":  func() error { return s.Store(shelf.Document{ID: "apple", Data: []byte("2")}) },
 		"Delete": func() error { return s.Delete("apple") },
 		"Read":   func() error { _, err := s.Read("apple"); return err },
 		"Flush":  s.Flush,

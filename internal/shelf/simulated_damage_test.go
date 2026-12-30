@@ -271,11 +271,14 @@ func (w *world) interruptOpen() (isPowerFailure bool, err error) {
 	case 2:
 		canBeAway = true
 		w.disk.SetAway(0.1)
+	case 3:
+		w.disk.SetReadFailures(0.1)
 	default:
 		w.disk.StopAfter(w.random.IntN(50))
 	}
 	_, err = w.start()
 	w.disk.SetFailures(0)
+	w.disk.SetReadFailures(0)
 	w.disk.SetAway(0)
 	w.disk.SetSpace(-1)
 	if err != nil && !isExpected(err) && !canBeAway && !errors.Is(err, record.ErrDamaged) {
@@ -387,10 +390,14 @@ func (w *world) useUnnoticed(s *shelf.Shelf, count *damages) (ending, error) {
 	case 1:
 		w.limitSpace(w.random.IntN(10_000))
 		count.failing.Add(1)
+	case 2:
+		w.disk.SetReadFailures(0.02)
+		count.failing.Add(1)
 	}
 	err := w.use(s, w.random.IntN(40))
 	if w.random.IntN(2) == 0 {
 		w.disk.SetFailures(0)
+		w.disk.SetReadFailures(0)
 		w.disk.SetSpace(-1)
 	}
 	var last ending
@@ -398,6 +405,7 @@ func (w *world) useUnnoticed(s *shelf.Shelf, count *damages) (ending, error) {
 		last, err = w.end(s)
 	}
 	w.disk.SetFailures(0)
+	w.disk.SetReadFailures(0)
 	w.disk.SetSpace(-1)
 	return last, err
 }
@@ -772,7 +780,7 @@ func (w *world) repair(count *damages, o *opened) error {
 		data, exists := w.history.last()[id]
 		var err error
 		if exists {
-			_, err = o.shelf.Store(shelf.Document{ID: id, Data: []byte(data)})
+			err = o.shelf.Store(shelf.Document{ID: id, Data: []byte(data)})
 		} else if err = o.shelf.Delete(id); errors.Is(err, shelf.ErrNotFound) {
 			err = nil
 		}

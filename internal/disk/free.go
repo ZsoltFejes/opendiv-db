@@ -1,5 +1,3 @@
-//go:build !openbsd && !netbsd
-
 package disk
 
 import (

@@ -100,7 +100,8 @@ func (f *Folder) HasNewMarks(main map[string]register.Entry) bool {
 // SetReplica, and by one caller at a time. A collection that has no mark stays as it is. See reactionTo for what happens to the others.
 //
 // If the files of a collection could not be removed before, and it succeeds now, nothing else is done with that collection. Then HasNewMarks
-// says whether there is more to do. After an error, the same marks must be taken over again. What was already done stays done.
+// says whether there is more to do. After an error, the same marks must be taken over again. What was already done stays done. It ends early
+// with shelf.ErrClosed when shelf.Settings.Stopped is closed.
 func (f *Folder) TakeOver(main map[string]register.Entry) (taken Taken, err error) {
 	for name, mark := range main {
 		switch mark.State {
@@ -136,7 +137,7 @@ func (f *Folder) TakeOver(main map[string]register.Entry) (taken Taken, err erro
 		if CheckCollection(name) != nil {
 			continue
 		}
-		if f.isClosed.Load() {
+		if f.isStopping(name) {
 			return taken, closedError(name)
 		}
 		if err := f.takeOverOne(name, mark, &taken); err != nil {
@@ -177,7 +178,7 @@ func (f *Folder) takeOverOne(name string, main register.Entry, taken *Taken) err
 		return nil
 	case removeFiles:
 		if err := c.removeFiles(c.latest.Load().deletion); err != nil {
-			if f.isClosed.Load() || f.list.Entry(name).State != register.Removing { // Nothing was begun.
+			if f.isStopping(name) || f.list.Entry(name).State != register.Removing { // It was interrupted, or nothing was begun.
 				return err
 			}
 			if taken.Blocked == nil {
@@ -220,8 +221,12 @@ func (c *collection) takeDeletion(own, main register.Entry) error {
 			c.open(unfinished) // Its volume can have arrived, and then somebody can count the documents.
 		}
 		c.describe(&deleted)
+		if c.latest.Load().shelf == nil {
+			deleted.ID = own.ID // Nobody knows whether files that cannot be opened are a copy. With the ID that they state, they would be removed.
+		}
 	default:
-		deleted.IsAbsent = true
+		// There may be files that cannot be opened, so the ID is not noted here either.
+		deleted.IsAbsent = errors.Is(c.latest.Load().err, shelf.ErrNotFound)
 	}
 	before := c.latest.Load()
 	if err := c.beginDeletion(deleted); err != nil {

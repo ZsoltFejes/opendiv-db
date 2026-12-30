@@ -403,15 +403,24 @@ func (c *collection) removeFiles(deleted *deletion) error {
 
 // checkRemoval returns an error if the removal must end here.
 func (c *collection) checkRemoval() error {
-	select {
-	case <-c.settings(c.name).Stopped:
-		return closedError(c.name)
-	default:
-	}
-	if c.folder.isClosed.Load() {
+	if c.folder.isStopping(c.name) {
 		return closedError(c.name)
 	}
 	return c.folder.CheckPlace()
+}
+
+// isStopping reports whether work with a collection must end soon, because the Folder is closed or somebody waits to close it. It must only
+// be called after OpenCollections.
+func (f *Folder) isStopping(name string) bool {
+	f.mutex.RLock()
+	settings := f.settings
+	f.mutex.RUnlock()
+	select {
+	case <-settings(name).Stopped:
+		return true
+	default:
+		return f.isClosed.Load()
+	}
 }
 
 // checkShared returns ErrShared if another name in the folder of the database leads to the folder with this lock, unless the collection with

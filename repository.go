@@ -59,6 +59,8 @@ func newRepository(locked *folder.Folder, keys record.Keys, config Config, isRea
 	}
 	// Whoever changes a collection after a failed flush gets the error, so the flusher does not have to try again.
 	r.flusher = newWorker(r.inCollection((*shelf.Shelf).Flush), flushDelay, 0)
+	r.flusher.isParallel = true
+	// The maintainer does one thing after another, because each can write a whole data file, and Close waits for all that has begun.
 	maintain := r.inCollection((*shelf.Shelf).Maintain)
 	r.maintainer = newWorker(func(collection string) error {
 		if collection == deletedCollections {
@@ -331,8 +333,7 @@ func (r *repository) storeCopy(document Document) error {
 		return fmt.Errorf("storing document %s/%s: its data is not JSON", document.Collection, document.ID)
 	}
 	err := r.use(document.Collection, r.folder.CreateCollection, func(opened *shelf.Shelf) error {
-		_, err := opened.Store(shelf.Document{ID: document.ID, Time: document.UpdatedAt, Data: document.Data})
-		return err
+		return opened.Store(shelf.Document{ID: document.ID, Time: document.UpdatedAt, Data: document.Data})
 	})
 	return explain(document.Collection, err)
 }

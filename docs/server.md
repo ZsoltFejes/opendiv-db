@@ -311,7 +311,7 @@ For the default of a number, leave out its line. 0 is an error.
 | `database.encryption_key_file`, `database.salt_file` | Files with the encryption key, at least 26 characters, and the salt. |
 | `database.encrypted` | Write `false` if the documents should not be encrypted. Otherwise, nothing starts without an encryption key, because a key cannot be added later. |
 | `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot undo it. Default: `false`, which is faster, but a power failure can undo about the last second. Recommended for a server, because several programs rely on it. |
-| `database.memory_limit` | Memory for finding documents quickly, in MB. Default: 64. With less than all documents need, reading becomes slower. Queries need more on top of it, see [Speed and limits](#speed-and-limits). |
+| `database.memory_limit` | Memory for finding documents quickly, in MB. Default: 64. With less than all documents need, reading becomes slower. Queries, and starting after a crash, need more on top of it, see [Speed and limits](#speed-and-limits). |
 | `database.keep_deleted` | How long a deleted collection can be restored: whole days, at least 1, or `never` to keep it for ever. Default: 90. Only the time counts in which the database runs. See [Deleting and restoring collections](#deleting-and-restoring-collections). |
 | `backup.listen` | Where a backup connects. Without it, `serve` has no backup. |
 | `backup.main` | Address of the main copy. Needed by `backup`. |
@@ -560,7 +560,7 @@ After Ctrl+C, the reason is `received a signal: interrupt`.
 ./opendivdb promote --config opendivdb.yml
 ```
 
-It must answer `The backup is an ordinary database now.` **Read the rest of the answer before you go on**, because it is shown only once. If collections were deleted, it names them, how much of their time has passed, and of which there are no documents here. In step 7, `serve` removes those whose time is over by `database.keep_deleted` in the file on this system. If you may still need one of them, choose a longer time first.
+It must answer `The backup is an ordinary database now.` **Read the rest of the answer before you go on**, because it is shown only once. If collections were deleted, it names them, how much of their time has passed, and of which there are no documents here. In step 7, `serve` removes those whose time is over by `database.keep_deleted` in the file on this system. If you may still need one of them, choose a longer time first. It also names collections of which there is nothing here. If you moved the folder of one away before, put it back now.
 
 **7. Start the database** on this system, and wait for `clients can connect`:
 
@@ -785,7 +785,7 @@ The main copy is another database than before, or an earlier state of it. Nothin
 
 - **On the main copy:** Move the file away and start `serve`. The database counts as another one then, so move the folder `data` of each backup away and start `backup` again.
 - **On the backup:** Move the folder `data` away and start `backup` again.
-- **On the backup, and the main copy is gone:** Move only the file away. The folder is an ordinary database then, so leave out `promote` and start `serve`. Set `database.keep_deleted` to `never` before, because nobody tells you which deleted collections it would remove.
+- **On the backup, and the main copy is gone:** Move only the file away. The folder is an ordinary database then, so leave out `promote` and start `serve`. Set `database.keep_deleted` to `never` before, because nobody tells you which deleted collections it would remove. A collection that was empty can be missing then. Delete it, or go on without the name.
 
 ## Containers
 
@@ -947,7 +947,7 @@ These are the values while nothing else ran. A busy computer or drive makes ever
 
 **Each change of a collection runs the query of each subscription to it again.** Subscribe once per conversation in each backend and pass the result on, not once for each chat user.
 
-**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 180 MB while all of them started, which took 0.6 seconds, and about 800 MB for a moment each time one document changed. Documents that clients save at the same moment have no common limit either.
+**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 180 MB while all of them started, which took 0.6 seconds, and about 800 MB for a moment each time one document changed. Documents that clients save at the same moment have no common limit either. Starting after a crash needs several times the size of the journals, for example 200 to 250 MB for a journal of 67 MB. A journal can have about 150 MB, and 8 collections are opened at the same time, so it can be up to about 4 GB (calculated, not measured).
 
 **Backup:** It stores one document after the other, but the main copy can save several at once. If many clients write without a pause, it falls behind. With 8 writers in the program of the main copy, 374,000 documents were saved in 15 seconds, and the backup needed 76 seconds more to catch up. With `flush_writes`, it was 7,800 documents in 15 seconds, and 24 seconds more. Both copies were on the same drive. More than 100,000 changes behind, the backup compares both copies instead.
 

@@ -57,12 +57,13 @@ There are limits:
 - If the backup missed a whole deletion, and there is a new collection with the name, it takes both for the same one. A comparison then treats the old documents like others that are missing on the main copy.
 - If somebody puts an old list of the collections back in the backup, it does not remove the files of a newer collection. It reports them, and does not copy the collection until its owner decides.
 - A collection without documents is not copied.
+- If a collection of the backup is the mount point of a volume, and the backup starts once without that volume, it copies the collection anew into the empty folder. It then forgets that it kept documents in it because of a loss. When the volume is there again, a comparison can remove these. A link to a folder on the volume does not have this problem.
 
 ## A backup that was away for too long
 
 The backup writes down when the main copy last answered. If that is more than 30 days ago, it is outdated, and `Run` ends with `ErrOutdated` before it asks for anything or changes anything. Too much can have happened that it never heard of. A clock that is wrong can be the reason too, so its owner checks that first, then that the main copy is healthy, and then moves the folder of the backup away. After the next start, it gets a fresh copy. The old folder can have something that the main copy lost, so it should stay until the documents were checked.
 
-`Promote` does not look at that time. Old documents can still be useful, and only the owner can decide that. It returns what the owner has to know about collections: which are deleted, how much of their time has passed and which of them have no documents here, which the main copy missed or had lost documents of, and which could not be removed.
+`Promote` does not look at that time. Old documents can still be useful, and only the owner can decide that. It returns what the owner has to know about collections: which are deleted, how much of their time has passed and which of them have no documents here, which the main copy missed or had lost documents of, which could not be removed, and of which there is nothing here. The last ones do not exist in the promoted database until somebody writes to them. A backup does not hear of every collection without documents, so some can be missing there.
 
 ## Comparing
 

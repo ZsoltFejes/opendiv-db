@@ -42,6 +42,8 @@ var (
 	ErrMissing = errors.New("identity file is missing")
 	// ErrDamaged reports an identity file that cannot be read.
 	ErrDamaged = errors.New("identity file is damaged")
+	// ErrNewerVersion reports an identity file that a newer version of this library wrote. It is not damaged.
+	ErrNewerVersion = errors.New("identity file was written by a newer version of the library")
 	// ErrReplaced reports that the folder now has another identity file, or an older version of it.
 	ErrReplaced = errors.New("identity file was replaced")
 )
@@ -118,7 +120,7 @@ func Create(folder string, state State) (*File, error) {
 	return file, nil
 }
 
-// Load reads the file of a folder. It returns ErrMissing or ErrDamaged if that is not possible.
+// Load reads the file of a folder. It returns ErrMissing, ErrDamaged or ErrNewerVersion if that is not possible.
 func Load(folder string) (*File, error) {
 	file := newFile(folder)
 	content, err := os.ReadFile(file.path())
@@ -128,7 +130,11 @@ func Load(folder string) (*File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDamaged, err)
 	}
-	if file.state, file.checksum, err = decode(content); err != nil {
+	file.state, file.checksum, err = decode(content)
+	if errors.Is(err, ErrNewerVersion) {
+		return nil, fmt.Errorf("%s: %w", file.path(), err)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrDamaged, file.path(), err)
 	}
 	return file, nil
@@ -342,12 +348,20 @@ func decode(content []byte) (State, string, error) {
 	if sum := sha256.Sum256(encoded); hex.EncodeToString(sum[:]) != checksum {
 		return State{}, "", errors.New("its checksum is wrong")
 	}
+	// A newer version can have another State, so the version is read alone first.
+	var written struct{ Version int }
+	if err := gob.NewDecoder(bytes.NewReader(encoded)).Decode(&written); err != nil {
+		return State{}, "", err
+	}
+	if written.Version > formatVersion {
+		return State{}, "", fmt.Errorf("%w: it has format %d, and this version reads format %d", ErrNewerVersion, written.Version, formatVersion)
+	}
+	if written.Version < formatVersion {
+		return State{}, "", fmt.Errorf("it has the unknown format %d", written.Version)
+	}
 	var decoded body
 	if err := gob.NewDecoder(bytes.NewReader(encoded)).Decode(&decoded); err != nil {
 		return State{}, "", err
-	}
-	if decoded.Version != formatVersion {
-		return State{}, "", fmt.Errorf("it has format %d, and this version of the library reads format %d", decoded.Version, formatVersion)
 	}
 	count, _, valid := decodeSlots(content)
 	if !valid {

@@ -293,6 +293,7 @@ func TestCrashesWithManyWriters(t *testing.T) {
 				return err
 			}
 			w.disk.StopAfter(w.random.IntN(800))
+			w.disk.SetReadFailures([]float64{0, 0, 0.02}[w.random.IntN(3)])
 			w.disk.SetMeanwhile(takeTurns(w.disk, failures))
 			rounds := []int{-1, -1}
 			for index := range crowds { // While others use the disk, nobody else may use its random numbers.
@@ -306,6 +307,7 @@ func TestCrashesWithManyWriters(t *testing.T) {
 			}
 			group.Wait()
 			w.disk.SetMeanwhile(nil)
+			w.disk.SetReadFailures(0)
 			for _, one := range crowds {
 				if err := one.users.problem; err != nil {
 					return fmt.Errorf("%s: %w", one.folder, err)

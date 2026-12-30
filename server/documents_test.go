@@ -217,6 +217,31 @@ func TestUnclearConditions(t *testing.T) {
 	})
 }
 
+// Whoever sends a condition believes that something is only changed if it is met.
+func TestCollectionsHaveNoConditions(t *testing.T) {
+	eachVersion(t, func(t *testing.T, version string) {
+		running := started(t, nil)
+		running.write(t, "Fruits", "apple", 1)
+		running.write(t, "Herbs", "basil", 1)
+		if err := running.database.DeleteCollection("Herbs"); err != nil {
+			t.Fatal(err)
+		}
+		client := running.client(t, version)
+		for _, headers := range [][]string{{"If-Match", `"x"`}, {"If-None-Match", "*"}} {
+			for name, received := range map[string]answer{
+				"deleting":  client.ask(t, http.MethodDelete, protocol.CollectionPath+"?collection=Fruits", "", headers...),
+				"restoring": client.ask(t, http.MethodPost, protocol.RestorePath+"?collection=Herbs", "", headers...),
+			} {
+				expectProblem(t, fmt.Sprintf("%s with %q", name, headers), received, http.StatusBadRequest, protocol.ErrInvalidMessage)
+			}
+		}
+		running.expectData(t, "Fruits", "apple", "1")
+		if deleted, err := running.database.DeletedCollections(); err != nil || len(deleted) != 1 || deleted[0].Name != "Herbs" {
+			t.Errorf("the deleted collections are %v, %v, want only Herbs", deleted, err)
+		}
+	})
+}
+
 func TestTwoClientsWithTheSameVersion(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
 		running := started(t, nil)

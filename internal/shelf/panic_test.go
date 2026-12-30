@@ -102,13 +102,12 @@ func TestPanicBeforeWrite(t *testing.T) {
 	hook := &flushHook{Disk: d}
 	s := open(t, hook, plain())
 	document := shelf.Document{ID: "apple", Data: []byte("1")}
-	_, err := s.Store(document)
-	check(t, err)
+	check(t, s.Store(document))
 	hook.reading = func(string) {
 		hook.reading = nil
 		panic("only for this test")
 	}
-	if !panics(func() { _, _ = s.Store(document) }) {
+	if !panics(func() { _ = s.Store(document) }) {
 		t.Fatal("there was no panic")
 	}
 	if !isDone(func() { write(t, s, "apple", "2") }) {

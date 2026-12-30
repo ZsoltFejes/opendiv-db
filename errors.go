@@ -44,8 +44,8 @@ var (
 	ErrInUse = disk.ErrInUse
 	// ErrClosed reports that the database was closed.
 	ErrClosed = errors.New("database is closed")
-	// ErrIdentity reports that the identity file of a folder is missing, damaged or from another database. It says which
-	// database the folder belongs to, for example after a volume was disconnected.
+	// ErrIdentity reports that the identity file of a folder is missing, damaged, from another database or from a newer version of this
+	// library. It says which database the folder belongs to, for example after a volume was disconnected.
 	ErrIdentity = errors.New("folder cannot be identified")
 	// ErrOutdated reports that a replica had no contact with its main copy for more than 30 days, so that it cannot follow it any more. Promote
 	// turns it into an ordinary database nevertheless.

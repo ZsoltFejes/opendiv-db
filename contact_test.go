@@ -183,7 +183,7 @@ func TestPromoteOutdatedReplica(t *testing.T) {
 		replica = expectOutdated(t, replica, config, "300")
 		closeNow(t, replica)
 		promotion, err := opendivdb.Promote(config.Path)
-		if err != nil || len(promotion.Deleted)+len(promotion.Missing)+len(promotion.Kept)+len(promotion.Blocked) != 0 {
+		if err != nil || len(promotion.Deleted)+len(promotion.Missing)+len(promotion.Kept)+len(promotion.Blocked)+len(promotion.NotHere) != 0 {
 			t.Fatalf("Promote returned %+v, %v", promotion, err)
 		}
 		file, err := identity.Load(config.Path)

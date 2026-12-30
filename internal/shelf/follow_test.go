@@ -78,10 +78,7 @@ func TestEveryUseFindsDamage(t *testing.T) {
 	for name, use := range map[string]func(s *shelf.Shelf) error{
 		"Read":   func(s *shelf.Shelf) error { _, err := s.Read("old"); return err },
 		"Delete": func(s *shelf.Shelf) error { return s.Delete("old") },
-		"Store": func(s *shelf.Shelf) error {
-			_, err := s.Store(shelf.Document{ID: "old", Data: []byte("1")})
-			return err
-		},
+		"Store":  func(s *shelf.Shelf) error { return s.Store(shelf.Document{ID: "old", Data: []byte("1")}) },
 		"Scan": func(s *shelf.Shelf) error {
 			return s.Scan(func() error { return nil }, func(shelf.Document) error { return nil })
 		},
@@ -323,7 +320,7 @@ func TestManyFindTheSameDamage(t *testing.T) {
 			case 0:
 				write(t, s, id, "1")
 			case 1:
-				if _, err := s.Store(shelf.Document{ID: id, Data: []byte("1")}); err != nil {
+				if err := s.Store(shelf.Document{ID: id, Data: []byte("1")}); err != nil {
 					t.Error(err)
 				}
 			case 2:

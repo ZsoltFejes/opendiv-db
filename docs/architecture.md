@@ -92,7 +92,7 @@ A collection that is in the list as in use, but whose folder is not there, is mi
 
 ## Work in the background
 
-An open database has two goroutines of its own. One flushes journals. The other one starts new journals, splits and cleans data files, and removes the files of deleted collections. Both do one collection after another. If something fails, for example because the drive is full, the second one tries again after a second, and then after twice as long each time, up to a minute.
+An open database has two goroutines of its own. One sees to it that journals are flushed. Each flush has a goroutine for itself, so a drive that does not answer usually keeps no other collection waiting. The exception is a database with more data files in use than it may have open: to open one, it can have to close one on that drive, and waits for it. The other one starts new journals, splits and cleans data files, and removes the files of deleted collections. It does one collection after another, so if a drive does not answer, this work stops for all of them. No confirmed write is at risk then. If something fails, for example because the drive is full, the second one tries again after a second, and then after twice as long each time, up to a minute.
 
 If writers are faster than this work, they do a part of it themselves, so that journals cannot grow without limit.
 
@@ -101,6 +101,8 @@ If writers are faster than this work, they do a part of it themselves, so that j
 ## After a crash
 
 Opening a collection that was not closed compares the journal with the data files, and gives each data file the writes that it does not have. What was not written completely is cut off. This starts from the beginning if it is interrupted, and at each moment, everything is in at least one place on the drive.
+
+This needs memory for the changes in the journals, several times as much as their size. For a journal of 67 MB, it was 200 to 250 MB. Up to 8 collections are opened at the same time, and `MemoryLimit` does not count that.
 
 If something is missing that no crash can explain, a file was damaged. Then the documents that can be affected are reported as unreadable. The storage never shows an older version of a document as if it were the current one when it can know that a newer one is missing. Damage in one data file leaves the documents in all others usable. But a query or a subscription needs the whole collection, so it returns the error until the damage is repaired.
 
@@ -112,7 +114,7 @@ If something is missing that no crash can explain, a file was damaged. Then the 
 
 **Data files are split by the hash of the ID.** The hash alone says where a document is, so there is no index that could become wrong. All data files grow at the same speed, whatever the IDs look like.
 
-**A journal for each collection.** Writers to different data files share one flush, and flushing takes far longer than writing. The journal is also a second copy of the latest writes, which repairs most damage from a crash. Because each collection has its own, a collection can be a link to another volume, and a problem of one does not stop the others.
+**A journal for each collection.** Writers to different data files share one flush, and flushing takes far longer than writing. The journal is also a second copy of the latest writes, which repairs most damage from a crash. Because each collection has its own, a collection can be a link to another volume, and a problem of one does not stop writing and reading in the others.
 
 **Data files are limited to about 5,000 documents or 4 MB.** They are replaced as a whole when they are split or cleaned, and small ones need little time and space for that. Damage also affects fewer documents.
 

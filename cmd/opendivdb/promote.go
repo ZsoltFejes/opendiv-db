@@ -74,7 +74,9 @@ the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve".`, rest
 		listing("These collections have documents here that the main copy did not have any more, although the backup never heard that they were deleted:",
 			quoted(promotion.Kept)) +
 		listing("These collections were deleted for ever, but their files could not be removed. Nobody can use the names until that is done.\n"+
-			`"opendivdb serve" goes on trying, and its log says what is in the way:`, quoted(promotion.Blocked))
+			`"opendivdb serve" goes on trying, and its log says what is in the way:`, quoted(promotion.Blocked)) +
+		listing("There is NOTHING of these collections here, because they had no documents, were not copied, or their folder was moved away.\n"+
+			"If you have such a folder, put it back before you start the database:", quoted(promotion.NotHere))
 }
 
 // listing returns a paragraph with a line for each entry, or nothing if there are none.

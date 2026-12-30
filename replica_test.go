@@ -1,6 +1,10 @@
 package opendivdb_test
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"maps"
@@ -267,6 +271,39 @@ func TestDamagedIdentityFile(t *testing.T) {
 	if _, err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrIdentity) {
 		t.Errorf("Promote returned %v, want ErrIdentity", err)
 	}
+}
+
+// A program must not write to a backup only because it cannot read any more that it is one.
+func TestIdentityFileOfNewerVersion(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	replica := openReplica(t, config)
+	store(t, replica, newDocument("Fruits", "apple", "1"))
+	closeNow(t, replica)
+	path := filepath.Join(config.Path, identityFile)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body bytes.Buffer
+	if err := gob.NewEncoder(&body).Encode(struct{ Version int }{1000}); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body.Bytes())
+	const checksumStart = 2 * 4096
+	newer := slices.Concat(content[:checksumStart], []byte(hex.EncodeToString(sum[:])), body.Bytes())
+	if err := os.WriteFile(path, newer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := contents(t, config.Path)
+	_, openErr := opendivdb.Open(config)
+	_, replicaErr := opendivdb.OpenReplica(config)
+	_, promoteErr := opendivdb.Promote(config.Path)
+	for name, err := range map[string]error{"Open": openErr, "OpenReplica": replicaErr, "Promote": promoteErr} {
+		if !errors.Is(err, opendivdb.ErrIdentity) {
+			t.Errorf("%s returned %v, want ErrIdentity", name, err)
+		}
+	}
+	expectUnchanged(t, config.Path, before)
 }
 
 func TestOpenCreatesNoIdentityFile(t *testing.T) {

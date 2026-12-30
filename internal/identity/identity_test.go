@@ -2,6 +2,9 @@ package identity
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -284,14 +287,15 @@ func TestDamagedFile(t *testing.T) {
 		return damaged
 	}
 	for name, damaged := range map[string][]byte{
-		"empty":                  {},
-		"only the counters":      content[:bodyStart],
-		"one byte short":         content[:len(content)-1],
-		"one byte more":          append(bytes.Clone(content), 'x'),
-		"changed state":          damage(len(content) - 5),
-		"changed checksum":       damage(bodyStart),
-		"both counters damaged":  damage(0, slotDistance),
-		"written by a later one": encodeWithVersion(t, mainState, formatVersion+1),
+		"empty":                     {},
+		"only the counters":         content[:bodyStart],
+		"one byte short":            content[:len(content)-1],
+		"one byte more":             append(bytes.Clone(content), 'x'),
+		"changed state":             damage(len(content) - 5),
+		"changed checksum":          damage(bodyStart),
+		"both counters damaged":     damage(0, slotDistance),
+		"written by an earlier one": encodeWithVersion(t, mainState, formatVersion-1),
+		"impossible version":        encodeWithVersion(t, mainState, -1),
 	} {
 		writeContent(t, path, damaged)
 		if _, err := Load(folder); !errors.Is(err, ErrDamaged) {
@@ -301,6 +305,34 @@ func TestDamagedFile(t *testing.T) {
 	writeContent(t, path, damage(0))
 	if _, err := Load(folder); err != nil {
 		t.Errorf("with one damaged counter: %v", err)
+	}
+}
+
+// A newer version can have changed everything behind the number of the version. The file must not look as if it did not matter.
+func TestNewerVersion(t *testing.T) {
+	folder := t.TempDir()
+	path := filepath.Join(folder, FileName)
+	newer := encodeWithVersion(t, mainState, formatVersion+1)
+	var body bytes.Buffer
+	if err := gob.NewEncoder(&body).Encode(struct {
+		Version int
+		State   []string
+	}{formatVersion + 1, []string{"another type"}}); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body.Bytes())
+	for name, content := range map[string][]byte{
+		"the same content": newer,
+		"another content":  slices.Concat(newer[:bodyStart], []byte(hex.EncodeToString(sum[:])), body.Bytes()),
+	} {
+		writeContent(t, path, content)
+		if _, err := Load(folder); !errors.Is(err, ErrNewerVersion) || errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: Load returned %v, want ErrNewerVersion and not ErrDamaged", name, err)
+		}
+		writeContent(t, path, content[:len(content)-1])
+		if _, err := Load(folder); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s, damaged: Load returned %v, want ErrDamaged", name, err)
+		}
 	}
 }
 

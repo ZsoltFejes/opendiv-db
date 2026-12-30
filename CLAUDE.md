@@ -51,12 +51,12 @@ Run staticcheck with `go run` and the version given above. An installed binary b
 Dependencies point one way: `cmd/opendivdb` → `server`, `replication` and `client` → the public API → `internal/folder` → `internal/shelf` → `internal/datafile` and `internal/journal` → `internal/record` and `internal/disk`. `server` and `client` do not know each other; both use the public API and `internal/protocol`. `Open` in `database.go` chooses the keys and puts the parts together. `docs/architecture.md` has the way of a write, a read and a query.
 
 - **`deletion.go`** deletes and restores collections and decides when their files go, **`marks.go`** has what a backup learns about that, and **`contact.go`** when a backup is outdated.
-- **`repository.go`** gives access to the documents until the database is closed, and sends change notices. `lifetime.go` is what `Close` waits for, `background.go` the two goroutines that flush journals and maintain data files, and `damage.go` turns errors of the storage into those of the API.
+- **`repository.go`** gives access to the documents until the database is closed, and sends change notices. `lifetime.go` is what `Close` waits for, `background.go` the two goroutines that flush journals (each flush in one of its own) and maintain data files, and `damage.go` turns errors of the storage into those of the API.
 - **`query.go`** runs a query with a `matcher`: `everything` or `filter` (`filter.go`). `Collection.Documents` and `Collection.Subscribe` are queries that match everything. A new kind of condition is a new `matcher`. `order.go` sorts what matched and applies `After` and the limit.
 - **`internal/folder`** has the lock of the database and its collections: which exist, similar names, volumes that come and go, removing (`deletion.go`), and what a backup does about marks (`following.go`). **`internal/register`** is the list of the collections, in two files.
 - **`internal/shelf`** is one collection, and the only place that decides what is confirmed, what recovery does, and which file takes the place of another. It has no goroutine: it calls `NeedsFlush` and `NeedsWork`, and the owner calls `Flush` and `Maintain`. It works with bytes, IDs and times.
 - **`internal/datafile`** and **`internal/journal`** are single files. **`internal/record`** has their format, and defines the interfaces `Keys` and `Cipher`, which `internal/encryption` implements (`Keys` and `Plain`).
-- **`internal/disk`** has every operation on files, except for those of the identity file. `internal/disk/simulated` can lose power, fail, run full, and stop a program after any operation.
+- **`internal/disk`** has every operation on files, except for those of the identity file. `internal/disk/simulated` can lose power, fail in any operation, run full, and stop a program after any operation.
 - **`internal/names`** has the key by which similar names are recognised, and **`internal/part`** which hashes belong to a data file.
 - **`internal/identity`** is the file `.opendivdb-identity`, which says which database a folder belongs to, whether it is a main copy or a backup, how far copying got, in which collections a backup keeps lost documents, and when it last had contact.
 - **`source.go`, `replica.go`, `stored.go`, `watch.go`** are what the core offers for copying: `Source` for the main copy, `Replica` for the backup, all documents in the order of their hashes, and what was written, deleted or arrived. They know nothing about networks.
@@ -121,7 +121,7 @@ The only part that prints, exits, or knows about settings, signals and environme
 
 ## File format
 
-`docs/storage.md` has the format byte by byte. Each file has its version. A newer data file or journal is `record.ErrNewerVersion`, and a newer list `register.ErrNewerVersion`: the file is left alone, because it is not damaged. The messages between server and client have a type of their own, `protocol.Document`.
+`docs/storage.md` has the format byte by byte. Each file has its version. A newer data file or journal is `record.ErrNewerVersion`, a newer list `register.ErrNewerVersion`, and a newer identity file `identity.ErrNewerVersion`: the file is left alone, because it is not damaged. The messages between server and client have a type of their own, `protocol.Document`.
 
 `testdata/` is for databases in the formats of version 4 and later, which prove that existing files stay readable. Never regenerate or edit one. If the format changes, add a new one.
 

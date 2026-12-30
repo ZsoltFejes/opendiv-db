@@ -43,10 +43,10 @@ func (s *Shelf) WriteIf(id string, data []byte, check func(current Document) err
 	return written.Time, err
 }
 
-// Store stores a document with its own time. The caller checks the ID, because every one is possible here. It reports false if the
-// collection has exactly this version already. After ErrUnavailable, the same is true as for Write.
-func (s *Shelf) Store(document Document) (changed bool, err error) {
-	_, changed, err = s.change(document.ID, func(target *member) (record.Record, action, error) {
+// Store stores a document with its own time. The caller checks the ID, because every one is possible here. If the collection has exactly this
+// version already, nothing is written. After ErrUnavailable, the same is true as for Write.
+func (s *Shelf) Store(document Document) error {
+	_, _, err := s.change(document.ID, func(target *member) (record.Record, action, error) {
 		wanted := record.Record{Kind: record.Document, ID: document.ID, Time: document.Time, Body: document.Data}
 		stored, state, err := target.file.Read(document.ID)
 		if err != nil && !errors.Is(err, record.ErrBodyDamaged) {
@@ -57,7 +57,7 @@ func (s *Shelf) Store(document Document) (changed bool, err error) {
 		}
 		return wanted, keep, nil
 	})
-	return changed, err
+	return err
 }
 
 // Delete removes a document. If it returns ErrNotFound with Settings.FlushWrites, the deletion by somebody else is on the drive. After

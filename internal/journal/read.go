@@ -21,9 +21,10 @@ type Content struct {
 	Proven uint64
 	// Records are all others that can be read, in the order of the file and each once.
 	Records []record.Record
-	// Damaged says that something is wrong before the last record. Unfinished says that something is wrong behind it, which can
-	// be a write that was interrupted.
-	Damaged, Unfinished bool
+	// Damaged says that something is wrong before the last record that can be read. Usually, a write that was interrupted leaves something
+	// wrong only behind all of them. But if a record is there twice and only its second copy is not complete, the first one is found behind
+	// the place where something is wrong, so that is no proof of damage.
+	Damaged bool
 	// Closed says that the last record is record.Closed and that nothing is wrong.
 	Closed bool
 
@@ -166,7 +167,6 @@ func (r *reader) readNext(position int64) (size int64, err error) {
 
 // search finds what is left behind a place where something is wrong.
 func (r *reader) search(position int64) error {
-	r.found.Unfinished = true
 	for stored, err := range r.codec.Search(r.stored[position:], position) {
 		if errors.Is(err, record.ErrBodyDamaged) {
 			continue

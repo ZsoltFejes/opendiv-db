@@ -415,7 +415,7 @@ func (w *world) read(s *shelf.Shelf) error {
 	id := documentID(w.random.IntN(documentCount))
 	document, err := s.Read(id)
 	wanted, exists := w.history.last()[id]
-	if err == nil && exists && string(document.Data) == wanted || errors.Is(err, shelf.ErrNotFound) && !exists || errors.Is(err, shelf.ErrUnreadable) || errors.Is(err, simulated.ErrStopped) {
+	if err == nil && exists && string(document.Data) == wanted || errors.Is(err, shelf.ErrNotFound) && !exists || errors.Is(err, shelf.ErrUnreadable) || isExpected(err) {
 		return nil
 	}
 	return fmt.Errorf("Read of %s returned %.20q, %w, want %.20q", id, document.Data, err, wanted)
@@ -488,7 +488,11 @@ func (w *world) openAll(count *crashes, isPowerFailure *bool, start func() error
 		if canBeAway {
 			w.disk.SetAway(0.1)
 		}
+		if attempt < attempts && w.random.IntN(6) == 0 {
+			w.disk.SetReadFailures(0.05)
+		}
 		err := start()
+		w.disk.SetReadFailures(0)
 		w.disk.SetSpace(-1)
 		w.disk.SetAway(0)
 		if attempt >= attempts {
@@ -536,6 +540,9 @@ func TestCrashes(t *testing.T) {
 			if w.random.IntN(6) == 0 {
 				w.limitSpace(w.random.IntN(50_000))
 			}
+			if w.random.IntN(4) == 0 {
+				w.disk.SetReadFailures(0.01)
+			}
 			if err := w.use(s, w.random.IntN(150)); err != nil {
 				return err
 			}
@@ -554,6 +561,7 @@ func TestCrashes(t *testing.T) {
 				count.kills.Add(1)
 			}
 			w.interrupt(isPowerFailure)
+			w.disk.SetReadFailures(0)
 			w.disk.SetSpace(-1)
 		}
 		return nil

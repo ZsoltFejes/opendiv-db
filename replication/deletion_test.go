@@ -50,6 +50,12 @@ func deletedIn(t testing.TB, database *opendivdb.Database) map[string]opendivdb.
 // expectSameMarks expects that the backup knows what happened to each collection of the main copy.
 func (p *pair) expectSameMarks(t testing.TB) {
 	t.Helper()
+	p.expectMarks(t, func([]opendivdb.CollectionMark, string) bool { return false })
+}
+
+// expectMarks does the same, but accepts a collection that is only deleted in the backup if mayBeKept says so for the marks of the main copy.
+func (p *pair) expectMarks(t testing.TB, mayBeKept func(marks []opendivdb.CollectionMark, collection string) bool) {
+	t.Helper()
 	source, err := p.database.Source()
 	if err != nil {
 		t.Fatal(err)
@@ -67,8 +73,10 @@ func (p *pair) expectSameMarks(t testing.TB) {
 			t.Errorf("%s was deleted at %v, and in the backup at %v", name, deleted.DeletedAt, backup[name].DeletedAt)
 		}
 	}
-	if len(main) != len(backup) {
-		t.Errorf("the deleted collections are %v, and in the backup %v", main, backup)
+	for name := range backup {
+		if _, isDeleted := main[name]; !isDeleted && !mayBeKept(marks, name) {
+			t.Errorf("%s is deleted in the backup, but the deleted collections of the main copy are %v", name, main)
+		}
 	}
 }
 

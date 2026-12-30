@@ -49,8 +49,7 @@ func onlyDamageOf(t testing.TB, s *shelf.Shelf) *shelf.DamageError {
 
 func store(t testing.TB, s *shelf.Shelf, id, data string) {
 	t.Helper()
-	_, err := s.Store(shelf.Document{ID: id, Time: time.Unix(1, 0), Data: []byte(data)})
-	check(t, err)
+	check(t, s.Store(shelf.Document{ID: id, Time: time.Unix(1, 0), Data: []byte(data)}))
 }
 
 func TestSettle(t *testing.T) {

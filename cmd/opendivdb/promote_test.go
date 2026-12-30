@@ -20,15 +20,28 @@ func TestPromotion(t *testing.T) {
 	}
 	deletedAt := time.Date(2026, 12, 1, 10, 20, 0, 0, time.UTC)
 	var marks []opendivdb.CollectionMark
-	for collection, documents := range map[string]int{"Fruits": 2, "Herbs": 0, "Hanging": 1} {
+	for collection, documents := range map[string]int{"Fruits": 2, "Herbs": 0, "Hanging": 1, "Lost": 1, "Kept": 1} {
 		for _, id := range []string{"a", "b"}[:documents] {
 			if err := replica.Store(opendivdb.Document{Collection: collection, ID: id, UpdatedAt: deletedAt, Data: []byte(`"` + testContent + `"`)}); err != nil {
 				t.Fatal(err)
 			}
 		}
+		if collection == "Lost" || collection == "Kept" {
+			continue
+		}
 		marks = append(marks, opendivdb.CollectionMark{Collection: collection, State: opendivdb.MarkDeleted, DeletedAt: deletedAt, Passed: 50 * time.Hour})
 	}
 	_, err = replica.TakeOver(marks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	neverCopied := opendivdb.CollectionMark{Collection: "Nuts", DeletedAt: deletedAt}
+	for _, state := range []opendivdb.MarkState{opendivdb.MarkDeleted, opendivdb.MarkLive} {
+		neverCopied.State = state
+		if _, err := replica.TakeOver([]opendivdb.CollectionMark{neverCopied}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := errors.Join(err, replica.NoteMissing("Lost", true), replica.Keep("Kept"), replica.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -59,6 +72,10 @@ These collections have documents here that the main copy did not have any more, 
 These collections were deleted for ever, but their files could not be removed. Nobody can use the names until that is done.
 "opendivdb serve" goes on trying, and its log says what is in the way:
 - "Hanging"
+
+There is NOTHING of these collections here, because they had no documents, were not copied, or their folder was moved away.
+If you have such a folder, put it back before you start the database:
+- "Nuts"
 `
 	if notes != want {
 		t.Errorf("the notes are\n%s\nwant\n%s", notes, want)

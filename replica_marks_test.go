@@ -4,12 +4,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 )
 
@@ -215,6 +218,7 @@ func TestPromotion(t *testing.T) {
 	}
 	noteMissing(t, replica, "Missing", true)
 	noteMissing(t, replica, "Missing and never copied", true)
+	noteMissing(t, replica, "Never copied", true)
 	takeOver(t, replica, mark("Deleted", opendivdb.MarkDeleted), mark("Kept and deleted", opendivdb.MarkDeleted),
 		mark("Never copied", opendivdb.MarkDeleted), mark("Gone", opendivdb.MarkDeleted))
 	takeOver(t, replica, mark("Gone", opendivdb.MarkGone))
@@ -232,11 +236,14 @@ func TestPromotion(t *testing.T) {
 	if !slices.Equal(promotion.Deleted, wantDeleted) {
 		t.Errorf("the deleted collections are %+v, want %+v", promotion.Deleted, wantDeleted)
 	}
-	if want := []string{"Missing", "Missing and never copied"}; !slices.Equal(promotion.Missing, want) {
+	if want := []string{"Missing"}; !slices.Equal(promotion.Missing, want) {
 		t.Errorf("the missing collections are %q, want %q", promotion.Missing, want)
 	}
 	if want := []string{"Kept"}; !slices.Equal(promotion.Kept, want) {
 		t.Errorf("the kept collections are %q, want %q", promotion.Kept, want)
+	}
+	if want := []string{"Missing and never copied"}; !slices.Equal(promotion.NotHere, want) {
+		t.Errorf("the collections %q are not here, want %q", promotion.NotHere, want)
 	}
 	config.KeepDeleted = 40 * 24 * time.Hour
 	database := open(t, config)
@@ -249,6 +256,79 @@ func TestPromotion(t *testing.T) {
 	read(t, database.Collection("Deleted"), "pear")
 	restoreCollection(t, database, "Never copied")
 	expectMissingCollection(t, database, "Never copied")
+}
+
+// In a replica, a collection in use without files is like one that never existed. Afterwards, nobody must take it for one that is missing. But if
+// there is something in its place, a volume can be away, and only the owner can know that.
+func TestPromoteWithAbsentCollections(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	replica := openReplica(t, config)
+	absent := []string{"Kept and moved", "Missing and moved", "Moved"}
+	elsewhere := t.TempDir()
+	for _, name := range append([]string{"Volume", "Link", "Orders"}, absent...) {
+		store(t, replica, newDocument(name, "apple", "1"))
+	}
+	if err := replica.Keep("Kept and moved"); err != nil {
+		t.Fatal(err)
+	}
+	noteMissing(t, replica, "Missing and moved", true)
+	noteMissing(t, replica, "Orders", true)
+	takeOver(t, replica, markOf(opendivdb.MarkDeleted))
+	takeOver(t, replica, markOf(opendivdb.MarkLive))
+	closeNow(t, replica)
+	for _, name := range append([]string{"Volume", "Link"}, absent...) {
+		if err := os.Rename(filepath.Join(config.Path, name), filepath.Join(elsewhere, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(os.Mkdir(filepath.Join(config.Path, "Volume"), 0o755), os.Symlink("nowhere", filepath.Join(config.Path, "Link"))); err != nil {
+		t.Fatal(err)
+	}
+	promotion, err := opendivdb.Promote(config.Path)
+	if err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	// The other lists say that the database has documents, so nothing that is not here can be in them.
+	want := opendivdb.Promotion{NotHere: append([]string{"Fruits"}, absent...), Missing: []string{"Orders"}, Kept: []string{}}
+	if !reflect.DeepEqual(promotion, want) {
+		t.Errorf("Promote returned %+v, want %+v", promotion, want)
+	}
+	if err := os.Rename(filepath.Join(elsewhere, "Moved"), filepath.Join(config.Path, "Moved")); err != nil {
+		t.Fatal(err)
+	}
+	database := open(t, config)
+	expectMissingCollection(t, database, "Link")
+	expectMissingCollection(t, database, "Volume")
+	read(t, database.Collection("Moved"), "apple")
+	for _, name := range promotion.NotHere {
+		write(t, database.Collection(name), "new", 1)
+	}
+}
+
+// The first attempt took the collection out of the list already.
+func TestPromoteAgainAfterInterruption(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	replica := openReplica(t, config)
+	store(t, replica, newDocument("Fruits", "apple", "1"))
+	if err := replica.Keep("Fruits"); err != nil {
+		t.Fatal(err)
+	}
+	closeNow(t, replica)
+	if err := os.RemoveAll(filepath.Join(config.Path, "Fruits")); err != nil {
+		t.Fatal(err)
+	}
+	locked, err := folder.Lock(disk.System{}, config.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := locked.ForgetAbsent(nil); err != nil {
+		t.Fatal(err)
+	}
+	closeNow(t, locked)
+	promotion, err := opendivdb.Promote(config.Path)
+	if err != nil || !slices.Equal(promotion.NotHere, []string{"Fruits"}) || len(promotion.Kept) != 0 {
+		t.Errorf("Promote returned %+v, %v, want that only Fruits is not here", promotion, err)
+	}
 }
 
 // Whoever promotes a replica must learn what it has, so nothing changes if nobody can tell.
@@ -269,6 +349,20 @@ func TestPromoteWithUnreadableList(t *testing.T) {
 	closeNow(t, openReplica(t, config))
 }
 
+// lockingDisk lets nobody open a folder again after it was listed. Files can still be replaced in it.
+type lockingDisk struct {
+	disk.System
+	folder string
+}
+
+func (d lockingDisk) Entries(path string) ([]disk.Entry, error) {
+	entries, err := d.System.Entries(path)
+	if path == d.folder {
+		err = errors.Join(err, os.Chmod(path, 0o300))
+	}
+	return entries, err
+}
+
 // If the folder is an ordinary database already, whoever promoted it must learn what it has, whatever went wrong after that.
 func TestPromotionWithError(t *testing.T) {
 	if os.Geteuid() == 0 {
@@ -276,15 +370,12 @@ func TestPromotionWithError(t *testing.T) {
 	}
 	config := opendivdb.Config{Path: t.TempDir()}
 	replica := openReplica(t, config)
+	store(t, replica, newDocument("Fruits", "apple", "1"))
 	if err := replica.Keep("Fruits"); err != nil {
 		t.Fatal(err)
 	}
 	closeNow(t, replica)
-	// Files can be replaced in this folder, but nobody can open it to flush that.
-	if err := os.Chmod(config.Path, 0o300); err != nil {
-		t.Fatal(err)
-	}
-	promotion, err := opendivdb.Promote(config.Path)
+	promotion, err := opendivdb.PromoteOnDisk(lockingDisk{folder: config.Path}, config.Path) // Nobody can flush the new identity file.
 	if err := os.Chmod(config.Path, 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -40,6 +40,7 @@ type Database struct {
 
 // Open returns the database described by config and creates its folder if it does not exist. It returns ErrInUse if somebody else uses the
 // folder, ErrWrongKey if the database has documents but config has the wrong key for them, and ErrReplica if the folder belongs to a replica.
+// If a newer version of this library wrote the identity file, nobody knows whether it does, and Open returns ErrIdentity.
 // It also returns an error if the program has no permission to list the folder or to create files in it.
 //
 // A collection that cannot be used does not keep Open from returning the others: Database.Collections says which ones these are.
@@ -51,10 +52,14 @@ func Open(config Config) (*Database, error) {
 	return database, nil
 }
 
-// isUsable returns ErrReplica if a folder belongs to a replica. It returns nil for a folder without an identity file or with a damaged one.
-// The documents do not depend on the file, so it must not keep a program from using them.
+// isUsable returns ErrReplica if a folder belongs to a replica, and ErrIdentity if only a newer version can tell. It returns nil for a folder
+// without an identity file or with a damaged one. The documents do not depend on the file, so it must not keep a program from using them.
 func isUsable(path string) error {
-	if file, err := identity.Load(path); err == nil && file.State().Role == identity.Backup {
+	file, err := identity.Load(path)
+	switch {
+	case errors.Is(err, identity.ErrNewerVersion):
+		return identityError(err)
+	case err == nil && file.State().Role == identity.Backup:
 		return fmt.Errorf("%w: %s", ErrReplica, path)
 	}
 	return nil

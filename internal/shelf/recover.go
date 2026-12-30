@@ -46,6 +46,9 @@ func (s *Shelf) recover(found foundFiles, contents []journal.Content) error {
 		return err
 	}
 	for number, reason := range unopened {
+		if s.id == (record.CollectionID{}) {
+			return reason // If it can be opened in a moment, its ID would look like that of another collection.
+		}
 		// Nobody knows to which collection the file belongs, so the journals that name it can be those of another one. If they are not, it
 		// does not matter that a file is away in whose place there are others.
 		isNeeded := !known.replaced[number] && !known.damaged[number]

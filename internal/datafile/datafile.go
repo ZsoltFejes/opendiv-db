@@ -250,6 +250,9 @@ func (f *File) examine(opened disk.File) error {
 	if errors.Is(err, record.ErrDamaged) || err == nil && header == f.header {
 		return nil
 	}
+	if errors.Is(err, record.ErrNewerVersion) { // It can have everything, so nobody may treat it as damaged.
+		return fmt.Errorf("reading %s: %w", f.path, err)
+	}
 	return fmt.Errorf("%w: %s was replaced by another file", record.ErrDamaged, f.path)
 }
 

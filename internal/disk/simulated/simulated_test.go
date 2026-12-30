@@ -462,6 +462,44 @@ func TestFilesThatAreAway(t *testing.T) {
 	}
 }
 
+// A program can, for example, have too many open files for a moment.
+func TestFailedReads(t *testing.T) {
+	d := newDisk(t, 1)
+	file := create(t, d, "db/file", "content")
+	held, err := d.Lock("db/lock")
+	check(t, err)
+	uses := map[string]func() error{
+		"Open":    func() error { _, err := d.Open("db/file"); return err },
+		"ReadAt":  func() error { _, err := file.ReadAt(make([]byte, 7), 0); return err },
+		"Size":    func() error { _, err := file.Size(); return err },
+		"Entries": func() error { _, err := d.Entries("db"); return err },
+		"InPlace": func() error { _, err := d.InPlace("db/lock", held); return err },
+	}
+	other, err := d.Lock("db/other")
+	check(t, err)
+	uses["Lock"] = func() error {
+		held, err := d.Lock("db/other")
+		if err == nil {
+			err = held.Close()
+		}
+		return err
+	}
+	check(t, other.Close())
+	uses["Free"] = func() error { _, err := d.Free("db"); return err }
+	for name, use := range uses {
+		d.SetReadFailures(1)
+		if err := use(); !errors.Is(err, simulated.ErrFailed) {
+			t.Errorf("%s returned %v, want ErrFailed", name, err)
+		}
+		d.SetReadFailures(0)
+		check(t, use())
+	}
+	d.SetReadFailures(1)
+	if _, err := file.WriteAt([]byte("changed"), 0); err != nil {
+		t.Errorf("WriteAt returned %v, want that only reading fails", err)
+	}
+}
+
 // Nothing is left of a bad sector that was written as a whole, also if somebody reads across its place.
 func TestWrittenBadSectorIsGone(t *testing.T) {
 	d := newDisk(t, 1)

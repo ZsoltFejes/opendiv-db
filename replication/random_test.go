@@ -389,6 +389,13 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	time.Sleep(25 * time.Minute)
 	synctest.Wait()
 	expected.check(t, "before the main copy is repaired", both.database, both.backup)
+	// If the main copy lost its list, nobody knows what became of a collection, and the backup keeps it as it is. It also reports that it keeps
+	// one if it only knows an earlier deletion than the one that became final.
+	mayBeKept := func(marks []opendivdb.CollectionMark, collection string) bool {
+		hasMark := slices.ContainsFunc(marks, func(mark opendivdb.CollectionMark) bool { return mark.Collection == collection })
+		return !hasMark || slices.Contains(both.backup.replica.Kept(), collection)
+	}
+	both.expectMarks(t, mayBeKept)
 	// A repair makes the main copy forget its list, and then a deleted collection is in use again, also a damaged one.
 	for {
 		damaged, unopened := damagedCollections(t, both.database)
@@ -427,14 +434,23 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 			t.Errorf("the backup did not repair %s", collection)
 		}
 	}
+	deletedInBackup := deletedIn(t, both.backup.Database())
 	reopenBackup(func() {
 		for _, collection := range kept {
+			if _, isDeleted := deletedInBackup[collection]; isDeleted {
+				// The list of the backup has the earlier deletion, so without its files, the collection would still be kept. The status says that
+				// the backup must start again without its data then.
+				if err := errors.Join(os.RemoveAll(both.backupFolder), os.Mkdir(both.backupFolder, 0o755)); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			removeFolder(t, both.backupFolder, collection)
 		}
 	})
 	synctest.Wait()
 	both.expectEqual(t)
-	both.expectSameMarks(t)
+	both.expectMarks(t, mayBeKept)
 	deleted := deletedIn(t, both.database)
 	for _, collection := range both.backup.replica.Kept() {
 		// The record about a deleted collection ends only with its files, because the collection can be restored until then.

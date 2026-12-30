@@ -133,6 +133,9 @@ func (s *Server) listDeletedCollections(exchange *exchange, _ names) error {
 // changeCollection is for the routes that change a whole collection.
 func changeCollection(change func(name string) error) func(*exchange, names) error {
 	return func(exchange *exchange, names names) error {
+		if hasCondition(exchange.request.Header) { // Whoever sends one believes that it is checked.
+			return fmt.Errorf("%w: a collection cannot be deleted or restored under a condition", protocol.ErrInvalidMessage)
+		}
 		if err := change(names.collection); err != nil {
 			return err
 		}

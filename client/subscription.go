@@ -98,7 +98,9 @@ func (q *Query) subscribe(ctx context.Context) (*Subscription, error) {
 // because the password or the certificate is refused. The error is also the reason then, such as ErrWrongPassword.
 //
 // After every other error, the subscription goes on. Next returns the error of ctx when ctx ends. If the query fails, Next
-// returns that error, and the next call waits for another change.
+// returns that error, and the next call waits for another change. If the error says that the collection is away, for example because
+// its volume is not mounted, the subscription only learns that it is back when somebody uses it, for example with
+// Database.Collections.
 //
 // While the server cannot be reached, Next waits without a sign. If the server answers but refuses the subscription for about a
 // minute, for example with ErrTooManySubscriptions, Next returns the reason once. The last result can be outdated then. The

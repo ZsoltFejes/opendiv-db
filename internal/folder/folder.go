@@ -127,6 +127,40 @@ func (f *Folder) ForgetCollections() error {
 	return register.Remove(placeDisk{Disk: f.disk, checkPlace: f.CheckPlace}, f.path)
 }
 
+// ForgetAbsent removes each collection in use from the list for which the folder has nothing with its name, not even an empty folder or a link
+// that leads nowhere. In a replica, such an entry means nothing, but for an ordinary database, the collection would be missing. It returns
+// their names and those of others for which the same is true, in alphabetical order, except for collections that were deleted. It must be
+// called before OpenCollections.
+func (f *Folder) ForgetAbsent(others []string) (absent []string, err error) {
+	list, err := register.Load(placeDisk{Disk: f.disk, checkPlace: f.CheckPlace}, f.path)
+	if err != nil {
+		return nil, err
+	}
+	found, err := f.disk.Entries(f.path)
+	if err != nil {
+		return nil, fmt.Errorf("listing collections: %w", err)
+	}
+	isAbsent := func(name string) bool {
+		state := list.Entry(name).State
+		return (state == "" || state == register.Live) && !hasName(found, name)
+	}
+	for _, name := range slices.AppendSeq(slices.Clone(others), maps.Keys(list.Entries())) {
+		if isAbsent(name) {
+			absent = append(absent, name)
+		}
+	}
+	err = list.Change(func(entries map[string]register.Entry) {
+		for _, name := range absent {
+			delete(entries, name)
+		}
+	})
+	if err := errors.Join(err, list.Close()); err != nil {
+		return nil, err
+	}
+	slices.Sort(absent)
+	return slices.Compact(absent), nil
+}
+
 // OpenCollections opens all collections, several at the same time, and must be called once, before the other methods except Close. It calls
 // settings for each collection when that is opened, also later and from several goroutines at once. A collection that cannot be opened is no
 // error, because the others can be used: States and Collection say why. But if the key fits none of them, OpenCollections returns

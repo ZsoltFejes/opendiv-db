@@ -66,6 +66,177 @@ func listed(t testing.TB, f *folder.Folder) map[string]register.Entry {
 	return entries
 }
 
+// The collection is damaged, or has another key, so it is not in the list. Whoever hears of the deletion must learn that there are files. They
+// must stay, because nobody knows whether they are a copy.
+func TestDeletionOfUnlistedFiles(t *testing.T) {
+	path, settings := t.TempDir(), withKeys(newKeys(t, "right"))
+	f := open(t, disk.System{}, path, settings)
+	create(t, f, "Orders")
+	check(t, f.Close())
+	copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", withKeys(newKeys(t, "another"))))
+	before := everythingIn(t, filepath.Join(path, "Fruits"))
+	check(t, os.Mkdir(filepath.Join(path, "Empty"), 0o755))
+	unreadable := errors.New("the folder cannot be read")
+	d := hookedDisk{Disk: disk.System{}, before: func(operation, listed string) error {
+		if operation == "list" && filepath.Base(listed) == "Unreadable" {
+			return unreadable
+		}
+		return nil
+	}}
+	check(t, os.Mkdir(filepath.Join(path, "Unreadable"), 0o755))
+	f = lock(t, d, path)
+	f.SetReplica()
+	check(t, f.OpenCollections(settings))
+	marks := make(map[string]register.Entry)
+	isAbsent := map[string]bool{"Fruits": false, "Unreadable": false, "Empty": true, "Never copied": true}
+	for name := range isAbsent {
+		marks[name] = deletedFirst
+	}
+	takeOver(t, f, marks)
+	for name, want := range isAbsent {
+		if got := deletionOf(t, f, name).IsAbsent; got != want {
+			t.Errorf("IsAbsent of %s is %t, want %t", name, got, want)
+		}
+	}
+	taken, err := f.TakeOver(fruits(goneFirst))
+	if err != nil || !errors.Is(taken.Blocked["Fruits"], shelf.ErrUncertain) {
+		t.Errorf("TakeOver returned %+v, %v, want that Fruits is blocked with ErrUncertain", taken, err)
+	}
+	expectUnchanged(t, filepath.Join(path, "Fruits"), before)
+}
+
+// Only files that the replica could open once are its copy. What others say about themselves does not count, whatever the main copy does.
+func TestUnlistedFilesAreNeverRemoved(t *testing.T) {
+	deletedAgain, goneAgain := onMain(register.Deleted, second, noTime), onMain(register.Gone, second, second)
+	for name, marks := range map[string][]register.Entry{
+		"restored":               {deletedFirst, live, deletedAgain, goneAgain},
+		"restored twice":         {deletedFirst, live, deletedAgain, live, deletedFirst, goneFirst},
+		"deleted again":          {deletedFirst, deletedAgain, goneAgain},
+		"deleted once and final": {deletedFirst, goneFirst},
+	} {
+		for _, key := range []string{"right", "another"} { // With the right key, the files are damaged.
+			for _, isOpenedAgain := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, %s key, opened again %t", name, key, isOpenedAgain), func(t *testing.T) {
+					path, settings := t.TempDir(), withKeys(newKeys(t, "right"))
+					f := open(t, disk.System{}, path, settings)
+					create(t, f, "Orders")
+					check(t, f.Close())
+					copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", withKeys(newKeys(t, key))))
+					if key == "right" {
+						damageJournals(t, filepath.Join(path, "Fruits"))
+					}
+					before := everythingIn(t, filepath.Join(path, "Fruits"))
+					openCopy := func() {
+						f = lock(t, disk.System{}, path)
+						f.SetReplica()
+						check(t, f.OpenCollections(settings))
+					}
+					openCopy()
+					var taken folder.Taken
+					for _, mark := range marks {
+						var err error
+						taken, err = f.TakeOver(fruits(mark))
+						check(t, err)
+						if isOpenedAgain {
+							check(t, f.Close())
+							openCopy()
+						}
+					}
+					if err := taken.Blocked["Fruits"]; !errors.Is(err, shelf.ErrUncertain) {
+						t.Errorf("Fruits is blocked with %v, want ErrUncertain", err)
+					}
+					expectUnchanged(t, filepath.Join(path, "Fruits"), before)
+				})
+			}
+		}
+	}
+}
+
+// damageJournals leaves only the headers, which say what the ID of the collection is.
+func damageJournals(t testing.TB, collection string) {
+	t.Helper()
+	journals, err := filepath.Glob(filepath.Join(collection, "*.journal"))
+	check(t, err)
+	if len(journals) == 0 {
+		t.Fatal("there is no journal")
+	}
+	for _, journal := range journals {
+		content, err := os.ReadFile(journal)
+		check(t, err)
+		for position := 60; position < len(content); position++ {
+			content[position] ^= 0x55
+		}
+		check(t, os.WriteFile(journal, content, 0o644))
+	}
+}
+
+// A volume that arrives after the restoration has a collection that can be opened, so the replica knows its ID from then on.
+func TestFilesThatArriveAfterRestoration(t *testing.T) {
+	path, settings := t.TempDir(), withKeys(newKeys(t, "right"))
+	f := openReplica(t, disk.System{}, path)
+	check(t, f.Close())
+	f = lock(t, disk.System{}, path)
+	f.SetReplica()
+	check(t, f.OpenCollections(settings))
+	takeOver(t, f, fruits(deletedFirst))
+	takeOver(t, f, fruits(live))
+	copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", settings))
+	takeOver(t, f, fruits(onMain(register.Deleted, second, noTime)))
+	if entry := listed(t, f)["Fruits"]; entry.ID == [16]byte{} || !entry.IsCounted {
+		t.Errorf("the entry is %+v, want one with an ID and a number of documents", entry)
+	}
+	taken := takeOver(t, f, fruits(onMain(register.Gone, second, second)))
+	if !slices.Equal(taken.Removed, []string{"Fruits"}) {
+		t.Errorf("TakeOver returned %+v, want that Fruits was removed", taken)
+	}
+}
+
+// Whatever happens in between, a replica has the list from before or from after. Its other collections are as they were.
+func TestForgetAbsentAfterEveryInterruption(t *testing.T) {
+	for operations, isDone := 0, false; !isDone; operations++ {
+		d := newDisk(uint64(operations))
+		f := openReplica(t, d, "db")
+		create(t, f, "Orders")
+		takeOver(t, f, fruits(deletedFirst))
+		takeOver(t, f, fruits(live))
+		check(t, f.Close())
+		if state := listedIn(t, d)["Fruits"].State; state != register.Live {
+			t.Fatalf("the list says that Fruits is %q, want live", state)
+		}
+		f = lock(t, d, "db")
+		d.StopAfter(operations)
+		forgotten, err := f.ForgetAbsent(nil)
+		isDone = err == nil
+		if want := []string{"Fruits"}; isDone && !slices.Equal(forgotten, want) || !isDone && forgotten != nil {
+			t.Errorf("after %d operations, ForgetAbsent returned %q, %v, want %q or an error", operations, forgotten, err, want)
+		}
+		_ = f.Close()
+		d.FailPower()
+		if _, isListed := listedIn(t, d)["Fruits"]; isListed && isDone {
+			t.Errorf("after %d operations, Fruits is still in the list", operations)
+		}
+		f = openReplica(t, d, "db")
+		expectCollection(t, f, "Orders")
+		expectMissing(t, f, "Fruits")
+		check(t, f.Close())
+		f = lock(t, d, "db")
+		_, err = f.ForgetAbsent(nil)
+		check(t, err)
+		check(t, f.Close())
+		f = open(t, d, "db", flushing) // It is an ordinary database now.
+		create(t, f, "Fruits")
+		expectCollection(t, f, "Orders")
+		check(t, f.Close())
+	}
+}
+
+func listedIn(t testing.TB, d disk.Disk) map[string]register.Entry {
+	t.Helper()
+	entries, err := register.Read(d, "db")
+	check(t, err)
+	return entries
+}
+
 func nameOf(deletedAt time.Time) string {
 	return map[time.Time]string{noTime: "", first: " first", second: " second"}[deletedAt.UTC()]
 }

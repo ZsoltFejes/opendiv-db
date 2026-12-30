@@ -6,3 +6,6 @@ import "github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 func OpenOnDisk(d disk.Disk, config Config) (*Database, error) {
 	return openDatabase(d, config, asMainCopy)
 }
+
+// PromoteOnDisk is Promote with a disk of the test.
+func PromoteOnDisk(d disk.Disk, path string) (Promotion, error) { return promote(d, path) }

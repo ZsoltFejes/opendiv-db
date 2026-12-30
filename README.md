@@ -187,6 +187,8 @@ The first call of `Next` returns the current result. Later calls wait until the 
 
 Each change of a collection runs the query of each of its subscriptions again, so use few subscriptions to large collections.
 
+If the folder of a collection is away, for example with its volume, `Next` returns `ErrCollectionMissing` or `ErrUnavailable` once. When the folder is there again, the subscription only goes on after somebody has used the collection.
+
 ## Configuration
 
 | Field of `Config` | Key in the file | Meaning |
@@ -194,7 +196,7 @@ Each change of a collection runs the query of each of its subscriptions again, s
 | `Path` | `path` | Folder of the database. Required. |
 | `EncryptionKey` | `encryption_key` | At least 26 characters. Documents are not encrypted if it is empty. |
 | `Salt` | none | A second part of the key. Set it in code. |
-| `MemoryLimit`, in bytes | `memory_limit`, in MB | Memory for finding documents quickly. With less than all documents need, reading becomes slower. Queries need more on top of it. Default: 64 MB. |
+| `MemoryLimit`, in bytes | `memory_limit`, in MB | Memory for finding documents quickly. With less than all documents need, reading becomes slower. Queries, and opening after a crash, need more on top of it. Default: 64 MB. |
 | `FlushWrites` | `flush_writes` | Each write waits until the document is on the drive, so that a power failure cannot undo it. A write then takes several milliseconds instead of a fraction of one. Default: off. |
 | `KeepDeleted`, a `time.Duration` or `KeepForever` | `keep_deleted`, in days, or `never` | How long a deleted collection can be restored. At least one day. Default: 90 days. |
 | `CollectionChanged` | none | A function that is called when a collection was deleted, restored or removed for ever, or could not be removed. |
@@ -298,7 +300,7 @@ If the main copy did not answer for more than 30 days, `Run` returns `ErrOutdate
 
 `Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. If the main copy has the wrong folder, correct that and start both programs again. If the backup has the better documents, make it the main copy. Only if the main copy is right, move the folder of the backup away and start the backup with an empty one. Keep the old folder until you have checked the documents.
 
-If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. On the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then, but nobody tells you what `Promote` would have returned.
+If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. If the error says that a newer version of the library wrote it, `Open` returns it too. Use that version then, and leave the file where it is. Otherwise, on the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then, but nobody tells you what `Promote` would have returned. A collection that was empty can be missing then. Delete it, or go on without the name.
 
 ### Making the backup the main copy
 
@@ -311,7 +313,7 @@ if err != nil {
 }
 ```
 
-`promotion` says what you have to know about collections. Look at it before you open the database: `Deleted` has the deleted collections, and for each how much of its time has passed. `Open` removes those whose time is over, by the `KeepDeleted` that you give it. If `IsMissing` is true, there are no documents here, and restoring the collection brings nothing back. `Missing` and `Kept` are collections that the main copy had lost, completely or in part, and `Blocked` those whose files could not be removed.
+`promotion` says what you have to know about collections. Look at it before you open the database: `Deleted` has the deleted collections, and for each how much of its time has passed. `Open` removes those whose time is over, by the `KeepDeleted` that you give it. If `IsMissing` is true, there are no documents here, and restoring the collection brings nothing back. `Missing` and `Kept` are collections that the main copy had lost, completely or in part, and `Blocked` those whose files could not be removed. `NotHere` are collections of which there is nothing here: they had no documents, were not copied, or their folder was moved away. If you have such a folder, put it back before you open the database. It cannot have all of them, because a backup does not hear of every collection without documents.
 
 After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more. As soon as something was written to the promoted database, the old one is out of date: move its folder away and use it only to look for documents.
 

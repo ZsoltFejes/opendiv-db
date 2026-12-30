@@ -9,6 +9,7 @@ import (
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
 // MarkState says what became of a collection in a main copy.
@@ -144,6 +145,9 @@ func (r *Replica) TakeOver(marks []CollectionMark) (Takeover, error) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(taken.Blocked)) {
 		done.Blocked = append(done.Blocked, CollectionState{Name: name, Err: explain(name, taken.Blocked[name])})
+	}
+	if errors.Is(err, shelf.ErrClosed) {
+		return done, ErrClosed
 	}
 	if err != nil {
 		return done, err

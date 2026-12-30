@@ -169,9 +169,7 @@ func TestDamageIsSeen(t *testing.T) {
 		damaged := bytes.Clone(good)
 		damaged[place] ^= 1
 		d.SetContent(path, damaged)
-		if content := read(t, d, encryption.Plain{}); !content.Damaged && !content.Unfinished {
-			t.Fatalf("with byte %d changed, the journal looks undamaged", place)
-		} else if content.Closed {
+		if content := read(t, d, encryption.Plain{}); content.Closed {
 			t.Fatalf("with byte %d changed, the journal looks closed", place)
 		}
 	}
@@ -203,8 +201,8 @@ func TestDamageDiffersFromInterruptedWrite(t *testing.T) {
 		changed := bytes.Clone(good)
 		changed[test.place] ^= 1
 		d.SetContent(path, changed)
-		if content := read(t, d, encryption.Plain{}); len(content.Records) != test.records || content.Damaged != test.damaged || !content.Unfinished {
-			t.Errorf("with byte %d changed, there are %d records, damaged %t, unfinished %t", test.place, len(content.Records), content.Damaged, content.Unfinished)
+		if content := read(t, d, encryption.Plain{}); len(content.Records) != test.records || content.Damaged != test.damaged {
+			t.Errorf("with byte %d changed, there are %d records, damaged %t", test.place, len(content.Records), content.Damaged)
 		}
 	}
 }
@@ -257,8 +255,8 @@ func TestDiscardedWrite(t *testing.T) {
 	d.SetSpace(-1)
 	write(t, created, document(2, "2"))
 	content := read(t, d, encryption.Plain{})
-	if len(content.Records) != 2 || string(content.Records[1].Body) != "2" || content.Damaged || content.Unfinished {
-		t.Errorf("the journal has %v, damaged %t, unfinished %t", content.Records, content.Damaged, content.Unfinished)
+	if len(content.Records) != 2 || string(content.Records[1].Body) != "2" || content.Damaged || created.Size() != int64(len(d.Content(path))) {
+		t.Errorf("the journal has %v, damaged %t, want only two records", content.Records, content.Damaged)
 	}
 }
 
@@ -294,8 +292,8 @@ func TestGoingOnAfterClosingReplacesTheLastRecord(t *testing.T) {
 	write(t, opened, document(16, "16"))
 	content := read(t, d, encryption.Plain{})
 	want := append(records[:len(records)-1], document(16, "16"))
-	if !reflect.DeepEqual(content.Records, want) || content.Closed || content.Damaged || content.Unfinished {
-		t.Errorf("the journal has %v, closed %t, damaged %t, unfinished %t, want %v", content.Records, content.Closed, content.Damaged, content.Unfinished, want)
+	if !reflect.DeepEqual(content.Records, want) || content.Closed || content.Damaged || opened.Size() != int64(len(d.Content(path))) {
+		t.Errorf("the journal has %v, closed %t, damaged %t, want only %v", content.Records, content.Closed, content.Damaged, want)
 	}
 	if _, err := journal.Open(d, "db", content, encryption.Plain{}); err == nil {
 		t.Error("Open accepted a journal that is not closed")
@@ -393,7 +391,7 @@ func TestRepeatedStartSaysWhatIsFlushed(t *testing.T) {
 		}
 	}
 	content := read(t, d, encryption.Plain{})
-	if content.Proven != 2 || len(content.Records) != 2 || content.Damaged || content.Unfinished || !reflect.DeepEqual(*content.Start, start) {
+	if content.Proven != 2 || len(content.Records) != 2 || content.Damaged || !reflect.DeepEqual(*content.Start, start) {
 		t.Errorf("the journal has %+v", content)
 	}
 	expectOpenRefused(content)

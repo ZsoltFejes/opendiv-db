@@ -214,6 +214,10 @@ func TestDeletedCollectionSurvivesSwitchOver(t *testing.T) {
 	main.command(file, 0, "is deleted", "delete-collection", "Fruits")
 	main.command(file, 0, "is not deleted any more", "restore-collection", "Fruits")
 	main.write(database, "Fruits", "pear")
+	// What is written just before a deletion may never be copied. A new comparison proves that this was.
+	copying.stop()
+	copying = other.start("backup")
+	copying.waitFor("up to date for the first time")
 	main.command(file, 0, "is deleted", "delete-collection", "Fruits")
 	serving.stop()
 	serving.waitFor("a connected backup has every change")

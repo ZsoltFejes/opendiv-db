@@ -4,6 +4,7 @@ package simulated
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +24,7 @@ import (
 var (
 	// ErrStopped is the error of every operation after the simulated program was stopped.
 	ErrStopped = errors.New("simulated: the program was stopped")
-	// ErrFailed is the error of operations that fail because of SetFailures.
+	// ErrFailed is the error of operations that fail because of SetFailures or SetReadFailures.
 	ErrFailed = errors.New("simulated: the drive failed")
 )
 
@@ -37,9 +38,9 @@ type Disk struct {
 	program    int
 	operations int
 	// left is the number of operations until the program is stopped, or negative.
-	left           int
-	failures, away float64
-	space          int64
+	left                         int
+	failures, readFailures, away float64
+	space                        int64
 	// meanwhile can be nil.
 	meanwhile func()
 }
@@ -152,12 +153,20 @@ func (d *Disk) Operations() int {
 	return d.operations
 }
 
-// SetFailures sets the share of operations that fail. A failed write leaves a part, and a failed flush of a file forgets what it did
+// SetFailures sets the share of operations that fail, of those that change something. A failed write leaves a part, and a failed flush of a file forgets what it did
 // not write. That of a folder does not.
 func (d *Disk) SetFailures(share float64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	d.failures = share
+}
+
+// SetReadFailures sets the share of operations that fail, of those that open, lock, read or look at something. The error says nothing about the
+// content.
+func (d *Disk) SetReadFailures(share float64) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.readFailures = share
 }
 
 // SetAway sets the share of attempts to open, remove or rename a file that do not find it, although it is there. This is what a program
@@ -359,6 +368,17 @@ func (d *Disk) step() error {
 	return nil
 }
 
+// look is called before each operation that SetReadFailures is about. It returns ErrFailed if the operation must fail.
+func (d *Disk) look() error {
+	if d.left == 0 {
+		return ErrStopped
+	}
+	if d.readFailures > 0 && d.random.Float64() < d.readFailures {
+		return ErrFailed
+	}
+	return nil
+}
+
 func (d *Disk) changeNames(folder *node, change nameChange) {
 	change.apply(folder.names)
 	folder.pendingNames = append(folder.pendingNames, change)
@@ -402,8 +422,8 @@ func (d *Disk) Open(filePath string) (disk.File, error) {
 	defer d.letOthers()
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.left == 0 {
-		return nil, ErrStopped
+	if err := d.look(); err != nil {
+		return nil, err
 	}
 	found, err := d.findFile("open", filePath)
 	if err != nil {
@@ -475,8 +495,8 @@ func (d *Disk) Rename(from, to string) error {
 func (d *Disk) Entries(folderPath string) ([]disk.Entry, error) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.left == 0 {
-		return nil, ErrStopped
+	if err := d.look(); err != nil {
+		return nil, err
 	}
 	folder, err := d.find(folderPath)
 	if err != nil {
@@ -530,8 +550,8 @@ func (d *Disk) Lock(filePath string) (disk.Lock, error) {
 	if err != nil {
 		return nil, err
 	}
-	if d.left == 0 {
-		return nil, ErrStopped
+	if err := d.look(); err != nil {
+		return nil, err
 	}
 	if found.locked {
 		return nil, disk.ErrInUse
@@ -553,8 +573,8 @@ func (l *lock) Close() error {
 func (d *Disk) Free(folderPath string) (int64, error) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.left == 0 {
-		return 0, ErrStopped
+	if err := d.look(); err != nil {
+		return 0, err
 	}
 	if _, err := d.find(folderPath); err != nil {
 		return 0, err
@@ -569,8 +589,8 @@ func (d *Disk) Free(folderPath string) (int64, error) {
 func (d *Disk) InPlace(filePath string, held disk.Lock) (bool, error) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.left == 0 {
-		return false, ErrStopped
+	if err := d.look(); err != nil {
+		return false, err
 	}
 	locked, ok := held.(*lock)
 	if !ok {
@@ -605,7 +625,7 @@ func (f *file) ReadAt(target []byte, offset int64) (int, error) {
 	defer f.disk.letOthers()
 	f.disk.mutex.Lock()
 	defer f.disk.mutex.Unlock()
-	if err := f.usable(); err != nil {
+	if err := cmp.Or(f.usable(), f.disk.look()); err != nil {
 		return 0, err
 	}
 	from, to := f.node.unreadableFrom, f.node.unreadableTo
@@ -696,7 +716,7 @@ func (f *file) Size() (int64, error) {
 	defer f.disk.letOthers()
 	f.disk.mutex.Lock()
 	defer f.disk.mutex.Unlock()
-	return int64(len(f.node.content)), f.usable()
+	return int64(len(f.node.content)), cmp.Or(f.usable(), f.disk.look())
 }
 
 func (f *file) Flush() error {

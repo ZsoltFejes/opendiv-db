@@ -228,6 +228,54 @@ func TestSlowWorkDoesNotDelayFlushes(t *testing.T) {
 	})
 }
 
+// Each volume can take its time, but no other one may wait for it.
+func TestVolumeThatHangsDoesNotDelayFlushes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDisk()
+		observed, goOn := &observedDisk{Disk: d}, make(chan struct{})
+		database := openInside(t, observed, Config{})
+		for _, collection := range []string{"Fruits", "Herbs", "Slow"} {
+			writeInside(t, database, collection, "first", 1)
+		}
+		time.Sleep(10 * time.Second)
+		var running, most atomic.Int64
+		var flushed sync.Map // the names of the collections
+		observed.flushing.set(func(path string) error {
+			if strings.HasPrefix(path, "/db/Slow/") {
+				most.Store(max(most.Load(), running.Add(1)))
+				<-goOn
+				running.Add(-1)
+			}
+			flushed.Store(filepath.Base(filepath.Dir(path)), true)
+			return nil
+		})
+		for number := range 5 {
+			writeInside(t, database, "Slow", fmt.Sprint(number), 1)
+			time.Sleep(10 * time.Second)
+		}
+		for _, collection := range []string{"Fruits", "Herbs"} {
+			writeInside(t, database, collection, "apple", 1)
+		}
+		time.Sleep(flushDelay)
+		synctest.Wait()
+		for _, collection := range []string{"Fruits", "Herbs"} {
+			if _, isFlushed := flushed.Load(collection); !isFlushed {
+				t.Errorf("a second after a write to %s, it is not on the drive", collection)
+			}
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- database.Close() }()
+		time.Sleep(time.Minute)
+		if len(closed) != 0 {
+			t.Error("Close did not wait for the flush")
+		}
+		close(goOn)
+		if err := <-closed; err != nil || most.Load() != 1 {
+			t.Errorf("Close returned %v, and %d flushes of one collection ran at the same time, want 1", err, most.Load())
+		}
+	})
+}
+
 func TestWorkIsTriedAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var attempts atomic.Int64
@@ -431,6 +479,56 @@ func TestCloseWaitsForBackgroundWork(t *testing.T) {
 			t.Errorf("Close waited %v, want 59 seconds", waited)
 		}
 	})
+}
+
+// Each change of the list of the collections needs several flushes, and a main copy can have deleted many collections.
+func TestCloseDuringTakeOver(t *testing.T) {
+	const count = 20
+	for name, isFinal := range map[string]bool{"deleted": false, "removed": true} {
+		observed := &observedDisk{Disk: disk.System{}}
+		replica, err := openReplica(observed, Config{Path: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deletedAt := time.Unix(1000, 0)
+		var deleted, gone []CollectionMark
+		for number := range count {
+			collection := fmt.Sprint("collection ", number)
+			if err := replica.Store(Document{Collection: collection, ID: "apple", Data: []byte("1")}); err != nil {
+				t.Fatal(err)
+			}
+			deleted = append(deleted, CollectionMark{Collection: collection, State: MarkDeleted, DeletedAt: deletedAt})
+			gone = append(gone, CollectionMark{Collection: collection, State: MarkGone, DeletedAt: deletedAt, FinalDeletedAt: deletedAt})
+		}
+		marks := deleted
+		if isFinal {
+			if _, err := replica.TakeOver(deleted); err != nil {
+				t.Fatal(err)
+			}
+			marks = gone
+		}
+		created, closed := 0, make(chan error, 1)
+		observed.creating.set(func(path string) error {
+			if !strings.HasPrefix(filepath.Base(path), ".opendivdb-collections-") {
+				return nil
+			}
+			if created++; created == 1 {
+				go func() { closed <- replica.Close() }()
+				<-replica.database.repository.lifetime.ended
+			}
+			return nil
+		})
+		taken, err := replica.TakeOver(marks)
+		if !errors.Is(err, ErrClosed) || len(taken.Blocked) != 0 {
+			t.Errorf("%s: TakeOver returned %+v, %v, want ErrClosed", name, taken, err)
+		}
+		if err := <-closed; err != nil {
+			t.Errorf("%s: Close returned %v", name, err)
+		}
+		if created != 2 {
+			t.Errorf("%s: there were %d new copies of the list, want the 2 that were begun", name, created)
+		}
+	}
 }
 
 // Reading a large collection takes longer than whoever closes the database can wait.
@@ -646,6 +744,48 @@ func TestWorkerWaitsLongerAfterEachFailure(t *testing.T) {
 		expect("after another failure", true, 0, 1, 3)
 		close(stopped)
 		<-ended
+	})
+}
+
+// Work for a collection that is asked for while there is some is done afterwards, and the others do not wait for either.
+func TestParallelWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mutex sync.Mutex
+		var done []string
+		started := time.Now()
+		note := func(what string) {
+			mutex.Lock()
+			defer mutex.Unlock()
+			done = append(done, fmt.Sprintf("%s %v", what, time.Since(started)))
+		}
+		worker := newWorker(func(collection string) error {
+			note(collection)
+			if collection == "slow" {
+				time.Sleep(10 * time.Second)
+				note("slow ended")
+			}
+			return nil
+		}, time.Second, 0)
+		worker.isParallel = true
+		stopped, ended := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(ended)
+			worker.run(stopped)
+		}()
+		worker.request("slow")
+		time.Sleep(2 * time.Second)
+		for range 3 {
+			worker.request("slow")
+			worker.request("fast")
+			time.Sleep(2 * time.Second)
+		}
+		time.Sleep(4 * time.Second)
+		close(stopped)
+		<-ended
+		want := []string{"slow 1s", "fast 3s", "fast 5s", "fast 7s", "slow ended 11s", "slow 11s", "slow ended 21s"}
+		if !slices.Equal(done, want) {
+			t.Errorf("the worker did %v, want %v", done, want)
+		}
 	})
 }
 
