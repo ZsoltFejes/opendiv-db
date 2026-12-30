@@ -53,6 +53,10 @@ type copies struct {
 	deletions map[deletionTime]bool
 	// missed are the collections that were removed for ever without the backup having heard of the deletion. It must keep what it has.
 	missed map[string]bool
+	// absent has the collections whose folder left the backup at some time, with the place of the folder while it is away, and nothing afterwards.
+	absent map[string]string
+	// backupFolder is the folder of the backup.
+	backupFolder string
 }
 
 type deletionTime struct {
@@ -127,14 +131,26 @@ func (c copies) noteNewCollection(collection string) {
 	}
 }
 
-// check expects everything in the backup that it had before.
+// check expects everything in the backup that it had before. It must miss a collection that is away, and put nothing in its place.
 func (c copies) check(t testing.TB, when string, database *opendivdb.Database, backup *Backup) {
 	t.Helper()
 	c.noteRemovals(t, database)
 	contents, deleted := contentsOf(t, backup.Database()), deletedIn(t, backup.Database())
+	for collection, place := range c.absent {
+		err := backup.Database().Collection(collection).Check()
+		isMissing := errors.Is(err, opendivdb.ErrCollectionMissing) || errors.Is(err, opendivdb.ErrCollectionDeleted)
+		if place != "" && (!isMissing || hasFiles(place)) {
+			t.Errorf("%s, %s is away from the backup, but using it returns %v, and there are files in its place: %t", when, collection, err, hasFiles(place))
+		}
+	}
 	for name := range c.copied {
 		collection, _, _ := strings.Cut(name, "/")
-		if deletion, isDeleted := deleted[collection]; isDeleted && c.deletions[deletionTime{collection, deletion.DeletedAt}] && !deletion.IsMissing {
+		place, wasAway := c.absent[collection]
+		deletion, isDeleted := deleted[collection]
+		// If the folder was away at the deletion, the backup still says that the collection was missing when its files are there again.
+		hasReturned := wasAway && hasFiles(filepath.Join(c.backupFolder, collection))
+		isRestorable := isDeleted && c.deletions[deletionTime{collection, deletion.DeletedAt}] && (!deletion.IsMissing || hasReturned)
+		if place != "" || isRestorable {
 			continue
 		}
 		if content, found := contents[name]; !found || content == "unreadable" {
@@ -147,6 +163,12 @@ func (c copies) check(t testing.TB, when string, database *opendivdb.Database, b
 			c.copied[name] = true
 		}
 	}
+}
+
+// hasFiles reports whether there is anything in a folder, which does not have to exist.
+func hasFiles(folder string) bool {
+	entries, _ := os.ReadDir(folder)
+	return len(entries) > 0
 }
 
 func interruptAtRandom(t *testing.T, random *rand.Rand) {
@@ -181,7 +203,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	isInPlace := func(collection string) bool { return collection != hidden && collection != away }
 	expected := copies{
 		latest: make(map[string]string), copied: make(map[string]bool), deleted: make(map[string]bool), deletions: make(map[deletionTime]bool),
-		missed: make(map[string]bool),
+		missed: make(map[string]bool), absent: make(map[string]string), backupFolder: both.backupFolder,
 	}
 	// change writes, or deletes if there is no value. A collection refuses that until it is opened again if its folder was hidden before the
 	// last write was flushed. Nobody knows then whether the change counts later.
@@ -220,12 +242,41 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 		setLimits()
 		stopServer = both.connection.start(t, both.server)
 	}
+	leftWhileOpen := false // Then a collection cannot be closed properly, and can refuse changes until the backup is opened again.
 	reopenBackup := func(whileClosed func()) {
 		if err := stopBackup(); err != nil {
 			t.Fatal(err)
 		}
+		if err := both.backup.Close(); err != nil && !leftWhileOpen {
+			t.Fatal(err)
+		}
+		leftWhileOpen = false
 		both.whileBackupIsClosed(t, whileClosed)
 		stopBackup = run(t, both.backup)
+	}
+	// moveFolder takes the folder of a collection away from the backup, and leaves an empty one or none, or it brings the folder back.
+	volumes := t.TempDir()
+	// wasKept has the collections that left while the backup kept lost documents in them, and that nobody deleted. The record can end when a
+	// collection was deleted, and a comparison that read a collection before it left can still find that nothing is missing any more.
+	wasKept := make(map[string]bool)
+	moveFolder := func(collection string) {
+		place, volume := filepath.Join(both.backupFolder, collection), filepath.Join(volumes, collection)
+		if expected.absent[collection] != "" {
+			if wasKept[collection] && !slices.Contains(both.backup.replica.Kept(), collection) {
+				t.Errorf("the backup forgot that it keeps documents of %s while that was away", collection)
+			}
+			_ = os.Mkdir(place, 0o755) // It can be there.
+			both.bringVolumeBack(t, place, volume)
+			expected.absent[collection] = ""
+			return
+		}
+		if err := os.Rename(place, volume); err != nil {
+			t.Fatal(err)
+		}
+		if random.IntN(2) == 0 {
+			_ = os.Mkdir(place, 0o755)
+		}
+		expected.absent[collection] = place
 	}
 	damageDataFiles := func(folder string) {
 		if files, err := filepath.Glob(filepath.Join(folder, "*.data")); err != nil {
@@ -241,7 +292,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 
 	for step := range 100 {
 		collection, id := collections[random.IntN(3)], []string{"document ", "Document "}[random.IntN(5)/4]+fmt.Sprint(random.IntN(9))
-		switch action := random.IntN(32); {
+		switch action := random.IntN(35); {
 		case action < 9:
 			if isInPlace(collection) {
 				change(collection, id, fmt.Sprint("step ", step))
@@ -255,7 +306,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 				damage(t, both.mainFolder, collection, id)
 			}
 		case action < 14:
-			if isReadable(both.backup.Database(), collection, id) {
+			if !leftWhileOpen && isReadable(both.backup.Database(), collection, id) {
 				damage(t, both.backupFolder, collection, id)
 				expected.lost(collection + "/" + id)
 			}
@@ -296,7 +347,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 				expected.forAll(collection, expected.forget) // The backup removes them if they are few.
 			case cause == 1 && collection != away:
 				reopenMain(func() { damageDataFiles(folderOf(collection)) })
-			case cause == 2:
+			case cause == 2 && expected.absent[collection] == "":
 				reopenBackup(func() { damageDataFiles(filepath.Join(both.backupFolder, collection)) })
 				expected.forAll(collection, expected.lost)
 			}
@@ -344,6 +395,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 			if deletion, isDeleted := deletedIn(t, both.database)[collection]; isDeleted {
 				expected.deleted[collection] = true
 				expected.deletions[deletionTime{collection, deletion.DeletedAt}] = true
+				delete(wasKept, collection)
 			}
 		case action < 31:
 			for deleted := range deletedIn(t, both.database) {
@@ -363,12 +415,40 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 				}
 				expected.noteMissed(t, both.database, both.backup)
 			}
+			for _, place := range expected.absent {
+				if place != "" { // Without any folder, the backup would take the files for removed, and could have a new collection with the name.
+					_ = os.Mkdir(place, 0o755)
+				}
+			}
 			time.Sleep(gracePeriod + time.Minute) // The end for everything that is deleted.
 			if isAlone {
 				stopServer = both.connection.start(t, both.server)
 			}
 			if isInPlace(collection) {
 				change(collection, id, fmt.Sprint("maybe in a new collection ", step))
+			}
+		case action >= 32:
+			isAway, isRunning := expected.absent[collection] != "", random.IntN(2) == 0
+			if isRunning && !isAway {
+				reopenBackup(func() {}) // Without its folder, a collection is not closed properly, and what is damaged in its journal is needed.
+			}
+			synctest.Wait()
+			_, err := os.Stat(filepath.Join(both.backupFolder, collection))
+			switch {
+			case err != nil && !isAway: // The backup does not have the collection.
+			case isRunning:
+				if !isAway {
+					leftWhileOpen, wasKept[collection] = true, false
+				}
+				moveFolder(collection)
+				time.Sleep(2 * time.Second) // The backup looks for a missing collection once a second.
+			default:
+				if !isAway {
+					_, isDeleted := deletedIn(t, both.database)[collection]
+					_, isDeletedInBackup := deletedIn(t, both.backup.Database())[collection]
+					wasKept[collection] = slices.Contains(both.backup.replica.Kept(), collection) && !isDeleted && !isDeletedInBackup
+				}
+				reopenBackup(func() { moveFolder(collection) })
 			}
 		default:
 			time.Sleep(time.Duration(random.IntN(20*60)) * time.Second)
@@ -389,11 +469,37 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	time.Sleep(25 * time.Minute)
 	synctest.Wait()
 	expected.check(t, "before the main copy is repaired", both.database, both.backup)
-	// If the main copy lost its list, nobody knows what became of a collection, and the backup keeps it as it is. It also reports that it keeps
-	// one if it only knows an earlier deletion than the one that became final.
+	expectReported := func(collection string) {
+		if !slices.ContainsFunc(both.backup.Status().NotCopied, func(notCopied NotCopied) bool {
+			return notCopied.Collection == collection && errors.Is(notCopied.Reason, opendivdb.ErrCollectionMissing)
+		}) {
+			t.Errorf("the status does not say that %s is missing in the backup", collection)
+		}
+	}
+	for collection, place := range expected.absent {
+		if place == "" {
+			continue
+		}
+		if errors.Is(both.backup.Database().Collection(collection).Check(), opendivdb.ErrCollectionMissing) {
+			expectReported(collection)
+		}
+		moveFolder(collection)
+	}
+	if leftWhileOpen {
+		reopenBackup(func() {})
+	}
+	time.Sleep(25 * time.Minute)
+	synctest.Wait()
+	expected.check(t, "when everything is back in the backup", both.database, both.backup)
+	// If the main copy lost its list, nobody knows what became of a collection, and the backup keeps it as it is. If it only knows an earlier
+	// deletion than the one that became final, it reports that it keeps the collection, or it takes the
+	// files for missing, because they were away at that deletion.
 	mayBeKept := func(marks []opendivdb.CollectionMark, collection string) bool {
-		hasMark := slices.ContainsFunc(marks, func(mark opendivdb.CollectionMark) bool { return mark.Collection == collection })
-		return !hasMark || slices.Contains(both.backup.replica.Kept(), collection)
+		index := slices.IndexFunc(marks, func(mark opendivdb.CollectionMark) bool { return mark.Collection == collection })
+		if index < 0 || slices.Contains(both.backup.replica.Kept(), collection) {
+			return true
+		}
+		return marks[index].State == opendivdb.MarkGone && deletedIn(t, both.backup.Database())[collection].IsMissing
 	}
 	both.expectMarks(t, mayBeKept)
 	// A repair makes the main copy forget its list, and then a deleted collection is in use again, also a damaged one.
@@ -404,59 +510,47 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 		}
 		repairCollection(t, both, append(damaged, unopened...)[0], reopenMain)
 	}
-	if _, unopened := damagedCollections(t, both.backup.Database()); len(unopened) > 0 {
-		reopenBackup(func() {
-			for _, collection := range unopened {
-				removeFolder(t, both.backupFolder, collection)
-			}
-		})
-	}
 	time.Sleep(25 * time.Minute) // The end of a pause and two comparisons.
 	synctest.Wait()
 
-	// The backup has everything that the main copy has, and more only where it kept something. There, the owner decides now.
+	// The backup has everything that the main copy has, and more only where it kept something. If it did, or if it misses a collection,
+	// the owner rebuilds the backup now.
+	damaged, unopened := damagedCollections(t, both.backup.Database())
 	kept := both.backup.replica.Kept()
 	main, backup := contentsOf(t, both.database), contentsOf(t, both.backup.Database())
 	for name, content := range main {
-		if backup[name] != content {
+		if collection, _, _ := strings.Cut(name, "/"); backup[name] != content && !slices.Contains(unopened, collection) {
 			t.Errorf("%s is %q in the backup, want %q", name, backup[name], content)
 		}
 	}
 	for name, content := range backup {
-		collection, _ := filepath.Split(name)
-		if _, found := main[name]; !found && content != "unreadable" && !slices.Contains(kept, filepath.Clean(collection)) {
+		collection, _, _ := strings.Cut(name, "/")
+		if _, found := main[name]; !found && content != "unreadable" && !slices.Contains(slices.Concat(kept, unopened), collection) {
 			t.Errorf("the backup still has %s", name)
 		}
 	}
-	damaged, _ := damagedCollections(t, both.backup.Database())
 	for _, collection := range damaged {
 		if !slices.Contains(kept, collection) {
 			t.Errorf("the backup did not repair %s", collection)
 		}
 	}
-	deletedInBackup := deletedIn(t, both.backup.Database())
+	for _, collection := range unopened {
+		err := both.backup.Database().Collection(collection).Check()
+		if !errors.Is(err, opendivdb.ErrCollectionMissing) || hasFiles(filepath.Join(both.backupFolder, collection)) {
+			t.Errorf("the backup cannot open %s, although its files are there or it is not missing: %v", collection, err)
+		}
+		expectReported(collection)
+	}
 	reopenBackup(func() {
-		for _, collection := range kept {
-			if _, isDeleted := deletedInBackup[collection]; isDeleted {
-				// The list of the backup has the earlier deletion, so without its files, the collection would still be kept. The status says that
-				// the backup must start again without its data then.
-				if err := errors.Join(os.RemoveAll(both.backupFolder), os.Mkdir(both.backupFolder, 0o755)); err != nil {
-					t.Fatal(err)
-				}
-				return
-			}
-			removeFolder(t, both.backupFolder, collection)
+		if len(kept)+len(unopened) > 0 {
+			both.backupFolder = t.TempDir()
 		}
 	})
 	synctest.Wait()
 	both.expectEqual(t)
 	both.expectMarks(t, mayBeKept)
-	deleted := deletedIn(t, both.database)
-	for _, collection := range both.backup.replica.Kept() {
-		// The record about a deleted collection ends only with its files, because the collection can be restored until then.
-		if _, isDeleted := deleted[collection]; !isDeleted {
-			t.Errorf("%s is still kept", collection)
-		}
+	if kept := both.backup.replica.Kept(); len(kept) != 0 {
+		t.Errorf("%q are still kept", kept)
 	}
 }
 

@@ -258,7 +258,7 @@ func TestPromotion(t *testing.T) {
 	expectMissingCollection(t, database, "Never copied")
 }
 
-// In a replica, a collection in use without files is like one that never existed. Afterwards, nobody must take it for one that is missing. But if
+// A collection whose folder is gone does not exist after the promotion, so nobody must take it for one that is missing. But if
 // there is something in its place, a volume can be away, and only the owner can know that.
 func TestPromoteWithAbsentCollections(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir()}

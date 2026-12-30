@@ -257,7 +257,7 @@ func (f *follower) settle(part *opendivdb.DamageError) error {
 	case isDamage:
 		f.reportOwnDamage(left)
 	default: // Everything else goes on, also if there is no space for this.
-		f.board.reportNotCopied(aboutRepair(part.Collection), fmt.Errorf("in the backup: a damaged part of the collection could not be repaired: %w", err))
+		f.board.reportNotCopied(aboutRepair(part.Collection), inBackup(fmt.Errorf("a damaged part of the collection could not be repaired: %w", err)))
 	}
 	return nil
 }
@@ -293,7 +293,7 @@ func (f *follower) skipRefusing() (names []string, err error) {
 		return nil, err
 	}
 	for _, refusal := range refusals {
-		f.skip(refusal.Name, fmt.Errorf("in the backup: nothing can be changed until the backup is started again, because flushing failed: %w", refusal.Err))
+		f.skip(refusal.Name, inBackup(fmt.Errorf("nothing can be changed until the backup is started again, because flushing failed: %w", refusal.Err)))
 		names = append(names, refusal.Name)
 	}
 	return names, nil
@@ -331,11 +331,20 @@ func (f *follower) reportUnchanged(name opendivdb.DocumentName, err error) error
 	case errors.Is(err, opendivdb.ErrInvalidName):
 		f.board.reportNotCopied(aboutDocument(name), err)
 	case errors.Is(err, opendivdb.ErrUnavailable):
-		f.skip(name.Collection, fmt.Errorf("in the backup: %w", err))
+		f.skip(name.Collection, inBackup(err))
 	default:
 		return err
 	}
 	return nil
+}
+
+// inBackup says that the backup is the reason why a collection cannot be copied. If the collection is missing there, it adds what only the owner
+// of a backup can do.
+func inBackup(reason error) error {
+	if errors.Is(reason, opendivdb.ErrCollectionMissing) {
+		return fmt.Errorf("in the backup: %w. Collections can only be deleted on the main copy. If there is no folder to bring back, "+rebuildText, reason)
+	}
+	return fmt.Errorf("in the backup: %w", reason)
 }
 
 // skip reports that a collection cannot be copied. A running comparison must not go on with it.

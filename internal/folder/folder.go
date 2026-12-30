@@ -128,9 +128,9 @@ func (f *Folder) ForgetCollections() error {
 }
 
 // ForgetAbsent removes each collection in use from the list for which the folder has nothing with its name, not even an empty folder or a link
-// that leads nowhere. In a replica, such an entry means nothing, but for an ordinary database, the collection would be missing. It returns
-// their names and those of others for which the same is true, in alphabetical order, except for collections that were deleted. It must be
-// called before OpenCollections.
+// that leads nowhere. Otherwise, the collections would be missing in the database that a replica becomes. It returns their names and those
+// of others for which the same is true, in alphabetical order, except for collections that were deleted. It must be called before
+// OpenCollections.
 func (f *Folder) ForgetAbsent(others []string) (absent []string, err error) {
 	list, err := register.Load(placeDisk{Disk: f.disk, checkPlace: f.CheckPlace}, f.path)
 	if err != nil {
@@ -296,8 +296,8 @@ func (f *Folder) NotifyDeletions(changed func(collection string, state register.
 	f.deletionChanged = changed
 }
 
-// SetReplica says that the folder has a copy of another database. Then a collection that is missing is like one that never existed, so
-// that it can be copied again, and no time passes for those that are deleted. SetReplica must be called before OpenCollections.
+// SetReplica says that the folder has a copy of another database. Then no time passes for collections that are deleted, and only those
+// that can be opened are added to the list. SetReplica must be called before OpenCollections.
 func (f *Folder) SetReplica() { f.isReplica = true }
 
 // isOpened reports whether OpenCollections is done.
@@ -356,9 +356,6 @@ func (f *Folder) checkKeyOfDeleted(collections map[string]*collection) error {
 		case errors.Is(err, record.ErrWrongKey):
 			wrong = fmt.Errorf("deleted collection %q: %w", name, err)
 		}
-	}
-	for name, entry := range f.list.Entries() { // In a replica, collections does not have those that are away.
-		isUncertain = isUncertain || entry.State == register.Live && collections[name] == nil
 	}
 	if isUncertain {
 		return nil
@@ -436,8 +433,8 @@ func (f *Folder) find(name string) (*collection, error) {
 // a similar name, and ErrInvalidName if the disk refuses the name.
 //
 // An empty folder is no collection, so the new one is created in it, unless the list says that there was one. That one is missing, for
-// example because its volume is not mounted. In a replica, and for a volume with a collection that this database never had, nothing tells
-// the two cases apart. Then the collection is created below the place of the volume, and cannot be seen while the volume is there.
+// example because its volume is not mounted. For a volume with a collection that this database never had, nothing tells the two cases apart.
+// Then the collection is created below the place of the volume, and cannot be seen while the volume is there.
 //
 // The collection is in the list, and that is on the drive, before anybody can use it.
 func (f *Folder) CreateCollection(name string) (*shelf.Shelf, error) {

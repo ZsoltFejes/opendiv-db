@@ -42,7 +42,7 @@ The list of the collections on the main copy says what happened to each one. Thi
 | On the main copy | In the backup |
 |---|---|
 | The collection is deleted | It is marked as deleted too. Its files stay |
-| It is restored | It is restored, and a comparison fetches what is missing |
+| It is restored | It is restored, and a comparison fetches the documents that are missing. If the backup never had files of the collection, it reports the collection as missing instead |
 | Its files are removed for ever | They are removed too, but only if the backup took over exactly this deletion before, and has not carried it out yet |
 | Its files are removed, and the backup missed the deletion | It keeps its files and reports that in `Status` |
 
@@ -52,12 +52,11 @@ If the backup cannot remove files, for example because a volume is away, it repo
 
 There are limits:
 
-- A backup that did not have a collection when it was deleted only has the mark. Nobody can restore the documents from it.
-- What was written shortly before a deletion may never have been copied, if the backup was behind. Neither `Status` nor `WaitForBackup` reports that. If the collection is restored on the main copy, the backup gets everything.
+- A backup that did not have a collection when it was deleted only has the mark. Nobody can restore the documents from it. If the collection is restored on the main copy, it is missing in the backup, and is only copied after the backup started with an empty folder. That can happen if a backup is new, was away, or gets a fresh copy while the collection is deleted, and with a collection that was empty, so that the backup never got a document of it.
+- What was written shortly before a deletion may never have been copied, if the backup was behind. Neither `Status` nor `WaitForBackup` reports that. If the collection is restored on the main copy, the backup gets everything, unless it never had files of the collection.
 - If the backup missed a whole deletion, and there is a new collection with the name, it takes both for the same one. A comparison then treats the old documents like others that are missing on the main copy.
 - If somebody puts an old list of the collections back in the backup, it does not remove the files of a newer collection. It reports them, and does not copy the collection until its owner decides.
 - A collection without documents is not copied.
-- If a collection of the backup is the mount point of a volume, and the backup starts once without that volume, it copies the collection anew into the empty folder. It then forgets that it kept documents in it because of a loss. When the volume is there again, a comparison can remove these. A link to a folder on the volume does not have this problem.
 
 ## A backup that was away for too long
 
@@ -90,11 +89,13 @@ Everything else is deleted in the backup.
 A collection with a loss is reported in `Status`, and the backup remembers it after a restart. It ends when nothing is missing any more. What the owner has to do depends on what happened, and `Status` says how:
 
 - **The documents were lost.** Bring them back on the main copy, for example from the backup. Then the loss ends by itself.
-- **They were deleted on purpose.** Stop the backup, move the folder of the collection out of it, and start it again. If the whole collection is missing, delete it on the main copy instead.
+- **They were deleted on purpose.** Stop the backup, move its whole folder away, and start it with an empty one. Keep the old folder until you have checked the documents of all collections. If the whole collection is missing, delete it on the main copy instead.
 
-If a part of the collection is damaged in the backup, the folder has to be moved in both cases, because the backup cannot tell whether something is still missing. Move it only when the main copy has everything that is needed, and keep it until you have checked the documents there.
+If a part of the collection is damaged in the backup, the backup needs a fresh copy in both cases, because it cannot tell whether something is still missing. Move its folder away only when the main copy has everything that is needed, and keep it until you have checked the documents there.
 
 If the main copy misses a collection that is in its list, `Status` has an `ErrCollectionMissing` for it. The backup changes nothing in its copy until the collection is there again, or until somebody deletes it on the main copy.
+
+The same rule applies in the backup. If a collection is in its list, and its folder is gone or empty, for example because the volume is away, `Status` has an `opendivdb.ErrCollectionMissing` for it. The backup does not copy the collection into the empty place, because it would forget which documents it kept there because of a loss. When the folder is there again, the next comparison goes on with it. Only if flushing failed because the folder went away, the backup must be started again first. If the folder is lost, the whole backup needs a fresh copy. The old one can have the only copy of documents of other collections, so it should stay until they were checked.
 
 If the main copy has a collection but cannot use it, for example because the key is wrong for it, the backup leaves its own as it is and reports that.
 
@@ -108,7 +109,7 @@ There is a limit. If the main copy silently lost documents, and the backup had t
 
 The damage stays in `Status`, and the next comparison tries again, if anything speaks against that. For example, the main copy cannot read the same part completely, a document of the part could not be copied, more damage appeared meanwhile, or the drive is full.
 
-If the main copy does not have the collection, or the backup keeps documents of it because of a loss, the damaged file can have the only copy of something that the main copy lost too. Then the backup does not repair it, also not when the main copy has the collection again. `Status` says what to do: when the main copy has everything that is needed, stop the backup, move the folder of the collection out of it, and start it again. It then copies the collection anew. Keep the moved folder until you have checked the documents.
+If the main copy does not have the collection, or the backup keeps documents of it because of a loss, the damaged file can have the only copy of something that the main copy lost too. Then the backup does not repair it, also not when the main copy has the collection again. `Status` says what to do: when the main copy has everything that is needed, stop the backup, move its whole folder away, and start it with an empty one. Keep the old folder until you have checked the documents.
 
 **A failed flush in the backup.** If the drive reports an error when it should store something for good, nobody knows what it has. The collection then takes no changes until the backup is started again, and `Status` says so.
 

@@ -354,7 +354,7 @@ func TestDamageStaysWithoutCollectionOnMain(t *testing.T) {
 		if err := stop(); err != nil {
 			t.Fatal(err)
 		}
-		both.whileBackupIsClosed(t, func() { removeFolder(t, both.backupFolder, "Fruits") })
+		both.rebuildBackup(t)
 		run(t, both.backup)
 		synctest.Wait()
 		both.expectEqual(t)
@@ -370,7 +370,7 @@ func (p *pair) expectAdvice(t testing.TB) {
 		return
 	}
 	advice, damage := status.NotCopied[0].Reason, status.NotCopied[1].Reason
-	if !strings.Contains(advice.Error(), whatToDoAboutDamage) || strings.Contains(advice.Error(), opendivdb.ErrUnreadable.Error()) {
+	if !strings.Contains(advice.Error(), howToRebuild) || strings.Contains(advice.Error(), opendivdb.ErrUnreadable.Error()) {
 		t.Errorf("the advice is %q", advice)
 	}
 	if !errors.Is(damage, opendivdb.ErrUnreadable) {
@@ -378,7 +378,7 @@ func (p *pair) expectAdvice(t testing.TB) {
 	}
 }
 
-const whatToDoAboutDamage = "stop the backup, move the folder of the collection out of it, and start it again"
+const howToRebuild = "stop the backup, move its whole folder away, and start it with an empty one. Keep the old folder"
 
 // The backup knows no document of the collection that the main copy lost. When the collection is there again, with only one document, the
 // damaged part still has the only copies of the others.
@@ -722,7 +722,7 @@ func TestKeptCollectionIsNotRepaired(t *testing.T) {
 				if err := stop(); err != nil {
 					t.Fatal(err)
 				}
-				both.whileBackupIsClosed(t, func() { removeFolder(t, both.backupFolder, "Fruits") })
+				both.rebuildBackup(t)
 				run(t, both.backup)
 				synctest.Wait()
 				both.expectEqual(t)

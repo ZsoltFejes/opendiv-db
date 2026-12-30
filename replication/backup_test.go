@@ -65,7 +65,7 @@ func run(t testing.TB, backup *Backup) (stop func() error) {
 }
 
 // contentsOf returns the time and data of each document, by collection and ID, and "unreadable" for those that are. If a part of a
-// collection is damaged, its hashes are in the place of the ID.
+// collection is damaged, its hashes are in the place of the ID. A missing collection has one entry, without an ID.
 func contentsOf(t testing.TB, database *opendivdb.Database) map[string]string {
 	t.Helper()
 	collections, err := database.Collections()
@@ -74,6 +74,10 @@ func contentsOf(t testing.TB, database *opendivdb.Database) map[string]string {
 	}
 	contents := make(map[string]string)
 	for _, collection := range collections {
+		if errors.Is(collection.Err, opendivdb.ErrCollectionMissing) {
+			contents[collection.Name+"/"] = "missing"
+			continue // Files that are still open could be read nevertheless.
+		}
 		for document, err := range database.Collection(collection.Name).All() {
 			damage, isDamage := errors.AsType[*opendivdb.DamageError](err)
 			switch {
@@ -724,7 +728,7 @@ func TestRenamedCollection(t *testing.T) {
 		if err := stop(); err != nil {
 			t.Fatal(err)
 		}
-		both.whileBackupIsClosed(t, func() { removeFolder(t, both.backupFolder, "Fruits") })
+		both.rebuildBackup(t)
 		run(t, both.backup)
 		synctest.Wait()
 		both.expectEqual(t)

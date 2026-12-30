@@ -216,11 +216,9 @@ func (f *Folder) SettleList() error {
 	return f.list.Settle()
 }
 
-// expects reports whether there must be a collection with this name, because it is in the list and nobody deleted it. The owner of a replica
-// moves folders away so that they are copied again, so nothing is expected there.
-func (f *Folder) expects(name string) bool {
-	return !f.isReplica && f.list.Entry(name).State == register.Live
-}
+// expects reports whether there must be a collection with this name, because it is in the list and nobody deleted it. That is the same
+// in a replica: copying the collection again would hide that something is missing, and maybe fill the place of a volume that is away.
+func (f *Folder) expects(name string) bool { return f.list.Entry(name).State == register.Live }
 
 func (f *Folder) notifyChange(name string) {
 	if f.changed != nil {
