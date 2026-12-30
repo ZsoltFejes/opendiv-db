@@ -58,6 +58,14 @@ func missingError(name string) error {
 	return fmt.Errorf("%w: there is no collection %q", shelf.ErrNotFound, name)
 }
 
+// unavailableError is what everybody gets who uses a collection that cannot be opened.
+func unavailableError(name string, reason error) error {
+	if !errors.Is(reason, shelf.ErrUnavailable) {
+		reason = fmt.Errorf("%w: %w", shelf.ErrUnavailable, reason)
+	}
+	return fmt.Errorf("collection %q: %w", name, reason)
+}
+
 func closedError(name string) error { return fmt.Errorf("collection %q: %w", name, shelf.ErrClosed) }
 
 // setDeleted reports whether the list says that the collection is deleted, and lets everybody know if it is. It is called before anybody can
@@ -160,7 +168,7 @@ func (c *collection) refuseName() {
 		return
 	}
 	reason := errors.Join(CheckCollection(c.name), err)
-	c.latest.Store(&attempt{err: fmt.Errorf("collection %q: %w: %w", c.name, shelf.ErrUnavailable, reason), found: found})
+	c.latest.Store(&attempt{err: unavailableError(c.name, reason), found: found})
 }
 
 // create opens the collection whatever its folder has, unless the files belong to somebody else. It calls makeFolder before, while nobody
@@ -197,10 +205,7 @@ func (c *collection) open(least content) *attempt {
 	case errors.Is(err, shelf.ErrNotFound):
 		result.err = missingError(c.name)
 	case err != nil:
-		if !errors.Is(err, shelf.ErrUnavailable) {
-			err = fmt.Errorf("%w: %w", shelf.ErrUnavailable, err)
-		}
-		result.err = fmt.Errorf("collection %q: %w", c.name, err)
+		result.err = unavailableError(c.name, err)
 	}
 	result.endedAt = time.Now()
 	isUsable := result.shelf != nil && c.folder.isOpened()

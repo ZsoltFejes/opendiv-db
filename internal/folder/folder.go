@@ -203,7 +203,7 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 		}
 		one := newCollection(f, name, settings)
 		if f.expects(name) {
-			one.latest.Store(&attempt{err: fmt.Errorf("collection %q: %w: %w", name, shelf.ErrUnavailable, ErrMissing)})
+			one.latest.Store(&attempt{err: unavailableError(name, ErrMissing)})
 		} else if !one.setDeleted() {
 			continue
 		}

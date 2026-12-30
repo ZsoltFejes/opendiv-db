@@ -6,6 +6,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -34,6 +35,8 @@ var (
 	// ErrCollectionMissing reports that a collection was there earlier, that nobody deleted it, and that it is not there now, for example
 	// because its volume is not mounted. The error is also ErrUnavailable.
 	ErrCollectionMissing = folder.ErrMissing
+	// ErrListReadable reports that RebuildList changed nothing, because the list of the collections can be read.
+	ErrListReadable = register.ErrReadable
 	// ErrReadOnly reports an attempt to change a document of a replica, or to delete or restore one of its collections.
 	ErrReadOnly = errors.New("database is read-only")
 	// ErrUnavailable reports a collection that cannot be used, for example because its folder is a link that leads nowhere, or that cannot

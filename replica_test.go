@@ -298,7 +298,8 @@ func TestIdentityFileOfNewerVersion(t *testing.T) {
 	_, openErr := opendivdb.Open(config)
 	_, replicaErr := opendivdb.OpenReplica(config)
 	_, promoteErr := opendivdb.Promote(config.Path)
-	for name, err := range map[string]error{"Open": openErr, "OpenReplica": replicaErr, "Promote": promoteErr} {
+	_, rebuildErr := opendivdb.RebuildList(config)
+	for name, err := range map[string]error{"Open": openErr, "OpenReplica": replicaErr, "Promote": promoteErr, "RebuildList": rebuildErr} {
 		if !errors.Is(err, opendivdb.ErrIdentity) {
 			t.Errorf("%s returned %v, want ErrIdentity", name, err)
 		}

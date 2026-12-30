@@ -77,6 +77,7 @@ The rest of this page is about the package. What it says about documents, filter
 | `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
 | `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, delete the collection. It is also an `ErrUnavailable` |
 | `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read. After an error of the drive, it can still be read, but takes changes only after the database was opened again |
+| `ErrListReadable` | There is nothing to rebuild, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
 | `ErrUnreadable`, `ErrWrongKey` | Something is damaged. The key is not that of the database |
 | `ErrInUse`, `ErrClosed`, `ErrSubscriptionClosed` | Another `Database` uses the folder. `Close` was called. The subscription is over |
 | `ErrReplica`, `ErrNotReplica`, `ErrReadOnly`, `ErrIdentity`, `ErrOutdated` | See [Live backup](#live-backup) |
@@ -224,6 +225,29 @@ database, err := opendivdb.Open(config)
 IDs, times and content are encrypted with AES-256-GCM. Create the key with `openssl rand -hex 32` and do not invent one, because whoever has the files can try out guesses. **Without the key and the salt, nobody can read the documents any more**, so keep a copy of both in another place. Names of collections are not encrypted, because they are names of folders.
 
 `Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`. A collection whose folder has the files of another one is `ErrUnavailable`. Without encryption, that is not noticed. What is never noticed is an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. The key of an existing database cannot be changed. [encryption.md](docs/encryption.md) has the details.
+
+## Rebuilding the list of the collections
+
+A database keeps a list of its collections in the files `.opendivdb-collections-1` and `.opendivdb-collections-2`. If one is damaged, the other one repairs it. If both are damaged, `Open` returns an error, and `RebuildList` writes the list again from the folders that are there:
+
+```go
+rebuilt, err := opendivdb.RebuildList(config) // the same config as for Open
+if err != nil {
+	return err
+}
+fmt.Println(rebuilt.Collections) // the names in the new list
+for _, folder := range rebuilt.LeftOut {
+	fmt.Println(folder.Name, folder.Err)
+}
+```
+
+- Before that, stop the program that uses the database, and put everything in its place, for example mount all volumes. If the database has a live backup, stop that too.
+- Compare the names with what you expect. A collection whose folder is missing or empty, for example because its volume is not mounted, is not in the list, and nothing reports it any more. If its folder is lost, it has to come from a backup. Collections that were deleted are in use again if their files are still there.
+- `LeftOut` has the folders that are not in the list although they have files of a collection or cannot be read, with the reason. Either the files belong to a collection with another name or key, or the folder cannot be read and its name begins with a dot or ends in `.tmp`, like those of operating systems and other programs. Every other folder that cannot be read is an error, and no list is written.
+- Give a renamed folder its old name back, and move the folder of another database away. Do that before you open the database, because `Open` takes such folders into the list, and reports them as missing if you move them later.
+- If your own collections are in `LeftOut` with `ErrWrongKey`, the key or the salt was the wrong one. `RebuildList` never replaces a list that can be read, but returns `ErrListReadable`. So move both files away before you try again.
+- Without encryption, nobody can tell a copied or renamed folder from the original, so it is in the list.
+- Start the live backup again only when no collection is missing on the main copy. Otherwise, it can remove documents that only it still has.
 
 ## Live backup
 

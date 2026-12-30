@@ -77,19 +77,7 @@ type access struct {
 var asMainCopy = access{check: isUsable}
 
 func openDatabase(d disk.Disk, config Config, wanted access) (*Database, error) {
-	if err := config.validate(); err != nil {
-		return nil, err
-	}
-	keysFor, err := newKeys(config)
-	if err != nil {
-		return nil, err
-	}
-	// A relative path would lead to another folder after the program changes its working directory.
-	path, err := filepath.Abs(config.Path)
-	if err != nil {
-		return nil, fmt.Errorf("finding database folder: %w", err)
-	}
-	locked, err := lockFolder(d, path, wanted.check)
+	locked, path, keysFor, err := lockDatabase(d, config, wanted.check)
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +91,26 @@ func openDatabase(d disk.Disk, config Config, wanted access) (*Database, error) 
 		return nil, errors.Join(err, locked.Close())
 	}
 	return &Database{path: path, repository: documents}, nil
+}
+
+// lockDatabase locks the folder of a database with lockFolder. It also returns the absolute path of the folder, and the keys of each collection.
+func lockDatabase(d disk.Disk, config Config, check func(path string) error) (
+	locked *folder.Folder, path string, keysFor func(collection string) record.Keys, err error,
+) {
+	if err := config.validate(); err != nil {
+		return nil, "", nil, err
+	}
+	if keysFor, err = newKeys(config); err != nil {
+		return nil, "", nil, err
+	}
+	// A relative path would lead to another folder after the program changes its working directory.
+	if path, err = filepath.Abs(config.Path); err != nil {
+		return nil, "", nil, fmt.Errorf("finding database folder: %w", err)
+	}
+	if locked, err = lockFolder(d, path, check); err != nil {
+		return nil, "", nil, err
+	}
+	return locked, path, keysFor, nil
 }
 
 // lockFolder calls check before it locks the folder, so that nothing changes in a folder that must not be used, and again with the lock,
