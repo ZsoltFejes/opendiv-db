@@ -113,10 +113,11 @@ Each file begins with 88 bytes:
 | 48–63 | ID of the collection |
 | 64 | `1` if the file is encrypted, otherwise `0` |
 | 65–67 | Zero |
-| 68–83 | A value that shows whether the key is right. Zero if the file is not encrypted |
+| 68–75 | A value that shows whether the key is right. Zero if the file is not encrypted |
+| 76–83 | A value that shows whether the name of the collection is right. Zero if the file is not encrypted |
 | 84–87 | Checksum of bytes 0–83 |
 
-The ID of the collection is random and the same in all its files. So a file that somebody moved here from another collection is noticed and not read. The collection does not open until that file is gone, and the error names the files of each collection. A copy of a whole folder has the same ID.
+The ID of the collection is random and the same in all its files. So a file that somebody moved here from another collection under the same name is noticed and not read. The collection does not open until that file is gone, and the error names the files of each collection. With another number in its name, it counts as a damaged file of this collection, and a journal is removed then. So never move single files. A copy of a whole folder has the same ID. If the files are encrypted, their key depends on the name of the collection too, so such a copy can be read only under the same name.
 
 In a data file, the first record follows at 88. The salt is also in the list of data files, so the file can be read if its header is damaged.
 
@@ -236,7 +237,7 @@ The library refuses names that it does not know, because they come from a newer 
 | `Documents` | How many documents it had when it was deleted. It is missing if nobody knows |
 | `IsAbsent` | `true` if there were no files when it was deleted |
 
-The list is not encrypted, and neither are the names of the folders.
+The list is not encrypted, and the key does not protect it from being changed. The names of the folders are not encrypted either.
 
 ### The identity file
 

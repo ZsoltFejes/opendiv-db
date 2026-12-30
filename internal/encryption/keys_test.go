@@ -73,16 +73,51 @@ func TestKeysStayTheSame(t *testing.T) {
 	for place := range fileSalt {
 		fileSalt[place] = byte(place)
 	}
-	cipher, check := forFile(t, testKey, "salt", fileSalt)
-	if got := hex.EncodeToString(check[:]); got != "e7584ea42357e393bea61e69383c8904" {
+	keys, err := encryption.NewKeys(testKey, "salt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cipher, check, err := keys.ForCollection("Fruits").ForFile(fileSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(check[:]); got != "e7584ea42357e393c9bda0a151d1a8f7" {
 		t.Errorf("the check of the key is %s", got)
 	}
-	fileKey, err := hex.DecodeString("b9ede4923ffcd32907533359e1bfef51be70ab9fff41e8246d283fbe90c8fb38")
+	fileKey, err := hex.DecodeString("25f333fab0088f80e297b2b404d2d9fa32755fbc79a5c1a535366adc56c78170")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if plain := openWith(t, fileKey, cipher.Seal(nil, []byte("content"), []byte("place")), []byte("place")); string(plain) != "content" {
 		t.Errorf("the content was %q", plain)
+	}
+}
+
+func TestKeysOfCollections(t *testing.T) {
+	keys, err := encryption.NewKeys(testKey, "salt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, place := []byte("content"), []byte("place")
+	admins, adminsCheck, err := keys.ForCollection("admins").ForFile([]byte("context"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed := admins.Seal(nil, plain, place)
+	for name, isSame := range map[string]bool{"admins": true, "guests": false, "Admins": false, "admin": false, "": false} {
+		cipher, check, err := keys.ForCollection(name).ForFile([]byte("context"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if [8]byte(check[:8]) != [8]byte(adminsCheck[:8]) {
+			t.Errorf("the checks of admins and %q are %x and %x, but the key of the database is the same", name, adminsCheck, check)
+		}
+		if ([8]byte(check[8:]) == [8]byte(adminsCheck[8:])) != isSame {
+			t.Errorf("the checks of admins and %q are %x and %x", name, adminsCheck, check)
+		}
+		if opened, err := cipher.Open(sealed, place); (err == nil) != isSame || isSame && !bytes.Equal(opened, plain) {
+			t.Errorf("with the key of %q, Open returned %q, %v", name, opened, err)
+		}
 	}
 }
 

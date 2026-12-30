@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/names"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
@@ -107,6 +108,9 @@ func (c *collection) isUnopened() bool {
 	isUnusable := latest.found == foreign || CheckCollection(c.name) != nil
 	return latest.shelf == nil && latest.deletion == nil && !isMissing && !isUnusable && !c.belongsToOthers()
 }
+
+// provesKey reports whether the key of the database is right. It is, although the collection cannot be used, if only its name is wrong.
+func (a *attempt) provesKey() bool { return a.shelf != nil || errors.Is(a.err, shelf.ErrOtherName) }
 
 // isRecent reports whether it is too early to try again.
 func (a *attempt) isRecent() bool {
@@ -271,6 +275,9 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 		}
 	}
 	opened, err := shelf.Open(guardedDisk{Disk: f.disk, path: path, seen: found, checkPlace: f.CheckPlace}, path, c.settings(c.name))
+	if errors.Is(err, shelf.ErrOtherName) {
+		return nil, c.describeOwner(path, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -291,6 +298,25 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 		return nil, errors.Join(err, opened.Close())
 	}
 	return opened, nil
+}
+
+// describeOwner adds to shelf.ErrOtherName which collection in the list has the files of this folder, if there is one.
+func (c *collection) describeOwner(path string, err error) error {
+	id, idErr := shelf.IDOf(c.folder.disk, path)
+	if idErr != nil {
+		return err
+	}
+	for other, entry := range c.folder.list.Entries() {
+		// Another folder with this ID can have been renamed too, so only the key shows whose files they are.
+		if entry.ID != id || shelf.CheckKey(c.folder.disk, path, id, c.settings(other).Keys) != nil {
+			continue
+		}
+		if names.Key(other) == names.Key(c.name) {
+			return fmt.Errorf("%w. They belong to %q, which differs only in letter case or in how the letters are built", err, other)
+		}
+		return fmt.Errorf("%w. They belong to %q", err, other)
+	}
+	return err
 }
 
 // withoutPanic returns a panic as an error, because it would end the whole program in a goroutine of this package.

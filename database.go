@@ -80,7 +80,7 @@ func openDatabase(d disk.Disk, config Config, wanted access) (*Database, error) 
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
-	keys, err := newKeys(config)
+	keysFor, err := newKeys(config)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +98,7 @@ func openDatabase(d disk.Disk, config Config, wanted access) (*Database, error) 
 			return nil, errors.Join(err, locked.Close())
 		}
 	}
-	documents, err := newRepository(locked, keys, config, wanted.isReadOnly)
+	documents, err := newRepository(locked, keysFor, config, wanted.isReadOnly)
 	if err != nil {
 		return nil, errors.Join(err, locked.Close())
 	}
@@ -121,11 +121,16 @@ func lockFolder(d disk.Disk, path string, check func(path string) error) (*folde
 	return locked, nil
 }
 
-func newKeys(config Config) (record.Keys, error) {
+// newKeys returns a function with the keys of each collection.
+func newKeys(config Config) (keysFor func(collection string) record.Keys, err error) {
 	if config.EncryptionKey == "" {
-		return encryption.Plain{}, nil
+		return func(string) record.Keys { return encryption.Plain{} }, nil
 	}
-	return encryption.NewKeys(config.EncryptionKey, config.Salt)
+	keys, err := encryption.NewKeys(config.EncryptionKey, config.Salt)
+	if err != nil {
+		return nil, err
+	}
+	return func(collection string) record.Keys { return keys.ForCollection(collection) }, nil
 }
 
 // Close ends every call of Subscription.Next and Changes.Next, waits for all other calls, brings every write to the drive and lets others use

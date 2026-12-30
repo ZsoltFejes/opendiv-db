@@ -242,7 +242,7 @@ func (s *Shelf) removeObsolete() error {
 	for s.earlier == 0 && len(s.obsolete) > 0 {
 		number := s.obsolete[0]
 		header, err := datafile.ReadHeader(s.disk, s.folder, number, s.settings.Keys)
-		if err == nil && header.Collection == s.id {
+		if err == nil && s.isOwn(header) {
 			err = s.removeFiles(datafile.Name, []uint64{number})
 		} else {
 			err = s.setAside(number)

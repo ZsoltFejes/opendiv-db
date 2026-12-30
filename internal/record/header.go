@@ -2,6 +2,7 @@
 package record
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -24,6 +25,7 @@ const (
 	collectionPlace  = 48
 	encryptedPlace   = 64
 	keyCheckPlace    = 68
+	nameCheckPlace   = 76
 	headerCheckPlace = 84
 )
 
@@ -53,8 +55,8 @@ type Cipher interface {
 
 // Keys has the encryption of all files of a database.
 type Keys interface {
-	// ForFile returns the cipher of a file, and a value by which its key can be recognised. Context has the salt of the file and the ID of
-	// its collection.
+	// ForFile returns the cipher of a file, and a value whose first half shows whether the key of the database is right, and whose second
+	// half shows whether the name of the collection is. Context has the salt of the file and the ID of its collection.
 	ForFile(context []byte) (cipher Cipher, check [16]byte, err error)
 }
 
@@ -86,6 +88,8 @@ type Header struct {
 	// Salt is random and makes the encryption key of each file another one.
 	Salt       [32]byte
 	Collection CollectionID
+	// HasOtherName says that the file was written for a collection with another name, so its records cannot be read. Only DecodeHeader sets it.
+	HasOtherName bool
 }
 
 // NewHeader returns the header of a new file.
@@ -147,7 +151,7 @@ func checkHeader(content []byte) error {
 }
 
 // DecodeHeader reads the header at the beginning of content. It returns ErrDamaged, ErrNewerVersion or ErrWrongKey if the file
-// cannot be used.
+// cannot be used. The header of a file of another collection is no error, so that the caller can say whose it is.
 func DecodeHeader(content []byte, keys Keys) (Header, error) {
 	if err := checkHeader(content); err != nil {
 		return Header{}, err
@@ -159,8 +163,9 @@ func DecodeHeader(content []byte, keys Keys) (Header, error) {
 	if err != nil {
 		return Header{}, fmt.Errorf("reading header of file %d: %w", header.Number, err)
 	}
-	if isEncrypted := content[encryptedPlace] == 1; isEncrypted != (cipher.Overhead() > 0) || check != [16]byte(content[keyCheckPlace:]) {
+	if isEncrypted := content[encryptedPlace] == 1; isEncrypted != (cipher.Overhead() > 0) || !bytes.Equal(check[:8], content[keyCheckPlace:nameCheckPlace]) {
 		return Header{}, ErrWrongKey
 	}
+	header.HasOtherName = !bytes.Equal(check[8:], content[nameCheckPlace:headerCheckPlace])
 	return header, nil
 }

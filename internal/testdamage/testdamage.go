@@ -14,6 +14,7 @@ import (
 
 // Collection is the folder of a collection, and what its files are encrypted with.
 type Collection struct {
+	// Folder must end with the name of the collection, because that is a part of the key.
 	Folder string
 	// EncryptionKey is empty if nothing is encrypted.
 	EncryptionKey, Salt string
@@ -69,7 +70,7 @@ func (c Collection) keys(t testing.TB) record.Keys {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return keys
+	return keys.ForCollection(filepath.Base(c.Folder))
 }
 
 func (c Collection) files(t testing.TB, suffix string) []string {

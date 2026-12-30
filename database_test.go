@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -180,6 +181,146 @@ func TestOpenAcceptsDamagedDocument(t *testing.T) {
 	if _, err := fruits.Document("apple"); !errors.Is(err, opendivdb.ErrUnreadable) {
 		t.Errorf("Document returned %v, want ErrUnreadable", err)
 	}
+}
+
+// expectForeignFiles expects that a collection cannot be used, because its folder has the files of another one.
+func expectForeignFiles(t testing.TB, database *opendivdb.Database, collection, owner string) {
+	t.Helper()
+	_, err := database.Collection(collection).Document("1")
+	if !errors.Is(err, opendivdb.ErrUnavailable) || errors.Is(err, opendivdb.ErrWrongKey) || !strings.Contains(err.Error(), strconv.Quote(owner)) {
+		t.Errorf("Document of %s returned %v, want ErrUnavailable with the name of %s", collection, err, owner)
+	}
+}
+
+func TestSwappedCollections(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey, Salt: testSalt}
+	admins, guests, away := filepath.Join(config.Path, "admins"), filepath.Join(config.Path, "guests"), filepath.Join(t.TempDir(), "away")
+	swapFolders := func() {
+		rename(t, admins, away)
+		rename(t, guests, admins)
+		rename(t, away, guests)
+	}
+	database := open(t, config)
+	write(t, database.Collection("admins"), "1", "an admin")
+	write(t, database.Collection("guests"), "1", "a guest")
+	closeNow(t, database)
+
+	swapFolders()
+	database = open(t, config)
+	expectForeignFiles(t, database, "admins", "guests")
+	expectForeignFiles(t, database, "guests", "admins")
+	closeNow(t, database)
+
+	swapFolders()
+	database = open(t, config)
+	for collection, want := range map[string]string{"admins": `"an admin"`, "guests": `"a guest"`} {
+		if document := read(t, database.Collection(collection), "1"); string(document.Data) != want {
+			t.Errorf("%s has %s, want %s", collection, document.Data, want)
+		}
+	}
+	// A deleted collection is one of the others too.
+	deleteCollection(t, database, "guests")
+	closeNow(t, database)
+	swapFolders()
+	expectForeignFiles(t, open(t, config), "admins", "guests")
+}
+
+// The key is right, so the others can be used, also if there is one whose files really have another key.
+func TestSwappedCollectionsNextToAnotherKey(t *testing.T) {
+	other := opendivdb.Config{Path: t.TempDir(), EncryptionKey: otherKey}
+	create(t, other)
+	for name, suffix := range map[string]string{"folders": "", "journals": "*.journal", "data files": "*.data"} {
+		config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
+		database := open(t, config)
+		write(t, database.Collection("admins"), "1", 1)
+		write(t, database.Collection("guests"), "1", 1)
+		closeNow(t, database)
+		admins, err := filepath.Glob(filepath.Join(config.Path, "admins", suffix))
+		if err != nil || len(admins) != 1 {
+			t.Fatalf("%s: there are %v, %v", name, admins, err)
+		}
+		guests, away := strings.Replace(admins[0], "admins", "guests", 1), filepath.Join(t.TempDir(), "away")
+		rename(t, admins[0], away)
+		rename(t, guests, admins[0])
+		rename(t, away, guests)
+		if suffix == "" {
+			copyFruits(t, other.Path, config.Path)
+		}
+		database = open(t, config)
+		for _, collection := range []string{"admins", "guests"} {
+			if err := database.Collection(collection).Check(); !errors.Is(err, opendivdb.ErrUnavailable) || errors.Is(err, opendivdb.ErrWrongKey) {
+				t.Errorf("with exchanged %s, Check of %s returned %v, want ErrUnavailable", name, collection, err)
+			}
+		}
+		write(t, database.Collection("Herbs"), "1", 1)
+	}
+}
+
+func TestRenamedFolderOfCollection(t *testing.T) {
+	for _, renamed := range []string{"Obst", "fruits"} {
+		config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
+		create(t, config)
+		away := filepath.Join(t.TempDir(), "away")
+		rename(t, filepath.Join(config.Path, "Fruits"), away)
+		rename(t, away, filepath.Join(config.Path, renamed))
+		database := open(t, config)
+		expectForeignFiles(t, database, renamed, "Fruits")
+		if err := database.Collection(renamed).Check(); strings.Contains(err.Error(), "differs only") != (renamed == "fruits") {
+			t.Errorf("Check of %s returned %v", renamed, err)
+		}
+		closeNow(t, database)
+		rename(t, filepath.Join(config.Path, renamed), filepath.Join(config.Path, "Kiwi"))
+		for range 8 { // The list has two names with this ID, in a random order.
+			database = open(t, config)
+			expectForeignFiles(t, database, "Kiwi", "Fruits")
+			closeNow(t, database)
+		}
+		// Deleting all of them must not make the key look wrong.
+		database = open(t, config)
+		for _, name := range []string{"Fruits", "Kiwi", renamed} {
+			deleteCollection(t, database, name)
+		}
+		expectDeletedCollections(t, openAgain(t, database, config), "Fruits", "Kiwi", renamed)
+	}
+}
+
+// Without the list, nobody knows the name that the folder had.
+func TestRenamedFolderWithoutList(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
+	replica := openReplica(t, config)
+	store(t, replica, newDocument("Fruits", "apple", "1"))
+	closeNow(t, replica)
+	rename(t, filepath.Join(config.Path, "Fruits"), filepath.Join(config.Path, "Obst"))
+	replica = openReplica(t, config)
+	expectForeignFiles(t, replica.Database(), "Obst", "Obst")
+	promote(t, replica, config.Path)
+	for _, list := range []string{".opendivdb-collections-1", ".opendivdb-collections-2"} {
+		if err := os.Remove(filepath.Join(config.Path, list)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	database := open(t, config)
+	expectForeignFiles(t, database, "Obst", "Obst")
+	closeNow(t, database)
+	config.EncryptionKey = otherKey
+	if _, err := opendivdb.Open(config); !errors.Is(err, opendivdb.ErrWrongKey) {
+		t.Errorf("with another key, Open returned %v, want ErrWrongKey", err)
+	}
+}
+
+// The main copy and its backup have the same key and the same names.
+func TestCollectionFromBackupFolder(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey, Salt: testSalt}
+	create(t, config)
+	backup := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey, Salt: testSalt}
+	replica := openReplica(t, backup)
+	store(t, replica, newDocument("Fruits", "pear", "2"))
+	closeNow(t, replica)
+	if err := os.RemoveAll(filepath.Join(config.Path, "Fruits")); err != nil {
+		t.Fatal(err)
+	}
+	copyFruits(t, backup.Path, config.Path)
+	read(t, open(t, config).Collection("Fruits"), "pear")
 }
 
 func TestOpenIgnoresMissingPermissions(t *testing.T) {
