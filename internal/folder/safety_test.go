@@ -577,9 +577,16 @@ func TestReadingInReplacedFolderOfTheDatabase(t *testing.T) {
 
 // Neither a list of another folder nor a list that cannot be read says that a collection is gone.
 func TestNobodyKnowsWhetherAFolderIsGone(t *testing.T) {
+	isExchanged := false
 	for name, interrupt := range map[string]func(path string) error{
-		"another folder": func(path string) error { return errors.Join(os.Rename(path, path+" moved"), os.Mkdir(path, 0o755)) },
-		"no list":        func(string) error { return errors.New("only for this test") },
+		"another folder": func(path string) error {
+			if isExchanged {
+				return nil
+			}
+			isExchanged = true
+			return errors.Join(os.Rename(path, path+" moved"), os.Mkdir(path, 0o755))
+		},
+		"no list": func(string) error { return errors.New("only for this test") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

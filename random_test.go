@@ -152,14 +152,15 @@ func writeUntilKilled(t *testing.T, folder string, flushes bool) {
 			for round := int64(0); ; round++ {
 				id, isDeletion := operationOf(writer, round)
 				number := started + round
+				var err error
 				if isDeletion {
 					err = database.Collection("Numbers").Delete(id)
 				} else {
 					_, err = database.Collection("Numbers").Write(id, writtenNumber{Number: number, Text: strings.Repeat("x", 1000)})
 				}
-				if err != nil {
-					t.Errorf("writing: %v", err)
-					return
+				if err != nil { // The other goroutines would go on until the program is killed, and nobody would hear of it.
+					fmt.Printf("writing: %v\n", err)
+					os.Exit(1)
 				}
 				fmt.Printf("confirmed %d %d %d\n", writer, round, number)
 			}
