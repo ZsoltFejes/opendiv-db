@@ -201,9 +201,9 @@ func TestKilledWriter(t *testing.T) {
 		}
 		lines := bufio.NewReader(output)
 		var next [killedWriters]int64 // the round of each goroutine that may have been done without being printed
-		// It is killed after a random number of operations and a random time after them. A quick computer does thousands in this time, so journals
-		// and data files are replaced too. A busy one may do none.
-		confirmed, enough := 0, 1+rand.IntN(80)
+		// It is killed a random time after each goroutine has done a random number of operations, so one that hangs before that is noticed. A
+		// quick computer does thousands in this time, so journals and data files are replaced too. A busy one may do none.
+		isKilledSoon, enough := false, 1+rand.Int64N(20)
 		killing := time.AfterFunc(time.Minute, func() { _ = writer.Process.Kill() })
 		for {
 			line, err := lines.ReadString('\n')
@@ -223,14 +223,15 @@ func TestKilledWriter(t *testing.T) {
 			if isDeletion {
 				deletions++
 			}
-			if confirmed++; confirmed == enough {
+			if !isKilledSoon && slices.Min(next[:]) >= enough {
+				isKilledSoon = true
 				killing.Reset(time.Duration(rand.IntN(100)) * time.Millisecond)
 			}
 		}
 		killing.Stop()
 		err = writer.Wait()
-		if status, isKnown := writer.ProcessState.Sys().(syscall.WaitStatus); !isKnown || status.Signal() != syscall.SIGKILL || confirmed < enough {
-			t.Fatalf("round %d: the writer ended after %d of %d operations with %v, want that it is killed later", round, confirmed, enough, err)
+		if status, isKnown := writer.ProcessState.Sys().(syscall.WaitStatus); !isKnown || status.Signal() != syscall.SIGKILL || !isKilledSoon {
+			t.Fatalf("round %d: the writer ended with %v after %v operations of its goroutines, want that it is killed after %d of each", round, err, next, enough)
 		}
 
 		isDeletionOpen := map[string]bool{} // what the operations do that may have been done, by the ID of their document
