@@ -2,6 +2,7 @@ package opendivdb_test
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,7 +13,6 @@ import (
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 )
 
@@ -236,14 +236,15 @@ func TestPromotion(t *testing.T) {
 	if !slices.Equal(promotion.Deleted, wantDeleted) {
 		t.Errorf("the deleted collections are %+v, want %+v", promotion.Deleted, wantDeleted)
 	}
-	if want := []string{"Missing"}; !slices.Equal(promotion.Missing, want) {
+	// The replica never had the second one, and the owner must know that the main copy missed it.
+	if want := []string{"Missing", "Missing and never copied"}; !slices.Equal(promotion.Missing, want) {
 		t.Errorf("the missing collections are %q, want %q", promotion.Missing, want)
 	}
 	if want := []string{"Kept"}; !slices.Equal(promotion.Kept, want) {
 		t.Errorf("the kept collections are %q, want %q", promotion.Kept, want)
 	}
-	if want := []string{"Missing and never copied"}; !slices.Equal(promotion.NotHere, want) {
-		t.Errorf("the collections %q are not here, want %q", promotion.NotHere, want)
+	if len(promotion.NotHere) != 0 {
+		t.Errorf("the collections %q are not here, want none", promotion.NotHere)
 	}
 	config.KeepDeleted = 40 * 24 * time.Hour
 	database := open(t, config)
@@ -256,16 +257,17 @@ func TestPromotion(t *testing.T) {
 	read(t, database.Collection("Deleted"), "pear")
 	restoreCollection(t, database, "Never copied")
 	expectMissingCollection(t, database, "Never copied")
+	write(t, database.Collection("Missing and never copied"), "new", 1)
 }
 
-// A collection whose folder is gone does not exist after the promotion, so nobody must take it for one that is missing. But if
-// there is something in its place, a volume can be away, and only the owner can know that.
+// Nobody deleted these collections, so they are missing after the promotion like on every main copy, until the owner brings them back or
+// deletes them.
 func TestPromoteWithAbsentCollections(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir()}
 	replica := openReplica(t, config)
-	absent := []string{"Kept and moved", "Missing and moved", "Moved"}
+	moved := []string{"Kept and moved", "Link", "Missing and moved", "Moved", "Volume"}
 	elsewhere := t.TempDir()
-	for _, name := range append([]string{"Volume", "Link", "Orders"}, absent...) {
+	for _, name := range append([]string{"Orders"}, moved...) {
 		store(t, replica, newDocument(name, "apple", "1"))
 	}
 	if err := replica.Keep("Kept and moved"); err != nil {
@@ -276,7 +278,7 @@ func TestPromoteWithAbsentCollections(t *testing.T) {
 	takeOver(t, replica, markOf(opendivdb.MarkDeleted))
 	takeOver(t, replica, markOf(opendivdb.MarkLive))
 	closeNow(t, replica)
-	for _, name := range append([]string{"Volume", "Link"}, absent...) {
+	for _, name := range moved {
 		if err := os.Rename(filepath.Join(config.Path, name), filepath.Join(elsewhere, name)); err != nil {
 			t.Fatal(err)
 		}
@@ -284,12 +286,14 @@ func TestPromoteWithAbsentCollections(t *testing.T) {
 	if err := errors.Join(os.Mkdir(filepath.Join(config.Path, "Volume"), 0o755), os.Symlink("nowhere", filepath.Join(config.Path, "Link"))); err != nil {
 		t.Fatal(err)
 	}
+	before := contents(t, config.Path)
 	promotion, err := opendivdb.Promote(config.Path)
 	if err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
-	// The other lists say that the database has documents, so nothing that is not here can be in them.
-	want := opendivdb.Promotion{NotHere: append([]string{"Fruits"}, absent...), Missing: []string{"Orders"}, Kept: []string{}}
+	expectOnlyChanged(t, config.Path, before, identityFile)
+	// The owner has to do something else about these, so they are in no other list.
+	want := opendivdb.Promotion{NotHere: append([]string{"Fruits"}, moved...), Missing: []string{"Orders"}, Kept: []string{}}
 	if !reflect.DeepEqual(promotion, want) {
 		t.Errorf("Promote returned %+v, want %+v", promotion, want)
 	}
@@ -297,37 +301,26 @@ func TestPromoteWithAbsentCollections(t *testing.T) {
 		t.Fatal(err)
 	}
 	database := open(t, config)
-	expectMissingCollection(t, database, "Link")
-	expectMissingCollection(t, database, "Volume")
-	read(t, database.Collection("Moved"), "apple")
 	for _, name := range promotion.NotHere {
-		write(t, database.Collection(name), "new", 1)
+		if name != "Moved" {
+			expectMissingCollection(t, database, name)
+		}
 	}
+	read(t, database.Collection("Moved"), "apple")
 }
 
-// The first attempt took the collection out of the list already.
-func TestPromoteAgainAfterInterruption(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	replica := openReplica(t, config)
-	store(t, replica, newDocument("Fruits", "apple", "1"))
-	if err := replica.Keep("Fruits"); err != nil {
-		t.Fatal(err)
+// expectOnlyChanged expects that nothing but these files is different in the folder of a database. The time of the folder itself does not count,
+// because whoever locks it creates a file there for a moment.
+func expectOnlyChanged(t testing.TB, folder string, before map[string]string, names ...string) {
+	t.Helper()
+	after := contents(t, folder)
+	for _, name := range append([]string{"."}, names...) {
+		path := filepath.Join(folder, name)
+		delete(before, path)
+		delete(after, path)
 	}
-	closeNow(t, replica)
-	if err := os.RemoveAll(filepath.Join(config.Path, "Fruits")); err != nil {
-		t.Fatal(err)
-	}
-	locked, err := folder.Lock(disk.System{}, config.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := locked.ForgetAbsent(nil); err != nil {
-		t.Fatal(err)
-	}
-	closeNow(t, locked)
-	promotion, err := opendivdb.Promote(config.Path)
-	if err != nil || !slices.Equal(promotion.NotHere, []string{"Fruits"}) || len(promotion.Kept) != 0 {
-		t.Errorf("Promote returned %+v, %v, want that only Fruits is not here", promotion, err)
+	if !maps.Equal(before, after) {
+		t.Errorf("more than %q was changed in the folder", names)
 	}
 }
 
@@ -338,9 +331,11 @@ func TestPromoteWithUnreadableList(t *testing.T) {
 	for _, name := range register.FileNames {
 		writeFile(t, "damaged", config.Path, name)
 	}
+	before := contents(t, config.Path)
 	if promotion, err := opendivdb.Promote(config.Path); err == nil {
 		t.Errorf("Promote returned %+v", promotion)
 	}
+	expectOnlyChanged(t, config.Path, before)
 	for _, name := range register.FileNames {
 		if err := os.Remove(filepath.Join(config.Path, name)); err != nil {
 			t.Error(err)

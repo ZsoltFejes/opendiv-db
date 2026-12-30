@@ -225,6 +225,21 @@ func TestReasonHasNoContent(t *testing.T) {
 		`level=WARN msg="not copied" collection=Herbs reason="the folder is gone"`)
 }
 
+// Nothing of a missing collection can be used until its owner does something, so whoever watches the log for errors must see it. The
+// package replication has the reasons in this form.
+func TestMissingIsAnError(t *testing.T) {
+	log := newStatusTest(t)
+	damage := &opendivdb.DamageError{Collection: "Nuts", ID: "hazel"}
+	log.expect(replication.Status{Connected: true, NotCopiedCount: 3, NotCopied: []replication.NotCopied{
+		{Collection: "Fruits", Reason: replication.ErrCollectionMissing},
+		{Collection: "Herbs", Reason: fmt.Errorf("in the backup: %w. Do this", opendivdb.ErrCollectionMissing)},
+		{Collection: "Nuts", ID: "hazel", Reason: damage},
+	}}, 0, connectedLine, someLine+"count=3 listed=3",
+		fmt.Sprintf(`level=ERROR msg="not copied" collection=Fruits reason=%q`, replication.ErrCollectionMissing),
+		fmt.Sprintf(`level=ERROR msg="not copied" collection=Herbs reason="in the backup: %v. Do this"`, opendivdb.ErrCollectionMissing),
+		`level=WARN msg="not copied" collection=Nuts id=hazel reason="document is unreadable"`)
+}
+
 // The place of the database is a value from the settings, which no log shows.
 func TestReasonHasNoPath(t *testing.T) {
 	log := newStatusTest(t)

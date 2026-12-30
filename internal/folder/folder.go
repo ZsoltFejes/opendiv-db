@@ -127,38 +127,32 @@ func (f *Folder) ForgetCollections() error {
 	return register.Remove(placeDisk{Disk: f.disk, checkPlace: f.CheckPlace}, f.path)
 }
 
-// ForgetAbsent removes each collection in use from the list for which the folder has nothing with its name, not even an empty folder or a link
-// that leads nowhere. Otherwise, the collections would be missing in the database that a replica becomes. It returns their names and those
-// of others for which the same is true, in alphabetical order, except for collections that were deleted. It must be called before
-// OpenCollections.
-func (f *Folder) ForgetAbsent(others []string) (absent []string, err error) {
-	list, err := register.Load(placeDisk{Disk: f.disk, checkPlace: f.CheckPlace}, f.path)
+// Absent returns the collections in use that are ErrMissing if OpenCollections is called now, in alphabetical order. It can be called before
+// OpenCollections, and changes nothing. A folder that cannot be read is not absent, because nobody knows what is in it.
+func (f *Folder) Absent() ([]string, error) {
+	listed, err := f.Listed()
 	if err != nil {
 		return nil, err
 	}
-	found, err := f.disk.Entries(f.path)
+	entries, err := f.disk.Entries(f.path)
 	if err != nil {
 		return nil, fmt.Errorf("listing collections: %w", err)
 	}
-	isAbsent := func(name string) bool {
-		state := list.Entry(name).State
-		return (state == "" || state == register.Live) && !hasName(found, name)
-	}
-	for _, name := range slices.AppendSeq(slices.Clone(others), maps.Keys(list.Entries())) {
-		if isAbsent(name) {
+	var absent []string
+	for _, name := range slices.Sorted(maps.Keys(listed)) {
+		if listed[name].State != register.Live || CheckCollection(name) != nil {
+			continue
+		}
+		// On some disks, the path of a folder that is gone leads to one with a similar name.
+		if !hasName(entries, name) || isAbsent(inspect(f.disk, filepath.Join(f.path, name))) {
 			absent = append(absent, name)
 		}
 	}
-	err = list.Change(func(entries map[string]register.Entry) {
-		for _, name := range absent {
-			delete(entries, name)
-		}
-	})
-	if err := errors.Join(err, list.Close()); err != nil {
+	// What is in another folder says nothing about these collections.
+	if err := f.CheckPlace(); err != nil {
 		return nil, err
 	}
-	slices.Sort(absent)
-	return slices.Compact(absent), nil
+	return absent, nil
 }
 
 // OpenCollections opens all collections, several at the same time, and must be called once, before the other methods except Close. It calls

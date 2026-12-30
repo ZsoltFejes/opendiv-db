@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -189,6 +190,7 @@ func TestMissingCollectionWithSimilarFolder(t *testing.T) {
 			create(t, f, "Fruits")
 			check(t, f.Close())
 			check(t, os.Rename(filepath.Join(path, "Fruits"), filepath.Join(path, "fruits")))
+			expectAbsent(t, path, "Fruits")
 			f = open(t, disk.System{}, path, plain)
 			f.LookNow()
 			expectStates(t, f, "!Fruits", "fruits")
@@ -210,14 +212,25 @@ func TestMissingInReplica(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path := t.TempDir()
 			f := openReplica(t, disk.System{}, path)
-			create(t, f, "Fruits")
-			create(t, f, "Orders")
+			for _, name := range []string{"Orders", "Nuts", "Herbs", "Fruits"} {
+				create(t, f, name)
+			}
+			takeOver(t, f, map[string]register.Entry{"Herbs": deletedFirst})
 			check(t, f.Close())
-			_ = takeAway(t, filepath.Join(path, "Fruits"))
-			check(t, os.RemoveAll(filepath.Join(path, "Fruits.away")))
-			f = openReplica(t, disk.System{}, path)
+			for _, name := range []string{"Nuts", "Herbs", "Fruits"} {
+				_ = takeAway(t, filepath.Join(path, name))
+				check(t, os.RemoveAll(filepath.Join(path, name+".away")))
+			}
+			list, err := register.Load(disk.System{}, path)
+			check(t, err)
+			check(t, list.Change(func(entries map[string]register.Entry) { entries[folder.LostAndFound] = live })) // No collection has this name.
+			check(t, list.Close())
 			before := everythingIn(t, path)
-			expectStates(t, f, "!Fruits", "Orders")
+			expectAbsent(t, path, "Fruits", "Nuts")
+			expectUnchanged(t, path, before)
+			f = openReplica(t, disk.System{}, path)
+			before = everythingIn(t, path)
+			expectStates(t, f, "!Fruits", "!Nuts", "Orders")
 			expectError(t, f, "Fruits", folder.ErrMissing, shelf.ErrUnavailable)
 			expectOccupied(t, f, "fruits", "Fruits")
 			expectUnchanged(t, path, before)
@@ -236,9 +249,33 @@ func TestUnreadableIsNotMissing(t *testing.T) {
 	if _, err := os.ReadDir(filepath.Join(path, "Fruits")); err == nil {
 		t.Skip("this user can read everything")
 	}
+	expectAbsent(t, path)
 	f = open(t, disk.System{}, path, plain)
 	expectError(t, f, "Fruits", shelf.ErrUnavailable, fs.ErrPermission)
 	if _, err := f.Collection("Fruits"); errors.Is(err, folder.ErrMissing) {
 		t.Errorf("the error is %v, but the collection is not missing", err)
+	}
+}
+
+// expectAbsent checks what Absent returns for a database that nobody uses.
+func expectAbsent(t *testing.T, path string, want ...string) {
+	t.Helper()
+	f := lock(t, disk.System{}, path)
+	if absent, err := f.Absent(); err != nil || !slices.Equal(absent, want) {
+		t.Errorf("Absent returned %q, %v, want %q", absent, err, want)
+	}
+	check(t, f.Close())
+}
+
+// Another folder in the place of the database says nothing about the collections.
+func TestAbsentInReplacedFolder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	f := open(t, disk.System{}, path, plain)
+	create(t, f, "Fruits")
+	check(t, f.Close())
+	f = lock(t, disk.System{}, path)
+	check(t, errors.Join(os.Rename(path, path+".away"), os.Mkdir(path, 0o755)))
+	if absent, err := f.Absent(); !errors.Is(err, folder.ErrReplaced) {
+		t.Errorf("Absent returned %q, %v, want ErrReplaced", absent, err)
 	}
 }

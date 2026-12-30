@@ -294,8 +294,7 @@ func (r *Replica) Settle(damage *DamageError) error {
 // Promote turns the folder of a replica into an ordinary database, which programs can open with Open and write to. It returns ErrInUse if the
 // replica is open, and ErrNotReplica for every other folder. How old the replica is does not matter.
 //
-// A collection whose folder is gone does not exist in the database, as if the replica had never had it. But if there is an empty folder or a
-// link that leads nowhere, its volume can be away, so it is missing, and nobody can write to it.
+// A collection that is missing in the replica is missing in the database too, see Promotion.NotHere. Promote changes no collection.
 //
 // If something goes wrong after the folder has become an ordinary database, Promote returns the Promotion together with the error. With
 // every other error, the Promotion is empty, and the folder still belongs to a replica with the same documents.
@@ -311,18 +310,23 @@ func Promote(path string) (Promotion, error) {
 type Promotion struct {
 	// Deleted are the collections that were deleted on the main copy, and that RestoreCollection can bring back.
 	Deleted []PromotedDeletion
-	// Missing are the collections that the main copy missed although nobody had deleted them. The database has what was copied before.
+	// Missing are the collections that the main copy missed although nobody had deleted them. The database has what was copied before, which
+	// can be nothing. Then the collection does not exist, and the next write creates it.
 	Missing []string
 	// Kept are the collections with documents that the main copy did not have any more, although the replica never heard that somebody deleted
-	// them. The database has them.
+	// them. The database has them, unless their folders and the list of the collections were lost here. Then the collections do not exist, and
+	// the next write creates them.
 	Kept []string
 	// Blocked are the deleted collections whose time was over and whose files could not be removed, for example because the volume was away.
 	// Nobody can restore them or use the name. The database goes on trying when it is open, and Collection.Check says what is in the way.
 	Blocked []string
-	// NotHere are the collections of which there is nothing here, although the replica knew them and had not heard that they were deleted.
-	// They had no documents, were not copied, or their folder was moved away. They are in no other list, and the next write creates them anew,
-	// so put a folder that was moved away back before. Some can be missing in this list: a replica does not hear of every collection without
-	// documents, and if Promote was interrupted, the next call may not know all of them any more.
+	// NotHere are the collections of which there is nothing here, although they were in use and nobody deleted them. Their folder was moved
+	// away or lost, or its volume is away, or they were restored on the main copy and the replica never had their files. They are in no other
+	// list. In the database, they are missing, so reading and writing return ErrCollectionMissing. Put the folder back before the database is
+	// opened, or if it is lost, delete the collection with Database.DeleteCollection. Its name can be used again when the time of the deletion
+	// is over and nothing is left in the place of the folder.
+	//
+	// A replica does not hear of every collection without documents, so some of these can be in no list. They do not exist in the database.
 	NotHere []string
 }
 
@@ -341,7 +345,7 @@ type PromotedDeletion struct {
 	IsMissing bool
 }
 
-// newPromotion describes a replica by its two lists. notHere are the names that were taken out of the first one.
+// newPromotion describes a replica by its two lists. notHere are the collections in use of the first one that are missing here.
 func newPromotion(entries map[string]register.Entry, notHere []string, state identity.State) (promotion Promotion) {
 	promotion.NotHere = notHere
 	for _, name := range slices.Sorted(maps.Keys(entries)) {
@@ -356,7 +360,7 @@ func newPromotion(entries map[string]register.Entry, notHere []string, state ide
 			})
 		}
 	}
-	// What somebody deleted on purpose needs no attention any more, and Missing and Kept are about documents that are here.
+	// What somebody deleted on purpose needs no attention any more, and what the owner must do about notHere is something else.
 	isLeftOut := func(name string) bool {
 		return !slices.Contains([]register.State{"", register.Live}, entries[name].State) || slices.Contains(notHere, name)
 	}
@@ -380,9 +384,7 @@ func promote(d disk.Disk, path string) (promotion Promotion, err error) {
 	if err != nil {
 		return promotion, err
 	}
-	// This comes first, because it changes nothing for a replica. If the program ends in between, Promote can be called again.
-	before := file.State()
-	notHere, err := locked.ForgetAbsent(slices.Concat(before.Missing, before.Kept))
+	notHere, err := locked.Absent()
 	if err != nil {
 		return promotion, errors.Join(identityError(err), locked.Close())
 	}
@@ -390,6 +392,7 @@ func promote(d disk.Disk, path string) (promotion Promotion, err error) {
 	if err != nil {
 		return promotion, errors.Join(err, locked.Close())
 	}
+	before := file.State()
 	// The new ID keeps other replicas of the old main copy from following this one by mistake.
 	err = file.Change(func(state *identity.State) { *state = identity.State{ID: rand.Text(), Role: identity.Main} })
 	if file.State().Role == identity.Main {

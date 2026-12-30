@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
@@ -47,6 +48,13 @@ func inspect(d disk.Disk, path string) (content, error) {
 		return unknown, fmt.Errorf("reading folder: %w", err)
 	}
 	return classify(entries)
+}
+
+// isAbsent reports whether a collection that must be there is missing, by what inspect returned for its folder: there is no folder, or it has
+// no files of a collection. If the folder cannot be read for another reason, nobody knows that.
+func isAbsent(found content, err error) bool {
+	isGone := errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	return isGone || found != unknown && found < withoutJournal
 }
 
 func classify(entries []disk.Entry) (content, error) {

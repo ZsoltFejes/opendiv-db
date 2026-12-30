@@ -42,7 +42,7 @@ func TestPromotion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := errors.Join(err, replica.NoteMissing("Lost", true), replica.Keep("Kept"), replica.Close()); err != nil {
+	if err := errors.Join(err, replica.NoteMissing("Lost", true), replica.NoteMissing("Never copied", true), replica.Keep("Kept"), replica.Close()); err != nil {
 		t.Fatal(err)
 	}
 	other.changeDeleted(func(name string, entry *register.Entry) {
@@ -63,18 +63,23 @@ the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve". What w
 These collections were deleted too, but there are NO documents of them here. Restoring them here brings nothing back:
 - "Herbs", deleted on 2026-12-01 10:20 UTC
 
-These collections were missing on the main copy although nobody had deleted them. This database has what was copied before:
+These collections were missing on the main copy although nobody had deleted them. This database has what was copied before,
+which can be nothing:
 - "Lost"
+- "Never copied"
 
-These collections have documents here that the main copy did not have any more, although the backup never heard that they were deleted:
+These collections have documents here that the main copy did not have any more, although the backup never heard that they were deleted.
+Only if the list of the collections and their folders were lost here, there can be nothing of them:
 - "Kept"
 
 These collections were deleted for ever, but their files could not be removed. Nobody can use the names until that is done.
 "opendivdb serve" goes on trying, and its log says what is in the way:
 - "Hanging"
 
-There is NOTHING of these collections here, because they had no documents, were not copied, or their folder was moved away.
-If you have such a folder, put it back before you start the database:
+There is NOTHING of these collections here. Their folder was moved away or lost, or its volume is away, or they were restored on the main copy
+and the backup never had their files. They stay missing, so reading and writing are refused. If you have such a folder, put it back before you
+start the database. If it is lost, delete the collection with "opendivdb delete-collection" while "opendivdb serve" runs. Its name can be used
+again when the time in database.keep_deleted is over and nothing is left in the place of the folder:
 - "Nuts"
 `
 	if notes != want {

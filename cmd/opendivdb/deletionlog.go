@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"log/slog"
 	"sync"
 
@@ -27,7 +26,7 @@ func logDeletions(log *slog.Logger, path string) func(collection string, state o
 			log.Info(deletionMessages[state], "collection", collection)
 			return
 		}
-		text := databaseFolder{path: path}.withoutPath(errors.New(textWithoutPaths(reason))).Error()
+		text := databaseFolder{path: path}.reasonText(reason)
 		if logged[collection] != text {
 			logged[collection] = text
 			log.Warn("the files of a deleted collection could not be removed. The database goes on trying", "collection", collection, "reason", text)

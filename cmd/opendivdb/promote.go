@@ -69,14 +69,18 @@ func promotionNotes(promotion opendivdb.Promotion) string {
 the time that has passed counts against database.keep_deleted in the settings file of THIS system. If it is over, "opendivdb serve" removes
 the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve". What was written just before the deletion can be missing here.`, restorable) +
 		listing("These collections were deleted too, but there are NO documents of them here. Restoring them here brings nothing back:", empty) +
-		listing("These collections were missing on the main copy although nobody had deleted them. This database has what was copied before:",
+		listing("These collections were missing on the main copy although nobody had deleted them. This database has what was copied before,\n"+
+			"which can be nothing:",
 			quoted(promotion.Missing)) +
-		listing("These collections have documents here that the main copy did not have any more, although the backup never heard that they were deleted:",
+		listing("These collections have documents here that the main copy did not have any more, although the backup never heard that they were deleted.\n"+
+			"Only if the list of the collections and their folders were lost here, there can be nothing of them:",
 			quoted(promotion.Kept)) +
 		listing("These collections were deleted for ever, but their files could not be removed. Nobody can use the names until that is done.\n"+
 			`"opendivdb serve" goes on trying, and its log says what is in the way:`, quoted(promotion.Blocked)) +
-		listing("There is NOTHING of these collections here, because they had no documents, were not copied, or their folder was moved away.\n"+
-			"If you have such a folder, put it back before you start the database:", quoted(promotion.NotHere))
+		listing(`There is NOTHING of these collections here. Their folder was moved away or lost, or its volume is away, or they were restored on the main copy
+and the backup never had their files. They stay missing, so reading and writing are refused. If you have such a folder, put it back before you
+start the database. If it is lost, delete the collection with "opendivdb delete-collection" while "opendivdb serve" runs. Its name can be used
+again when the time in database.keep_deleted is over and nothing is left in the place of the folder:`, quoted(promotion.NotHere))
 }
 
 // listing returns a paragraph with a line for each entry, or nothing if there are none.
