@@ -236,10 +236,18 @@ func (s *Shelf) writeList() error {
 	})
 }
 
-// removeObsolete deletes the data files that were replaced before the journal began. It is called with structure held.
+// removeObsolete deletes the data files that were replaced before the journal began. Somebody can have put a file of another collection in the
+// place of one, so a file whose header does not say that it is from this one is set aside instead. It is called with structure held.
 func (s *Shelf) removeObsolete() error {
 	for s.earlier == 0 && len(s.obsolete) > 0 {
-		if err := s.removeFiles(datafile.Name, s.obsolete[:1]); err != nil {
+		number := s.obsolete[0]
+		header, err := datafile.ReadHeader(s.disk, s.folder, number, s.settings.Keys)
+		if err == nil && header.Collection == s.id {
+			err = s.removeFiles(datafile.Name, []uint64{number})
+		} else {
+			err = s.setAside(number)
+		}
+		if err != nil {
 			return err
 		}
 		s.obsolete = s.obsolete[1:]

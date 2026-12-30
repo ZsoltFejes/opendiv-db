@@ -3,7 +3,6 @@ package shelf
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"path/filepath"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
@@ -111,7 +110,8 @@ func removeFiles(d disk.Disk, folder string, removal Removal, stillThere func() 
 			if err := stillThere(); err != nil {
 				return err
 			}
-			if err := d.Remove(filepath.Join(folder, file.name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			// A file that is not found can be there again in a moment, so that is an error too. The next call sees whether it is gone.
+			if err := d.Remove(filepath.Join(folder, file.name)); err != nil {
 				return fmt.Errorf("removing file: %w", err)
 			}
 		}

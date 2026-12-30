@@ -57,9 +57,9 @@ type node struct {
 	// settled is how many changes there were before the pending ones.
 	settled int
 
-	locked                       bool
-	bytesRead                    int64
-	unreadableFrom, unreadableTo int64
+	locked     bool
+	bytesRead  int64
+	unreadable []byteRange
 }
 
 // nameChange is one operation on the names of a folder. The names of a map entry without a node are removed.
@@ -119,7 +119,7 @@ func (n *node) clone(done map[*node]*node) *node {
 	}
 	cloned := &node{
 		isFolder: n.isFolder, content: bytes.Clone(n.content), flushed: bytes.Clone(n.flushed), pending: slices.Clone(n.pending), settled: n.settled,
-		bytesRead: n.bytesRead, unreadableFrom: n.unreadableFrom, unreadableTo: n.unreadableTo,
+		bytesRead: n.bytesRead, unreadable: slices.Clone(n.unreadable),
 	}
 	done[n] = cloned
 	if !n.isFolder {
@@ -218,7 +218,10 @@ func (d *Disk) FailReads(filePath string, from, to int64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if file, err := d.find(filePath); err == nil {
-		file.unreadableFrom, file.unreadableTo = from, to
+		file.unreadable = nil
+		if from < to {
+			file.unreadable = []byteRange{{from, to}}
+		}
 	}
 }
 
@@ -628,8 +631,8 @@ func (f *file) ReadAt(target []byte, offset int64) (int, error) {
 	if err := cmp.Or(f.usable(), f.disk.look()); err != nil {
 		return 0, err
 	}
-	from, to := f.node.unreadableFrom, f.node.unreadableTo
-	if end := offset + int64(len(target)); from < to && offset < to && end > from {
+	wanted := byteRange{offset, offset + int64(len(target))}
+	if slices.ContainsFunc(f.node.unreadable, wanted.overlaps) {
 		return 0, syscall.EIO
 	}
 	if offset >= int64(len(f.node.content)) {
@@ -649,20 +652,26 @@ func (f *file) change(change change) {
 	f.node.pending = append(f.node.pending, change)
 }
 
-// replaceSectors makes the part of a file readable that is written or cut off. Of the unreadable part, what is before the change stays, or
-// if there is nothing, what is behind it.
+// byteRange is the part of a file from one position up to another.
+type byteRange struct{ from, to int64 }
+
+func (r byteRange) overlaps(other byteRange) bool { return r.from < other.to && other.from < r.to }
+
+// replaceSectors makes exactly the part of a file readable that is written or cut off.
 func (n *node) replaceSectors(change change) {
 	start, end := int64(change.offset), int64(change.offset+len(change.data))
 	if change.truncate {
 		end = math.MaxInt64
 	}
-	switch {
-	case end <= n.unreadableFrom || start >= n.unreadableTo:
-	case start > n.unreadableFrom:
-		n.unreadableTo = start
-	default:
-		n.unreadableFrom = min(end, n.unreadableTo)
+	var remaining []byteRange
+	for _, bad := range n.unreadable {
+		for _, part := range []byteRange{{bad.from, min(bad.to, start)}, {max(bad.from, end), bad.to}} {
+			if part.from < part.to {
+				remaining = append(remaining, part)
+			}
+		}
 	}
+	n.unreadable = remaining
 }
 
 func (f *file) WriteAt(data []byte, offset int64) (int, error) {

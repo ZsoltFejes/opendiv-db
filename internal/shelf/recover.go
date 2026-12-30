@@ -189,10 +189,10 @@ func (r *recovery) readDataFile(number uint64, position int64, neededFrom uint64
 }
 
 // unlessDamaged returns an error of a data file, or nil if it says that the file is damaged. A file that was in the folder when recovery
-// began and is not found now can be there again in a moment, so that is no damage. If no journal describes the file, nobody needs it. It is
-// set aside then, because it can be a link that leads to nothing, and that must not stop the collection.
+// began and is not found now can be there again in a moment, so that is no damage. That is true for a file that no journal describes too,
+// because it can be the only one that shows that something is missing.
 func (r *recovery) unlessDamaged(number uint64, err error) error {
-	if errors.Is(err, fs.ErrNotExist) && slices.Contains(r.data, number) && r.past.isPartOf(number) {
+	if errors.Is(err, fs.ErrNotExist) && slices.Contains(r.data, number) {
 		return awayError(number)
 	}
 	if errors.Is(err, record.ErrDamaged) {

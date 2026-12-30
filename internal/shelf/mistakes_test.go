@@ -816,17 +816,15 @@ func (b badFile) Open(path string) (disk.File, error) {
 
 // Nobody needs a file that an interrupted split left over, so it must not stop the collection. What is in it is not known.
 func TestLeftoverThatCannotBeOpenedIsSetAside(t *testing.T) {
-	for _, reason := range []error{syscall.EIO, fs.ErrNotExist} { // A link that leads to nothing has a name but no file.
-		d := newDisk(t)
-		s := open(t, d, plain())
-		write(t, s, "apple", "1")
-		d.Restart()
-		path := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "apple", Body: []byte("1")})
-		before := d.Content(path)
-		expectStates(t, open(t, badFile{d, path, reason}, plain()), map[string]string{"apple": "1"})
-		if after := d.Content(path + ".damaged"); !bytes.Equal(after, before) || d.Content(path) != nil {
-			t.Errorf("%v: %d of %d bytes were set aside, and the file still has %d", reason, len(after), len(before), len(d.Content(path)))
-		}
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "apple", "1")
+	d.Restart()
+	path := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 1, ID: "apple", Body: []byte("1")})
+	before := d.Content(path)
+	expectStates(t, open(t, badFile{d, path, syscall.EIO}, plain()), map[string]string{"apple": "1"})
+	if after := d.Content(path + ".damaged"); !bytes.Equal(after, before) || d.Content(path) != nil {
+		t.Errorf("%d of %d bytes were set aside, and the file still has %d", len(after), len(before), len(d.Content(path)))
 	}
 }
 

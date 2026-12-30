@@ -34,7 +34,7 @@ Data files and journals share one sequence of numbers, which can have gaps. New 
 - **Data files** have the documents. Each document belongs to exactly one of them, which depends on the hash of its ID.
 - **The journal** has the latest changes once more, and the list of the data files. While a new journal takes the place of an old one, there are two, and after crashes there can be more.
 - **The lock file** is empty. It makes sure that only one program uses the collection at a time.
-- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. After a crash, there can be data files that the collection does not need. They are deleted when it is opened, but if one cannot be read completely, or if anything in the collection is damaged, they get this name instead. In a live backup, they are also the damaged files that it has repaired.
+- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. After a crash, there can be data files that the collection does not need. They are deleted when it is opened, but if one cannot be read completely, or if anything in the collection is damaged, they get this name instead. So does a data file that others took the place of, if it cannot be opened when it should be deleted, or if it turns out to belong to another collection. In a live backup, they are also the damaged files that it has repaired.
 
 Do not copy, change or delete single files of a collection while a program uses it.
 

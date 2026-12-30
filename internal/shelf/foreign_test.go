@@ -1,12 +1,14 @@
 package shelf_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io/fs"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -379,6 +381,51 @@ func TestFileThatNobodyMayOpen(t *testing.T) {
 	locked = badFile{d, files(t, d, datafile.Suffix)[0], fs.ErrPermission}
 	if _, err := shelf.Open(locked, folder, plain()); !errors.Is(err, fs.ErrPermission) || errors.Is(err, record.ErrDamaged) {
 		t.Errorf("Open returned %v, want only ErrPermission", err)
+	}
+}
+
+// Somebody put a file of another collection in the place of a replaced one, and it cannot be opened when the collection is. It is the
+// only copy of what it has, so it must not be deleted with the replaced files.
+func TestForeignFileInPlaceOfReplacedOne(t *testing.T) {
+	const never, once, eachTime = 0, 1, math.MaxInt
+	for _, one := range []struct {
+		reason error
+		// failures is how often the file cannot be opened, and isRenamed says that its header has another number.
+		failures  int
+		isRenamed bool
+	}{
+		{fs.ErrPermission, once, false}, {fs.ErrPermission, eachTime, false}, {fs.ErrNotExist, once, false}, {fs.ErrNotExist, eachTime, false},
+		{nil, never, true}, {fs.ErrPermission, once, true},
+	} {
+		d := newDisk(t)
+		s := open(t, d, splitting())
+		replaced := files(t, d, datafile.Suffix)[0]
+		want := split(t, s, 2)
+		check(t, s.Flush())
+		other, err := shelf.Open(d, otherFolder, splitting())
+		check(t, err)
+		split(t, other, 2)
+		check(t, other.Flush())
+		d.Restart()
+		useOther(d, replaced)
+		if one.isRenamed {
+			d.SetContent(replaced, d.Content(otherFolder+"/"+filepath.Base(files(t, d, datafile.Suffix)[1])))
+		}
+		foreign := d.Content(replaced)
+		failures := one.failures
+		s = open(t, &awayHook{Disk: d, reason: one.reason, opening: func(path string) bool {
+			if path != replaced || failures == 0 {
+				return false
+			}
+			failures--
+			return true
+		}}, splitting())
+		expect(t, s, want)
+		check(t, s.Close())
+		isKept := func(path string) bool { return bytes.Equal(d.Content(path), foreign) }
+		if !slices.ContainsFunc(files(t, d, ""), isKept) {
+			t.Errorf("%+v: the foreign file was deleted, there are %v", one, files(t, d, ""))
+		}
 	}
 }
 

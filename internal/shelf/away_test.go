@@ -1,10 +1,12 @@
 package shelf_test
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -24,11 +26,13 @@ import (
 type awayHook struct {
 	disk.Disk
 	opening, removing func(path string) bool
+	// reason is the error of opening. If it is nil, the file is not found.
+	reason error
 }
 
 func (h *awayHook) Open(path string) (disk.File, error) {
 	if h.opening != nil && h.opening(path) {
-		return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
+		return nil, &fs.PathError{Op: "open", Path: path, Err: cmp.Or(h.reason, error(fs.ErrNotExist))}
 	}
 	return h.Disk.Open(path)
 }
@@ -283,6 +287,54 @@ func TestNeededFileIsNeverFound(t *testing.T) {
 		d.Restart()
 	}
 	expect(t, open(t, d, renewing()), map[string]string{"mine": "confirmed"})
+}
+
+// The end of the journal is lost, and with it the only record that names a new data file. What is in that file proves that something is
+// missing. So if it is not found for a moment, it must not be set aside like a file that nobody needs.
+func TestUnknownFileThatIsAwayForAMoment(t *testing.T) {
+	d := newDisk(t)
+	s := open(t, d, plain())
+	write(t, s, "apple", "1")
+	d.Restart()
+	path := createDataFile(t, d, 9, record.Record{Kind: record.Document, Number: 9, Proven: 8, ID: "pear", Body: []byte("confirmed")})
+	if _, err := shelf.Open(d, folder, plain()); !errors.Is(err, record.ErrDamaged) {
+		t.Fatalf("Open returned %v, want ErrDamaged, because the writes before the pear are missing", err)
+	}
+	d.Restart()
+	before := allFiles(t, d)
+	for number, isOver := 1, false; !isOver; number++ {
+		count := 0
+		opening := func(opened string) bool { return opened == path && isNext(&count, number) }
+		if _, err := shelf.Open(&awayHook{Disk: d, opening: opening}, folder, plain()); !errors.Is(err, shelf.ErrUnavailable) {
+			t.Errorf("without the file at attempt %d to open it, Open returned %v, want ErrUnavailable", number, err)
+		}
+		isOver = count < number
+		if after := allFiles(t, d); !maps.Equal(after, before) {
+			t.Fatalf("without the file at attempt %d to open it, there are the files %v, want %v as they were",
+				number, slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
+		}
+		d.Restart()
+	}
+}
+
+// While the files of a deleted collection are removed, one is not found for a moment. It is still there, so the removal is not complete.
+func TestRemoveWhileFileIsAway(t *testing.T) {
+	for number, isOver := 1, false; !isOver; number++ {
+		d := removable(t, 1)
+		id := idOf(t, d, folder)
+		count := 0
+		hook := &awayHook{Disk: d, removing: func(path string) bool {
+			return filepath.Base(path) != shelf.LockName && isNext(&count, number)
+		}}
+		err := removeAll(hook, folder, id, always, func() error { expectNames(t, d, folder, shelf.LockName); return nil })
+		if isOver = count < number; isOver != (err == nil) {
+			t.Errorf("without file %d for a moment, Remove returned %v, want an error", number, err)
+		}
+		if err != nil {
+			check(t, removeAll(d, folder, id, always, always))
+		}
+		expectNames(t, d, "db")
+	}
 }
 
 // A journal that is still there must not count as deleted. When it is read again, its writes have numbers that others have too.

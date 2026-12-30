@@ -516,3 +516,28 @@ func TestWrittenBadSectorIsGone(t *testing.T) {
 		t.Errorf("reading everything returned %v", err)
 	}
 }
+
+// A drive that puts another sector in the place of a bad one does not know what the bad one had.
+func TestOnlyWrittenPartIsReadableAgain(t *testing.T) {
+	d := simulated.New(rand.New(rand.NewPCG(1, 1)))
+	file, err := d.Create("file")
+	check(t, err)
+	_, err = file.WriteAt([]byte("0123456789"), 0)
+	check(t, err)
+	d.FailReads("file", 0, 4096)
+	_, err = file.WriteAt([]byte("abc"), 4)
+	check(t, err)
+	isReadable := func(from, to int64) bool {
+		_, err := file.ReadAt(make([]byte, to-from), from)
+		return err == nil
+	}
+	if isReadable(3, 4) || !isReadable(4, 7) || isReadable(7, 8) {
+		t.Error("not exactly the part that was written is readable")
+	}
+	check(t, file.Truncate(8))
+	_, err = file.WriteAt([]byte("z"), 9)
+	check(t, err)
+	if isReadable(7, 8) || !isReadable(8, 10) {
+		t.Error("not exactly the part behind the cut is readable")
+	}
+}
