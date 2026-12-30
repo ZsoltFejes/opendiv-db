@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 )
@@ -95,6 +96,61 @@ What to check before you start the database:
 		t.Errorf("the command printed\n%s\nwant\n%s", printed, want)
 	}
 	main.expectApple()
+}
+
+// Whoever has no list that can be used must learn why, and that it is about neither the key of the backup nor a single collection.
+func TestListCannotBeUsed(t *testing.T) {
+	t.Parallel()
+	const rebuild = `"opendivdb rebuild-list" or RebuildList writes it again`
+	main, other := newSystem(t, mainSettings), newSystem(t, mainSettings+"  main: \"localhost:7400\"\n")
+	main.writeDirectly("Fruits", "apple")
+	replica, err := opendivdb.OpenReplica(opendivdb.Config{Path: other.data(), EncryptionKey: testKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = replica.Store(opendivdb.Document{Collection: "Fruits", ID: "apple", Data: []byte(`"` + testContent + `"`)})
+	if err := errors.Join(err, replica.Close()); err != nil {
+		t.Fatal(err)
+	}
+	systems := map[string]*system{"serve": main, "backup": other, "promote": other}
+	expectProblem := func(problem, advice string, commands ...string) {
+		t.Helper()
+		for _, command := range commands {
+			used := systems[command]
+			refused := used.start(command)
+			refused.expectEnd(1)
+			refused.waitFor("opendivdb: the folder in database.path cannot be used: ", problem, advice)
+			for _, unwanted := range []string{used.data(), testKey, "backup.key_file", opendivdb.ErrUnavailable.Error()} {
+				refused.expectNone(unwanted)
+			}
+		}
+	}
+	removeLists := func() {
+		t.Helper()
+		for _, name := range register.FileNames {
+			if err := errors.Join(os.Remove(filepath.Join(main.data(), name)), os.Remove(filepath.Join(other.data(), name))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	removeLists()
+	expectProblem("the list of the collections is missing", rebuild, "serve", "backup", "promote")
+	main.damageList()
+	other.damageList()
+	expectProblem("the list of the collections is damaged", rebuild, "serve", "backup", "promote")
+	removeLists()
+	newer := map[string]register.Entry{"Fruits": {State: "a state of a newer version"}}
+	if err := errors.Join(register.Create(disk.System{}, main.data(), newer), register.Create(disk.System{}, other.data(), newer)); err != nil {
+		t.Fatal(err)
+	}
+	expectProblem(register.ErrNewerVersion.Error(), "a state of a newer version", "serve", "backup", "promote")
+	removeLists()
+	for _, used := range systems {
+		if err := errors.Join(os.RemoveAll(filepath.Join(used.data(), "Fruits")), os.Symlink("nowhere", filepath.Join(used.data(), "Fruits"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectProblem("nobody can say whether \"Fruits\" is a collection", "mounting its volume", "serve", "backup")
 }
 
 // A backup copies what is missing again, so nothing has to come from elsewhere.
@@ -249,8 +305,10 @@ func TestRebuildListRefuses(t *testing.T) {
 }
 
 // The file .opendivdb-identity is not damaged then, and nobody must be told that it is.
-func TestRebuildListInReplacedFolder(t *testing.T) {
-	err := rebuildProblem(fmt.Errorf("%w: %w", opendivdb.ErrIdentity, folder.ErrReplaced), databaseFolder{})
-	checkError(t, err, "the folder in database.path cannot be used", folder.ErrReplaced.Error())
-	checkNotShown(t, err, "damaged")
+func TestReplacedFolder(t *testing.T) {
+	replaced := fmt.Errorf("%w: %w: %w", opendivdb.ErrIdentity, opendivdb.ErrUnavailable, folder.ErrReplaced)
+	for _, err := range []error{rebuildProblem(replaced, databaseFolder{}), folderProblem(replaced)} {
+		checkError(t, err, "the folder in database.path cannot be used", folder.ErrReplaced.Error())
+		checkNotShown(t, err, "damaged")
+	}
 }

@@ -334,6 +334,7 @@ func TestTimeIsNotedOnceAnHour(t *testing.T) {
 		})
 		d.flushing.set(passes)
 		database := openInside(t, d, Config{})
+		changes.Store(0) // A new database gets an empty list.
 		writeInside(t, database, "Fruits", "apple", 1)
 		writeInside(t, database, "Herbs", "apple", 1)
 		writeInside(t, database, "Orders", "apple", 1)

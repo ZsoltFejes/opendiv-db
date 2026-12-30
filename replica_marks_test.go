@@ -332,8 +332,8 @@ func TestPromoteWithUnreadableList(t *testing.T) {
 		writeFile(t, "damaged", config.Path, name)
 	}
 	before := contents(t, config.Path)
-	if promotion, err := opendivdb.Promote(config.Path); err == nil {
-		t.Errorf("Promote returned %+v", promotion)
+	if promotion, err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrUnavailable) || !strings.Contains(err.Error(), "RebuildList") {
+		t.Errorf("Promote returned %+v, %v, want ErrUnavailable and what to do", promotion, err)
 	}
 	expectOnlyChanged(t, config.Path, before)
 	for _, name := range register.FileNames {
@@ -342,6 +342,32 @@ func TestPromoteWithUnreadableList(t *testing.T) {
 		}
 	}
 	closeNow(t, openReplica(t, config))
+}
+
+// Every replica that was opened has a list, so one without it has lost it, also if there is no collection. Nobody knows then which collections
+// were deleted or are missing.
+func TestPromoteWithoutList(t *testing.T) {
+	const text = "the list of the collections is missing. \"opendivdb rebuild-list\" or RebuildList writes it again"
+	for _, hasCollection := range []bool{true, false} {
+		config := opendivdb.Config{Path: t.TempDir()}
+		replica := openReplica(t, config)
+		if hasCollection {
+			store(t, replica, newDocument("Fruits", "apple", "1"))
+		}
+		closeNow(t, replica)
+		removeList(t, config)
+		before := contents(t, config.Path)
+		if promotion, err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrUnavailable) || !strings.Contains(err.Error(), text) {
+			t.Errorf("with a collection %t, Promote returned %+v, %v, want ErrUnavailable and what to do", hasCollection, promotion, err)
+		}
+		expectOnlyChanged(t, config.Path, before)
+		if _, err := opendivdb.RebuildList(config); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := opendivdb.Promote(config.Path); err != nil {
+			t.Errorf("with a list again, Promote returned %v", err)
+		}
+	}
 }
 
 // lockingDisk lets nobody open a folder again after it was listed. Files can still be replaced in it.

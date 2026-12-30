@@ -50,6 +50,12 @@ func inspect(d disk.Disk, path string) (content, error) {
 	return classify(entries)
 }
 
+// mayBeCollection reports whether something in the folder of the database can be a collection, by its name and kind. It is not known what a
+// link leads to that cannot be followed.
+func mayBeCollection(entry disk.Entry) bool {
+	return (entry.IsFolder || entry.Err != nil) && CheckCollection(entry.Name) == nil
+}
+
 // isAbsent reports whether a collection that must be there is missing, by what inspect returned for its folder: there is no folder, or it has
 // no files of a collection. If the folder cannot be read for another reason, nobody knows that.
 func isAbsent(found content, err error) bool {

@@ -2,16 +2,20 @@ package folder_test
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
@@ -172,6 +176,7 @@ func TestCopiedCollectionIsKnownAtOnce(t *testing.T) {
 	for _, name := range register.FileNames {
 		check(t, d.Remove("db/"+name))
 	}
+	check(t, register.Create(d, "db", nil))
 	open(t, d, "db", plain)
 	d.Restart()
 	entries, err := d.Entries("db/Fruits")
@@ -180,6 +185,120 @@ func TestCopiedCollectionIsKnownAtOnce(t *testing.T) {
 		check(t, d.Remove("db/Fruits/"+entry.Name))
 	}
 	expectError(t, open(t, d, "db", plain), "Fruits", folder.ErrMissing)
+}
+
+// Without the list, deleted collections would be in use again, and nobody would hear of missing ones. So every database has one from the start,
+// and nobody may take a lost list for a new database.
+func TestMissingList(t *testing.T) {
+	const (
+		isLost    = "the list of the collections is missing. \"opendivdb rebuild-list\" or RebuildList writes it again"
+		isUnknown = "the list of the collections is missing, and nobody can say whether \"Volume\" is a collection. " +
+			"Bring its folder back, for example by mounting its volume, or move it away if it is none: "
+	)
+	withCollection := func(t *testing.T, path string) {
+		copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", plain))
+	}
+	withUnreadable := func(names ...string) func(t *testing.T, path string) {
+		return func(t *testing.T, path string) {
+			for _, name := range names {
+				check(t, os.Symlink("nowhere", filepath.Join(path, name)))
+			}
+		}
+	}
+	for name, test := range map[string]struct {
+		prepare func(t *testing.T, path string)
+		// problem is the beginning of the error, and empty if the database can be opened.
+		problem string
+	}{
+		"a collection": {withCollection, isLost},
+		"a collection without a journal": {func(t *testing.T, path string) {
+			withCollection(t, path)
+			for _, file := range filesOf(t, filepath.Join(path, "Fruits"), journal.Suffix) {
+				check(t, os.Remove(file))
+			}
+		}, isLost},
+		"a folder that cannot be read": {withUnreadable("Volume"), isUnknown},
+		"a collection and a folder that cannot be read": {func(t *testing.T, path string) {
+			withCollection(t, path)
+			withUnreadable("Another", "Volume")(t, path)
+		}, isLost},
+		"folders of other programs that cannot be read": {withUnreadable(".Volume", "Volume.tmp", folder.LostAndFound), ""},
+		"nothing": {func(*testing.T, string) {}, ""},
+		"files of others": {func(t *testing.T, path string) {
+			writeFile(t, "other", path, "notes.txt")
+			writeFile(t, "other", path, "Notes", "notes.txt")
+		}, ""},
+		"an empty folder":  {func(t *testing.T, path string) { check(t, os.Mkdir(filepath.Join(path, "Fruits"), 0o755)) }, ""},
+		"only a lock file": {func(t *testing.T, path string) { writeFile(t, "", path, "Fruits", shelf.LockName) }, ""},
+		"a name that no collection has": {func(t *testing.T, path string) {
+			copyTo(t, filepath.Join(path, folder.LostAndFound), elsewhere(t, "Fruits", plain))
+		}, ""},
+	} {
+		for _, isReplica := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, replica %t", name, isReplica), func(t *testing.T) {
+				path := t.TempDir()
+				test.prepare(t, path)
+				f := lock(t, disk.System{}, path)
+				if isReplica {
+					f.SetReplica()
+				}
+				before := everythingIn(t, path)
+				err := f.OpenCollections(plain)
+				if test.problem != "" {
+					if errors.Is(err, folder.ErrListMissing) != (test.problem == isLost) || !errors.Is(err, shelf.ErrUnavailable) || !strings.HasPrefix(err.Error(), test.problem) {
+						t.Errorf("OpenCollections returned %v, want ErrUnavailable with the text %s", err, test.problem)
+					}
+					expectUnchanged(t, path, before)
+					return
+				}
+				check(t, err)
+				if _, isThere, err := register.Read(disk.System{}, path); err != nil || !isThere {
+					t.Errorf("there is a list: %t, %v", isThere, err)
+				}
+			})
+		}
+	}
+}
+
+// A database without a list could not be opened any more as soon as it has a collection.
+func TestFirstListCannotBeWritten(t *testing.T) {
+	path := t.TempDir()
+	isFull := true
+	d := hookedDisk{disk.System{}, func(operation, path string) error {
+		if isFull && operation == "create" && strings.Contains(path, register.FileNames[0]) {
+			return syscall.ENOSPC
+		}
+		return nil
+	}}
+	f := lock(t, d, path)
+	if err := f.OpenCollections(plain); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("OpenCollections returned %v, want ENOSPC", err)
+	}
+	check(t, f.Close())
+	isFull = false
+	create(t, open(t, d, path, plain), "Fruits")
+}
+
+// What is in another folder in the place of the database does not show that this one has lost its list.
+func TestMissingListInReplacedFolder(t *testing.T) {
+	for name, fill := range map[string]func(path string){
+		"a collection": func(path string) { copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", plain)) },
+		"a folder that cannot be read": func(path string) {
+			check(t, errors.Join(os.Mkdir(path, 0o755), os.Symlink("nowhere", filepath.Join(path, "Fruits"))))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db")
+			f := lock(t, disk.System{}, path)
+			check(t, os.Rename(path, path+".away"))
+			fill(path)
+			before := everythingIn(t, path)
+			if err := f.OpenCollections(plain); !errors.Is(err, folder.ErrReplaced) || errors.Is(err, folder.ErrListMissing) {
+				t.Errorf("OpenCollections returned %v, want ErrReplaced", err)
+			}
+			expectUnchanged(t, path, before)
+		})
+	}
 }
 
 // A disk that does not tell letter case apart leads to a similar folder, which is not the missing one.

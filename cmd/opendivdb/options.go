@@ -198,14 +198,23 @@ func (s settings) password(environment func(string) (string, bool)) (string, err
 
 func (s settings) backupKey(environment func(string) (string, bool)) (string, error) {
 	key, err := backupKeySource.read(s.backup.keyFile, environment)
-	if err == nil && key == "" {
-		err = backupKeySource.missing()
+	switch {
+	case err != nil:
+		return "", err
+	case key == "":
+		return "", backupKeySource.missing()
+	case len(key) < shortestBackupKey:
+		return "", fmt.Errorf("the key of the backup from %s has %d characters and needs at least %d, because somebody could guess a shorter one",
+			backupKeySource.origin(), len(key), shortestBackupKey)
 	}
-	return key, err
+	return key, nil
 }
 
-// shortestEncryptionKey is what the package opendivdb asks for. The check here can say where the key comes from.
-const shortestEncryptionKey = 26
+// These are what the packages opendivdb and replication ask for. The checks here can say where the key comes from.
+const (
+	shortestEncryptionKey = 26
+	shortestBackupKey     = 26
+)
 
 func (s settings) databaseWarnings() []string {
 	return append(encryptionKeySource.fileWarnings(s.database.encryptionKeyFile), saltSource.fileWarnings(s.database.saltFile)...)

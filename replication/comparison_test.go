@@ -98,14 +98,17 @@ func loseCollection(t testing.TB, folder, collection string) {
 	forgetCollections(t, folder)
 }
 
-// forgetCollections removes the list of the collections from a closed database. Then nobody knows about those whose folder is not there. A
-// database that never had a collection has no list.
+// forgetCollections lets a closed database lose the list of the collections, and writes it again from the folders that are there. Then nobody
+// knows about the others.
 func forgetCollections(t testing.TB, folder string) {
 	t.Helper()
 	for _, number := range []string{"1", "2"} {
-		if err := os.Remove(filepath.Join(folder, ".opendivdb-collections-"+number)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := os.Remove(filepath.Join(folder, ".opendivdb-collections-"+number)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := opendivdb.RebuildList(opendivdb.Config{Path: folder}); err != nil {
+		t.Fatal(err)
 	}
 }
 

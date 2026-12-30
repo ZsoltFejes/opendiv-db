@@ -76,7 +76,7 @@ The rest of this page is about the package. What it says about documents, filter
 | `ErrInvalidName`, `ErrInvalidFilter` | The name or the ID is not allowed. The query does not fit the documents |
 | `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
 | `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, delete the collection. It is also an `ErrUnavailable` |
-| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read. After an error of the drive, it can still be read, but takes changes only after the database was opened again |
+| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read. After an error of the drive, it can still be read, but takes changes only after the database was opened again. If `Open`, `OpenReplica` or `Promote` returns it, the list of the collections can be damaged or missing, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
 | `ErrListReadable` | There is nothing to rebuild, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
 | `ErrUnreadable`, `ErrWrongKey` | Something is damaged. The key is not that of the database |
 | `ErrInUse`, `ErrClosed`, `ErrSubscriptionClosed` | Another `Database` uses the folder. `Close` was called. The subscription is over |
@@ -228,7 +228,7 @@ IDs, times and content are encrypted with AES-256-GCM. Create the key with `open
 
 ## Rebuilding the list of the collections
 
-A database keeps a list of its collections in the files `.opendivdb-collections-1` and `.opendivdb-collections-2`. If one is damaged, the other one repairs it. If both are damaged, `Open` returns an error. The program `opendivdb` has [a command](docs/server.md#a-damaged-list-of-the-collections) that writes the list again from the folders that are there. In Go, `RebuildList` does the same:
+A database keeps a list of its collections in the files `.opendivdb-collections-1` and `.opendivdb-collections-2`. If one is damaged, the other one repairs it. If both are damaged, or missing although there are collections, `Open`, `OpenReplica` and `Promote` return `ErrUnavailable`. A folder that cannot be read, for example a link to a volume that is away, counts as a collection then, unless its name is `lost+found`, is not valid UTF-8, begins with a dot or ends in `.tmp`. So if only collections with a dot or `.tmp` are left and none of them can be read when the list is lost, nobody notices. `Promote` refuses without collections too. The program `opendivdb` has [a command](docs/server.md#a-damaged-or-missing-list-of-the-collections) that writes the list again from the folders that are there. In Go, `RebuildList` does the same:
 
 ```go
 rebuilt, err := opendivdb.RebuildList(config) // the same config as for Open
@@ -248,6 +248,7 @@ for _, folder := range rebuilt.LeftOut {
 - If your own collections are in `LeftOut` with `ErrWrongKey`, the key or the salt was the wrong one. `RebuildList` never replaces a list that can be read, but returns `ErrListReadable`. So move both files away before you try again.
 - Without encryption, nobody can tell a copied or renamed folder from the original, so it is in the list.
 - Start the live backup again only when no collection is missing on the main copy. Otherwise, it can remove documents that only it still has.
+- Never put an earlier copy of the two files back instead of rebuilding the list. It can call a collection deleted that is in use now, and then its files are removed when the time for restoring is over.
 
 ## Live backup
 
@@ -331,7 +332,7 @@ If the main copy did not answer for more than 30 days, `Run` returns `ErrOutdate
 
 `Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. If the main copy has the wrong folder, correct that and start both programs again. If the backup has the better documents, make it the main copy. Only if the main copy is right, move the folder of the backup away and start the backup with an empty one. Keep the old folder until you have checked the documents.
 
-If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. If the error says that a newer version of the library wrote it, `Open` returns it too. Use that version then, and leave the file where it is. Otherwise, on the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then, but nobody tells you what `Promote` would have returned. A collection that was empty can be missing then. Delete it, or go on without the name.
+`ErrIdentity` with the text that the folder of the database is no longer in its place means that another folder is there now: put the right one back, and nothing else has to be done. If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity` too. If the error says that a newer version of the library wrote it, `Open` returns it too. Use that version then, and leave the file where it is. Otherwise, on the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then, but nobody tells you what `Promote` would have returned. A collection that was empty can be missing then. Delete it, or go on without the name.
 
 ### Making the backup the main copy
 
@@ -344,7 +345,7 @@ if err != nil {
 }
 ```
 
-`promotion` says what you have to know about collections. Look at it before you open the database: `Deleted` has the deleted collections, and for each how much of its time has passed. `Open` removes those whose time is over, by the `KeepDeleted` that you give it. If `IsMissing` is true, there are no documents here, and restoring the collection brings nothing back. `Missing` and `Kept` are collections that the main copy had lost, completely or in part, and `Blocked` those whose files could not be removed. The database has what was copied of the `Missing` ones, which can be nothing, and the documents of the `Kept` ones, unless their folders and the list of the collections were lost here.
+`promotion` says what you have to know about collections. Look at it before you open the database: `Deleted` has the deleted collections, and for each how much of its time has passed. `Open` removes those whose time is over, by the `KeepDeleted` that you give it. If `IsMissing` is true, there are no documents here, and restoring the collection brings nothing back. `Missing` and `Kept` are collections that the main copy had lost, completely or in part, and `Blocked` those whose files could not be removed. The database has what is here of the `Missing` ones, which can be nothing, and the documents of the `Kept` ones, unless their folders were lost here and the list of the collections was rebuilt after that.
 
 `NotHere` are collections of which there is nothing here: their folder was moved away or lost, its volume is away, or they were restored on the main copy and the backup never had their files. They stay missing, so reading and writing return `ErrCollectionMissing`. If you have such a folder, put it back before you open the database. If it is lost, delete the collection with `DeleteCollection`. Its name can be used again when the time in `KeepDeleted` is over and nothing is left in the place of the folder. A backup does not hear of every collection without documents, so some of these can be in no list. They do not exist in the database.
 

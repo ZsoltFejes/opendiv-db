@@ -61,10 +61,16 @@ func (f *Folder) liveEntry(name string, id record.CollectionID) register.Entry {
 	return register.Entry{State: register.Live, ID: id, FinalDeletedAt: f.list.Entry(name).FinalDeletedAt}
 }
 
-// Listed returns what the list of the collections has. It can be called before OpenCollections, and changes nothing.
+// Listed returns what the list of the collections has. It can be called before OpenCollections, and changes nothing. If there is no list, it
+// returns ErrListMissing, also if there is no collection: every folder whose collections were opened has a list. For a list that is damaged, it
+// returns register.ErrUnreadable, which is shelf.ErrUnavailable too.
 func (f *Folder) Listed() (map[string]register.Entry, error) {
 	if f.isOpened() {
 		return f.list.Entries(), nil
 	}
-	return register.Read(f.disk, f.path)
+	entries, isThere, err := register.Read(f.disk, f.path)
+	if err == nil && !isThere {
+		err = f.listIsMissing()
+	}
+	return entries, explainList(err)
 }

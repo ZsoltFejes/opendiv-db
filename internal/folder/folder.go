@@ -128,7 +128,8 @@ func (f *Folder) ForgetCollections() error {
 }
 
 // Absent returns the collections in use that are ErrMissing if OpenCollections is called now, in alphabetical order. It can be called before
-// OpenCollections, and changes nothing. A folder that cannot be read is not absent, because nobody knows what is in it.
+// OpenCollections, and changes nothing. A folder that cannot be read is not absent, because nobody knows what is in it. Its errors are also those
+// of Listed.
 func (f *Folder) Absent() ([]string, error) {
 	listed, err := f.Listed()
 	if err != nil {
@@ -161,6 +162,10 @@ func (f *Folder) Absent() ([]string, error) {
 // record.ErrWrongKey, and the Folder can only be closed. The same is true if it fits none of the deleted ones, unless there is another one
 // whose key nobody can find out.
 //
+// If there is no list of the collections, OpenCollections writes an empty one before anything else. But in these cases, it changes nothing
+// and returns an error that is shelf.ErrUnavailable: ErrListMissing if there are collections, another one if there can be some, because a
+// folder cannot be read and its name does not look like that of another program, and register.ErrUnreadable if the list is damaged.
+//
 // A collection whose creation was interrupted gets the key of settings, whatever that is. So it is only opened when another one could be
 // opened, or if there are no others that could show that the key is wrong.
 //
@@ -171,13 +176,12 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 	if f.isClosed.Load() {
 		return shelf.ErrClosed
 	}
-	var err error
-	if f.list, err = register.Load(placeDisk{Disk: f.disk, checkPlace: f.CheckPlace}, f.path); err != nil {
-		return err
-	}
 	entries, err := f.disk.Entries(f.path)
 	if err != nil {
 		return fmt.Errorf("listing collections: %w", err)
+	}
+	if f.list, err = f.loadList(entries); err != nil {
+		return err
 	}
 	collections := make(map[string]*collection)
 	var all []*collection

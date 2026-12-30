@@ -5,10 +5,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 )
 
 func TestDatabaseFolderWithoutPermission(t *testing.T) {
@@ -50,10 +52,24 @@ func expectOnlyLock(t testing.TB, folder string) {
 	}
 }
 
-func TestOpenLeavesOnlyTheLock(t *testing.T) {
+// expectNoCollection expects that a folder has only what every database has from the start: the file that is locked, and the list of the
+// collections, without which it would not open any more as soon as it has a collection.
+func expectNoCollection(t testing.TB, folder string) {
+	t.Helper()
+	entries, err := os.ReadDir(folder)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	if want := []string{register.FileNames[0], register.FileNames[1], ".opendivdb-database"}; err != nil || !slices.Equal(names, want) {
+		t.Errorf("the folder has %q, %v, want %q", names, err, want)
+	}
+}
+
+func TestNewDatabase(t *testing.T) {
 	folder := t.TempDir()
 	closeNow(t, open(t, opendivdb.Config{Path: folder}))
-	expectOnlyLock(t, folder)
+	expectNoCollection(t, folder)
 }
 
 // A new Linux volume has the folder lost+found, which usually only root can read.

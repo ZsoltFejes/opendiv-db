@@ -131,7 +131,7 @@ func TestDeleteCollectionThatIsNotThere(t *testing.T) {
 			t.Errorf("RestoreCollection(%q) returned %v, want %v", name, err, want)
 		}
 	}
-	expectOnlyLock(t, config.Path)
+	expectNoCollection(t, config.Path)
 }
 
 func TestDeletedCollectionsAreSorted(t *testing.T) {
@@ -441,8 +441,8 @@ func TestDamagedListOfCollections(t *testing.T) {
 		writeFile(t, "damaged", config.Path, name)
 	}
 	before := contents(t, config.Path)
-	if _, err := opendivdb.Open(config); err == nil || !strings.Contains(err.Error(), ".opendivdb-collections-1") {
-		t.Errorf("Open returned %v, want an error with the names of the files", err)
+	if _, err := opendivdb.Open(config); !errors.Is(err, opendivdb.ErrUnavailable) || !strings.Contains(err.Error(), "RebuildList") {
+		t.Errorf("Open returned %v, want ErrUnavailable and what to do", err)
 	}
 	// Open always looks whether it can create files, which changes the time of the folder.
 	after := contents(t, config.Path)

@@ -41,7 +41,8 @@ var (
 	ErrReadOnly = errors.New("database is read-only")
 	// ErrUnavailable reports a collection that cannot be used, for example because its folder is a link that leads nowhere, or that cannot
 	// be changed any more, for example because the drive refused to flush a write. If a write returns it, that write can count after the
-	// database is opened again.
+	// database is opened again. Open, OpenReplica and Promote also return it if the list of the collections is damaged or missing, see
+	// RebuildList.
 	ErrUnavailable = shelf.ErrUnavailable
 	// ErrInUse reports that a folder is used by another program, or by another Database or Replica of this one.
 	ErrInUse = disk.ErrInUse

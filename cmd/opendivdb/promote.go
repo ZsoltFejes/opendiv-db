@@ -69,11 +69,11 @@ func promotionNotes(promotion opendivdb.Promotion) string {
 the time that has passed counts against database.keep_deleted in the settings file of THIS system. If it is over, "opendivdb serve" removes
 the files at once. CHECK THAT SETTING BEFORE YOU START "opendivdb serve". What was written just before the deletion can be missing here.`, restorable) +
 		listing("These collections were deleted too, but there are NO documents of them here. Restoring them here brings nothing back:", empty) +
-		listing("These collections were missing on the main copy although nobody had deleted them. This database has what was copied before,\n"+
+		listing("These collections were missing on the main copy although nobody had deleted them. This database has what is here of them,\n"+
 			"which can be nothing:",
 			quoted(promotion.Missing)) +
 		listing("These collections have documents here that the main copy did not have any more, although the backup never heard that they were deleted.\n"+
-			"Only if the list of the collections and their folders were lost here, there can be nothing of them:",
+			"Only if their folders were lost here and the list of the collections was rebuilt after that, there can be nothing of them:",
 			quoted(promotion.Kept)) +
 		listing("These collections were deleted for ever, but their files could not be removed. Nobody can use the names until that is done.\n"+
 			`"opendivdb serve" goes on trying, and its log says what is in the way:`, quoted(promotion.Blocked)) +

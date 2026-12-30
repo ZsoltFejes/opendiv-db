@@ -414,15 +414,14 @@ func TestUnknownMark(t *testing.T) {
 	}
 }
 
-// Without its list, the replica does not know which deletions it took over, so it keeps everything.
+// With a list that was rebuilt, the replica does not know which deletions it took over, so it keeps everything.
 func TestReplicaLostItsList(t *testing.T) {
 	path := t.TempDir()
 	f := openReplica(t, disk.System{}, path)
 	starts["deleted first, files"](t, f)
 	check(t, f.Close())
-	for _, name := range register.FileNames {
-		check(t, os.Remove(filepath.Join(path, name)))
-	}
+	removeList(t, path)
+	rebuildList(t, path)
 	f = openReplica(t, disk.System{}, path)
 	if taken := takeOver(t, f, fruits(goneFirst)); !slices.Equal(taken.Missed, []string{"Fruits"}) {
 		t.Errorf("TakeOver did %+v", taken)

@@ -34,7 +34,8 @@ type Replica struct {
 
 // OpenReplica returns the replica described by config. The folder must be one that OpenReplica created before, or have
 // nothing in it except files whose names start with a dot and the folder lost+found of a new Linux volume; otherwise
-// OpenReplica returns ErrNotReplica and leaves the folder as it is. It returns ErrInUse if somebody else uses the folder.
+// OpenReplica returns ErrNotReplica and leaves the folder as it is. It returns ErrInUse if somebody else uses the folder, and
+// ErrUnavailable if the list of the collections is damaged, or missing although there are collections, see RebuildList.
 func OpenReplica(config Config) (*Replica, error) {
 	return openReplica(disk.System{}, config)
 }
@@ -292,7 +293,8 @@ func (r *Replica) Settle(damage *DamageError) error {
 }
 
 // Promote turns the folder of a replica into an ordinary database, which programs can open with Open and write to. It returns ErrInUse if the
-// replica is open, and ErrNotReplica for every other folder. How old the replica is does not matter.
+// replica is open, and ErrNotReplica for every other folder. How old the replica is does not matter. If its list of the collections is damaged
+// or missing, nobody knows what the Promotion must say, so Promote returns ErrUnavailable. Then use RebuildList first.
 //
 // A collection that is missing in the replica is missing in the database too, see Promotion.NotHere. Promote changes no collection.
 //
@@ -310,12 +312,12 @@ func Promote(path string) (Promotion, error) {
 type Promotion struct {
 	// Deleted are the collections that were deleted on the main copy, and that RestoreCollection can bring back.
 	Deleted []PromotedDeletion
-	// Missing are the collections that the main copy missed although nobody had deleted them. The database has what was copied before, which
+	// Missing are the collections that the main copy missed although nobody had deleted them. The database has what is here of them, which
 	// can be nothing. Then the collection does not exist, and the next write creates it.
 	Missing []string
 	// Kept are the collections with documents that the main copy did not have any more, although the replica never heard that somebody deleted
-	// them. The database has them, unless their folders and the list of the collections were lost here. Then the collections do not exist, and
-	// the next write creates them.
+	// them. The database has them, unless their folders were lost here and RebuildList wrote the list of the collections after that. Then
+	// the collections do not exist, and the next write creates them.
 	Kept []string
 	// Blocked are the deleted collections whose time was over and whose files could not be removed, for example because the volume was away.
 	// Nobody can restore them or use the name. The database goes on trying when it is open, and Collection.Check says what is in the way.

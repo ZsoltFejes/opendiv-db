@@ -14,7 +14,7 @@ data/
     Customers/
 ```
 
-A collection can also be a link to a folder on another volume. The files that begin with `.opendivdb-` belong to the whole database, so copy them with the collections. Without the list, all collections that are there are in use again, also deleted ones.
+A collection can also be a link to a folder on another volume. The files that begin with `.opendivdb-` belong to the whole database, so copy them with the collections.
 
 [The list of the collections](#the-list-of-the-collections) and [the identity file](#the-identity-file) are described below. The lock file is empty.
 
@@ -216,7 +216,9 @@ The library refuses names that it does not know, because they come from a newer 
 
 ### The list of the collections
 
-`.opendivdb-collections-1` and `.opendivdb-collections-2` have the same content. For each change, both are written anew under a name that ends in `.new`, flushed, and renamed one after the other. So one of them is complete at any time. If they differ, the one with the higher number counts. If neither can be read, the database does not open until [the list is written again](../README.md#rebuilding-the-list-of-the-collections) from the folders that are there.
+`.opendivdb-collections-1` and `.opendivdb-collections-2` have the same content. For each change, both are written anew under a name that ends in `.new`, flushed, and renamed one after the other. So one of them is complete at any time. If they differ, the one with the higher number counts.
+
+A new database gets an empty list when it is opened, before it can have a collection. So if there are collections and neither file, the list was lost. Then the database does not open until [the list is written again](../README.md#rebuilding-the-list-of-the-collections) from the folders that are there. The same is true if both files are damaged, also without collections. If neither file is there and a folder cannot be read, it can be a collection, for example on a volume that is away. Then the database does not open and the list cannot be written again until the folder is back or was moved away. The README says [which names are an exception](../README.md#rebuilding-the-list-of-the-collections).
 
 | Bytes | Content |
 |---|---|

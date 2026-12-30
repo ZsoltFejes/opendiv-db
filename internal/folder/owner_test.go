@@ -130,10 +130,9 @@ func TestEarlierListAndNewCollection(t *testing.T) {
 	}
 	f = open(t, disk.System{}, path, plain)
 	expectNotRemoved(t, f, "Fruits", filepath.Join(path, "Fruits"), shelf.ErrUncertain)
-	for _, name := range register.FileNames {
-		check(t, os.Remove(filepath.Join(path, name)))
-	}
+	removeList(t, path)
 	check(t, f.Close())
+	rebuildList(t, path)
 	expectCollection(t, open(t, disk.System{}, path, plain), "Fruits")
 }
 
@@ -257,6 +256,7 @@ func TestRemoveWithLinkOfRemovedCollection(t *testing.T) {
 // On a volume, there can be folders of the operating system that nobody else can read. They must not keep the files for ever.
 func TestRemoveNextToUnreadableFolder(t *testing.T) {
 	path := t.TempDir()
+	newDatabase(t, path)
 	for _, name := range []string{".Trashes", "lost+found", "Unreadable"} {
 		check(t, os.Mkdir(filepath.Join(path, name), 0))
 	}
@@ -368,10 +368,9 @@ func TestListHasIDs(t *testing.T) {
 	create(t, f, "Fruits")
 	expectID("after creating", register.Live, fruits)
 	check(t, f.Close())
-	// Without a list, it is found.
-	for _, name := range register.FileNames {
-		check(t, os.Remove(filepath.Join(path, name)))
-	}
+	// If it is not in the list, it is found.
+	removeList(t, path)
+	check(t, register.Create(disk.System{}, path, nil))
 	f = open(t, disk.System{}, path, plain)
 	expectID("after finding", register.Live, fruits)
 	check(t, f.Close())
@@ -414,6 +413,7 @@ func TestListHasIDs(t *testing.T) {
 // A collection that nobody can open has an ID too.
 func TestDeleteAndRemoveUnusable(t *testing.T) {
 	path := t.TempDir()
+	check(t, register.Create(disk.System{}, path, nil))
 	copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", withKeys(newKeys(t, "a"))))
 	copyTo(t, filepath.Join(path, "Orders"), elsewhere(t, "Orders", plain))
 	f := open(t, disk.System{}, path, plain)
@@ -479,6 +479,7 @@ func TestWrongKeyForDeletedCollections(t *testing.T) {
 	}
 	// One that can be used says more.
 	path := t.TempDir()
+	check(t, register.Create(disk.System{}, path, nil))
 	copyTo(t, filepath.Join(path, "Fruits"), elsewhere(t, "Fruits", withKeys(newKeys(t, "a"))))
 	copyTo(t, filepath.Join(path, "Orders"), elsewhere(t, "Orders", plain))
 	f := open(t, disk.System{}, path, plain)

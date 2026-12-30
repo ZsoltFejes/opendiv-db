@@ -17,7 +17,7 @@ const usage = `Usage:
   opendivdb serve         --config FILE    runs the database
   opendivdb backup        --config FILE    runs a live backup of a database on another system
   opendivdb promote       --config FILE    makes the backup an ordinary database; the backup must be stopped
-  opendivdb rebuild-list  --config FILE    writes a damaged list of the collections again; the program that uses the database must be stopped
+  opendivdb rebuild-list  --config FILE    writes a damaged or missing list of the collections again; the program that uses the database must be stopped
   opendivdb version
 
 While serve runs, these commands work with its database, on the same system and with the same settings:

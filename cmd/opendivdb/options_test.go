@@ -14,6 +14,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/replication"
 	"github.com/ZsoltFejes/opendiv-db/v4/server"
 )
 
@@ -184,6 +185,8 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 		"no password":                 {[]command{serve}, minimalSettings, without("OPENDIVDB_PASSWORD"), []string{"password_file", "OPENDIVDB_PASSWORD"}},
 		"no key of the backup":        {[]command{backup}, minimalSettings, without("OPENDIVDB_BACKUP_KEY"), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
 		"no key for backups":          {[]command{serve}, strings.Replace(minimalSettings, "main:", "listen:", 1), without("OPENDIVDB_BACKUP_KEY"), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY"}},
+		"short key of the backup":     {[]command{backup}, minimalSettings, append(without("OPENDIVDB_BACKUP_KEY"), "OPENDIVDB_BACKUP_KEY", shortKey), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY", "25 characters", "at least 26"}},
+		"short key for backups":       {[]command{serve}, strings.Replace(minimalSettings, "main:", "listen:", 1), append(without("OPENDIVDB_BACKUP_KEY"), "OPENDIVDB_BACKUP_KEY", shortKey), []string{"backup.key_file", "OPENDIVDB_BACKUP_KEY", "25 characters", "at least 26"}},
 		"no encryption":               {[]command{serve, backup, rebuild}, minimalSettings, without("OPENDIVDB_ENCRYPTION_KEY"), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "\"encrypted: false\" below \"database:\""}},
 		"key without encryption":      {[]command{serve, backup, rebuild}, unencrypted, testVariables, []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "database.encrypted"}},
 		"empty key":                   {[]command{serve, backup, rebuild}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", ""), []string{"OPENDIVDB_ENCRYPTION_KEY", "empty"}},
@@ -215,6 +218,21 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 			if files, err := os.ReadDir(folder); err != nil || len(files) != 1 {
 				t.Errorf("%s: command %d left something behind: %v, %v", name, i, files, err)
 			}
+		}
+	}
+}
+
+// The same for the key of the backup. If the program accepted one that the package refuses, it would blame the folder of the database.
+func TestShortestBackupKey(t *testing.T) {
+	for _, key := range []string{shortKey, shortKey + "s"} {
+		loaded, folder := loadText(t, minimalSettings)
+		_, optionsErr := loaded.forBackup(environment("OPENDIVDB_BACKUP_KEY", key, "OPENDIVDB_ENCRYPTION_KEY", testKey))
+		opened, openErr := replication.OpenBackup(opendivdb.Config{Path: filepath.Join(folder, "data")}, "db.example:7400", key)
+		if openErr == nil {
+			openErr = opened.Close()
+		}
+		if isAccepted := len(key) == shortestBackupKey; (optionsErr == nil) != isAccepted || (openErr == nil) != isAccepted {
+			t.Errorf("a key with %d characters: the program returned %v, and the package %v", len(key), optionsErr, openErr)
 		}
 	}
 }

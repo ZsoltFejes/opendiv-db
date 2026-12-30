@@ -156,3 +156,27 @@ func TestRemoveFolderLeavesLinks(t *testing.T) {
 		t.Errorf("the folder has %v, %v, want the link and its target", entries, err)
 	}
 }
+
+// While a program starts another one, that has a copy of each open file for a moment. It must not keep the lock.
+func TestClosedLockIsFreeAlthoughACopyIsOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	lock, err := disk.System{}.Lock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err := syscall.Dup(int(lock.(interface{ Fd() uintptr }).Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(copied)
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := disk.System{}.Lock(path)
+	if err != nil {
+		t.Fatalf("after Close, Lock returned %v", err)
+	}
+	if err := again.Close(); err != nil {
+		t.Error(err)
+	}
+}

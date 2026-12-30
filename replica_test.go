@@ -357,7 +357,7 @@ func TestFolderBecomesReplicaWhileOpen(t *testing.T) {
 	if _, err := opendivdb.OpenReplica(config); !errors.Is(err, opendivdb.ErrInUse) {
 		t.Errorf("OpenReplica returned %v, want ErrInUse", err)
 	}
-	expectOnlyLock(t, config.Path)
+	expectNoCollection(t, config.Path)
 	write(t, database.Collection("Fruits"), "apple", 1)
 	openSource(t, database)
 }
