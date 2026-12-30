@@ -41,7 +41,7 @@ func withoutList(t testing.TB, settings func(string) shelf.Settings, names ...st
 		create(t, f, name)
 	}
 	check(t, f.Close())
-	listed, err := register.Read(disk.System{}, path)
+	listed, _, err := register.Read(disk.System{}, path)
 	check(t, err)
 	for _, name := range register.FileNames {
 		writeFile(t, "damaged", path, name)
@@ -94,7 +94,7 @@ func expectRebuilt(
 		t.Errorf("RebuildList left out %v, want %v", states, reasons)
 	}
 	check(t, locked.Close())
-	if entries, err := register.Read(disk.System{}, path); err != nil || !maps.Equal(entries, want) {
+	if entries, _, err := register.Read(disk.System{}, path); err != nil || !maps.Equal(entries, want) {
 		t.Errorf("the list has %v, %v, want %v", entries, err, want)
 	}
 }
@@ -203,7 +203,7 @@ func TestRebuildListAfterEveryInterruption(t *testing.T) {
 						create(t, f, name)
 					}
 					check(t, f.Close())
-					want, err := register.Read(d, "db")
+					want, _, err := register.Read(d, "db")
 					check(t, err)
 					for _, name := range register.FileNames {
 						d.SetContent("db/"+name, content)
@@ -220,7 +220,7 @@ func TestRebuildListAfterEveryInterruption(t *testing.T) {
 					} else {
 						d.Restart()
 					}
-					entries, _ := register.Read(d, "db")
+					entries, _, _ := register.Read(d, "db")
 					isWhole := maps.Equal(entries, want)
 					if !isWhole && (isDone || len(entries) > 0) {
 						t.Fatalf("stopped after %d operations, the list has %v, want %v", operations, entries, want)

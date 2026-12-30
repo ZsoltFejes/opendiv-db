@@ -118,8 +118,9 @@ func (v *version) next(entries map[string]Entry) *version {
 
 // Register is the list of one database. It is safe for concurrent use. Reading never waits for the drive.
 type Register struct {
-	disk   disk.Disk
-	folder string
+	disk    disk.Disk
+	folder  string
+	isThere bool
 	// current is replaced only with mutex held.
 	current atomic.Pointer[version]
 
@@ -132,14 +133,15 @@ type Register struct {
 	isClosed  bool
 }
 
-// Load reads the list in a folder. It is empty if there is none. If one copy is missing, damaged or older, Load writes it again, but it is no
-// error if that fails. It returns ErrUnreadable or ErrNewerVersion if it cannot use the list, and changes nothing then.
+// Load reads the list in a folder. It is empty if there is none, see IsThere. If one copy is missing, damaged or older, Load writes it again,
+// but it is no error if that fails. It returns ErrUnreadable or ErrNewerVersion if it cannot use the list, and changes nothing then.
 func Load(d disk.Disk, folder string) (*Register, error) {
 	r := &Register{disk: d, folder: folder}
 	contents, latest, isThere, err := r.read()
 	if err != nil {
 		return nil, err
 	}
+	r.isThere = isThere
 	r.revision = contents[latest].revision
 	r.current.Store(firstVersion(contents[latest].entries))
 	if isThere && contents[0].revision != contents[1].revision {
@@ -161,8 +163,8 @@ func CheckLost(d disk.Disk, folder string) error {
 	return err
 }
 
-// Create writes a new list into a folder whose list is lost. It is on the drive when Create returns nil. With an error of CheckLost, nothing
-// was changed. After another one, the new list can be in its place already, and is complete then.
+// Create writes a new list into a folder that has none, or whose list is lost. It is on the drive when Create returns nil. With an error of
+// CheckLost, nothing was changed. After another one, the new list can be in its place already, and is complete then.
 func Create(d disk.Disk, folder string, entries map[string]Entry) error {
 	if err := CheckLost(d, folder); err != nil {
 		return err
@@ -172,13 +174,13 @@ func Create(d disk.Disk, folder string, entries map[string]Entry) error {
 	return r.write(maps.Clone(entries))
 }
 
-// Read returns the list in a folder and never changes anything. Its errors are those of Load.
-func Read(d disk.Disk, folder string) (map[string]Entry, error) {
-	contents, latest, _, err := (&Register{disk: d, folder: folder}).read()
+// Read returns the list in a folder and whether there is one. It never changes anything. Its errors are those of Load.
+func Read(d disk.Disk, folder string) (entries map[string]Entry, isThere bool, err error) {
+	contents, latest, isThere, err := (&Register{disk: d, folder: folder}).read()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return contents[latest].entries, nil
+	return contents[latest].entries, isThere, nil
 }
 
 // read returns both copies and which of them counts. If there is none, isThere is false, and an empty one counts.
@@ -205,11 +207,9 @@ func (r *Register) read() (contents [2]content, latest int, isThere bool, err er
 	switch {
 	case latest >= 0:
 	case isThere:
-		return contents, 0, false, fmt.Errorf("%w: neither %s nor %s in %s can be read. This loses no document: remove both files. "+
-			"Then every collection whose folder is there is in use again, also those that were deleted, and nobody notices those that are missing. "+
-			"An earlier copy of the files can call a collection deleted that is in use now, and its files would be removed when the time is over. "+
-			"So if you put one back, check DeletedCollections at once",
-			ErrUnreadable, FileNames[0], FileNames[1], r.folder)
+		// Programs print this error, so it does not say where the database is.
+		return contents, 0, false, fmt.Errorf(`%w: neither %s nor %s can be read. "opendivdb rebuild-list" or RebuildList writes it again`,
+			ErrUnreadable, FileNames[0], FileNames[1])
 	default:
 		contents[0].entries, latest = map[string]Entry{}, 0
 	}
@@ -245,6 +245,9 @@ func (r *Register) repair(number int) {
 	}
 	r.unsettled = err
 }
+
+// IsThere reports whether Load found a list.
+func (r *Register) IsThere() bool { return r.isThere }
 
 // Entry returns what the list has about a collection. It is empty if there is nothing.
 func (r *Register) Entry(name string) Entry { return r.current.Load().entries[name] }

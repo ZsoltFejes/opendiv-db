@@ -101,18 +101,27 @@ func (System) FlushFolder(path string) error {
 
 type systemLock struct{ *os.File }
 
+// Close unlocks the file before it closes it. Closing alone is not enough while this program starts another one, because that has a copy of
+// each open file for a moment, and the lock would only end with the last copy.
+func (l systemLock) Close() error {
+	return errors.Join(flock(l.File, syscall.LOCK_UN), l.File.Close())
+}
+
+func flock(file *os.File, operation int) error {
+	for {
+		if err := syscall.Flock(int(file.Fd()), operation); !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
 // Lock locks a file.
 func (System) Lock(path string) (Lock, error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, filePermissions)
 	if err != nil {
 		return nil, err
 	}
-	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if !errors.Is(err, syscall.EINTR) {
-			break
-		}
-	}
+	err = flock(file, syscall.LOCK_EX|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		err = ErrInUse
 	}

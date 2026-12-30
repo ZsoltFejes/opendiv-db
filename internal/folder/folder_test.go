@@ -16,6 +16,7 @@ import (
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -155,6 +156,7 @@ func TestLinkedCollectionIsInUse(t *testing.T) {
 	for _, name := range []string{"first", "second"} {
 		check(t, os.Mkdir(filepath.Join(top, name), 0o755))
 		check(t, os.Symlink(shared, filepath.Join(top, name, "Fruits")))
+		check(t, register.Create(disk.System{}, filepath.Join(top, name), nil))
 	}
 	databases = append(databases, open(t, disk.System{}, filepath.Join(top, "first"), plain))
 	create(t, databases[0], "Fruits")
@@ -223,6 +225,7 @@ func TestSimilarNames(t *testing.T) {
 func TestOccupiedByOtherThings(t *testing.T) {
 	for name, path := range testFolders(t) {
 		t.Run(name, func(t *testing.T) {
+			newDatabase(t, path)
 			writeFile(t, "a file", path, "Apple")
 			check(t, os.Mkdir(filepath.Join(path, "Pear"), 0o755)) // It is empty, so it is no collection.
 			check(t, os.Symlink(filepath.Join(path, "nowhere"), filepath.Join(path, "Plum")))
@@ -282,8 +285,8 @@ func TestNamesThatTheDiskRefuses(t *testing.T) {
 		if _, err := opened.CreateCollection("k\u00e9k"); !errors.Is(err, folder.ErrInvalidName) {
 			t.Errorf("CreateCollection returned %v, want ErrInvalidName", err)
 		}
-		if entries, err := d.Entries("db"); err != nil || len(entries) != 1 {
-			t.Errorf("the folder has %v, %v, want only the lock", entries, err)
+		if entries, err := d.Entries("db"); err != nil || len(entries) != 3 {
+			t.Errorf("the folder has %v, %v, want only the lock and the list", entries, err)
 		}
 		create(t, opened, "ke\u0301k")
 	})
@@ -317,8 +320,8 @@ func TestPermissions(t *testing.T) {
 			}
 			check(t, os.Chmod(path, 0o755))
 			opened := open(t, disk.System{}, path, plain) // The lock must be free again.
-			if entries, err := os.ReadDir(path); err != nil || len(entries) != 1 {
-				t.Errorf("the folder has %v, %v, want only the lock", entries, err)
+			if entries, err := os.ReadDir(path); err != nil || len(entries) != 3 {
+				t.Errorf("the folder has %v, %v, want only the lock and the list", entries, err)
 			}
 			check(t, opened.Close())
 		})
@@ -408,7 +411,8 @@ func TestLookNow(t *testing.T) {
 		create(t, used, "Empty")
 		create(t, used, "Link")
 		check(t, used.Close())
-		check(t, os.MkdirAll(filepath.Join(path, "Empty"), 0o755))
+		newDatabase(t, path)
+		check(t, os.Mkdir(filepath.Join(path, "Empty"), 0o755))
 		check(t, os.Symlink("nowhere", filepath.Join(path, "Link")))
 		opened := open(t, disk.System{}, path, plain)
 		// No time passes, so both were just tried.
@@ -439,7 +443,7 @@ func TestArrivalsAreAnnounced(t *testing.T) {
 			create(t, used, name)
 		}
 		check(t, used.Close())
-		check(t, os.Mkdir(path, 0o755))
+		check(t, errors.Join(os.Mkdir(path, 0o755), register.Create(disk.System{}, path, nil)))
 		arrive := func(name string) {
 			check(t, errors.Join(os.RemoveAll(filepath.Join(path, name)), os.Rename(filepath.Join(original, name), filepath.Join(path, name))))
 			time.Sleep(time.Second)
@@ -518,6 +522,7 @@ func TestVolumeArrivesBeforeAWrite(t *testing.T) {
 func TestUnusedFolderIsRemoved(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := t.TempDir()
+		newDatabase(t, path)
 		check(t, os.Mkdir(filepath.Join(path, "Empty"), 0o755))
 		check(t, os.Symlink(filepath.Join(path, "nowhere"), filepath.Join(path, "Link")))
 		opened := open(t, disk.System{}, path, plain)
@@ -543,7 +548,7 @@ func TestLinkThatLeadsNowhereIsTriedAgain(t *testing.T) {
 		used := open(t, disk.System{}, filepath.Join(top, "original"), plain)
 		create(t, used, "Fruits")
 		check(t, used.Close())
-		check(t, os.Mkdir(path, 0o755))
+		newDatabase(t, path)
 		check(t, os.Symlink(away, filepath.Join(path, "Fruits")))
 		opened := open(t, disk.System{}, path, plain)
 		expectError(t, opened, "Fruits", shelf.ErrUnavailable, fs.ErrNotExist)

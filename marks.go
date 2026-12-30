@@ -46,7 +46,7 @@ func newMark(collection string, listed register.Entry) CollectionMark {
 }
 
 // Marks returns the marks of all collections that the database has, or had, in alphabetical order. A collection without a mark never
-// existed, or its creation has just ended, or the list of the collections was lost.
+// existed, or its creation has just ended, or RebuildList did not find it.
 //
 // The marks belong to the revision that is returned with them, see MarksRevision.
 func (s *Source) Marks() (marks []CollectionMark, revision uint64, err error) {

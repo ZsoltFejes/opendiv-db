@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/replication"
 )
 
@@ -39,7 +37,7 @@ func backup(ctx context.Context, options backupOptions, log *slog.Logger) error 
 	clock := newStopClock(ctx)
 	opened, err := replication.OpenBackup(options.database(), options.mainAddress, options.key())
 	if err != nil {
-		return copyingProblem("the backup", err)
+		return folderProblem(err)
 	}
 	database := databaseFolder{Closer: opened, path: filepath.Clean(options.database().Path)}
 	if err := database.logUnusable(opened.Database(), log); err != nil {
@@ -92,17 +90,4 @@ func (f following) follow(ctx context.Context) error {
 	}
 	logStop(f.log, context.Cause(ctx), "not_copied", written.notCopiedAtEnd())
 	return closeErr
-}
-
-// copyingProblem explains an error of replication.OpenBackup or replication.NewServer. What does not come from the folder is a
-// problem of the key, which part needs.
-func copyingProblem(part string, err error) error {
-	_, isFromDisk := errors.AsType[*fs.PathError](err)
-	for _, ofFolder := range []error{opendivdb.ErrWrongKey, opendivdb.ErrReplica, opendivdb.ErrNotReplica, opendivdb.ErrIdentity, opendivdb.ErrInUse} {
-		isFromDisk = isFromDisk || errors.Is(err, ofFolder)
-	}
-	if isFromDisk {
-		return folderProblem(err)
-	}
-	return fmt.Errorf("%s, with the key from %s: %w", part, backupKeySource.origin(), err)
 }

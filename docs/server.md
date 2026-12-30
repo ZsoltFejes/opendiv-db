@@ -364,7 +364,7 @@ A renewed certificate is used only after `serve` was started again. Subscription
 opendivdb serve         --config FILE    runs the database
 opendivdb backup        --config FILE    runs a live backup of a database on another system
 opendivdb promote       --config FILE    makes the backup an ordinary database; the backup must be stopped
-opendivdb rebuild-list  --config FILE    writes a damaged list of the collections again; the program that uses the database must be stopped
+opendivdb rebuild-list  --config FILE    writes a damaged or missing list of the collections again; the program that uses the database must be stopped
 opendivdb version
 
 opendivdb collections         --config FILE         lists the collections, also the deleted ones that can be restored
@@ -613,7 +613,7 @@ And **never delete a folder of a database** before you have looked for the docum
 | The computer or the drive of the backup is broken | The main copy is not affected. Do steps 2 to 4 of [Live backup](#live-backup) with another one |
 | `the backup stopped to protect its documents` | [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
 | `its file .opendivdb-identity is damaged or from another version of the program` | [A damaged identity file](#a-damaged-identity-file). After a power failure, go to [that section](#after-a-power-failure) first too |
-| `the list of the collections is damaged` | [A damaged list of the collections](#a-damaged-list-of-the-collections). After a power failure, go to [that section](#after-a-power-failure) first too |
+| `the list of the collections is damaged` or `is missing` | [A damaged or missing list of the collections](#a-damaged-or-missing-list-of-the-collections). After a power failure, go to [that section](#after-a-power-failure) first too |
 
 ### The main copy is gone
 
@@ -790,9 +790,9 @@ The main copy is another database than before, or an earlier state of it. Nothin
 - **On the backup:** Move the folder `data` away and start `backup` again.
 - **On the backup, and the main copy is gone:** Move only the file away. The folder is an ordinary database then, so leave out `promote` and start `serve`. Set `database.keep_deleted` to `never` before, because nobody tells you which deleted collections it would remove. A collection that was empty can be missing then. Delete it, or go on without the name.
 
-### A damaged list of the collections
+### A damaged or missing list of the collections
 
-`serve`, `backup` and `promote` end with `the list of the collections is damaged` if neither `.opendivdb-collections-1` nor `.opendivdb-collections-2` can be read. The documents are not affected. `rebuild-list` writes the list again from the folders that are there. [Rebuilding the list of the collections](../README.md#rebuilding-the-list-of-the-collections) says which ones it takes. On the main copy:
+`serve`, `backup` and `promote` end with `the list of the collections is damaged` if neither `.opendivdb-collections-1` nor `.opendivdb-collections-2` can be read, and with `the list of the collections is missing` if there are collections, but both files are gone. `promote` says that without collections too. If the message also says `nobody can say whether` and a name, that folder cannot be read. Bring it back first, for example by connecting its volume. If it is no collection, move it away. The documents are not affected. `rebuild-list` writes the list again from the folders that are there. [Rebuilding the list of the collections](../README.md#rebuilding-the-list-of-the-collections) says which ones it takes. On the main copy:
 
 1. Stop `backup` if there is one.
 2. Put everything in its place, for example connect all volumes.
@@ -1015,7 +1015,7 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `the folder in database.path cannot be used for a backup` | It is an ordinary database, and maybe the only one with some of its documents. Never delete it. Move it away, or set `database.path` to another folder |
 | `the folder in database.path is not the folder of a backup` | `promote` was used already, or `database.path` is wrong. Nothing was changed |
 | `the folder in database.path cannot be used, because its file .opendivdb-identity is damaged or from another version of the program` | See [A damaged identity file](#a-damaged-identity-file) |
-| `the list of the collections is damaged` | See [A damaged list of the collections](#a-damaged-list-of-the-collections) |
+| `the list of the collections is damaged` or `is missing` | See [A damaged or missing list of the collections](#a-damaged-or-missing-list-of-the-collections) |
 | `the folder in database.path was not changed`, with `the list of the collections can be read, so there is nothing to rebuild` | `rebuild-list` is not needed. The error says what to do if you have to run it again, for example after a wrong key |
 | `the backup is outdated and cannot follow the main copy any more` | See [Live backup](#live-backup) |
 | `the backup stopped to protect its documents`, with `the main copy is not the database that was copied before` or `the main copy was restored to an earlier state than the backup has` | See [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |

@@ -118,6 +118,21 @@ func TestEntriesAreThereAgain(t *testing.T) {
 	}
 }
 
+// Whoever loads an empty list must be able to tell it from one that is lost.
+func TestIsThere(t *testing.T) {
+	d := newDisk(t, 1)
+	if load(t, d).IsThere() {
+		t.Error("without a file, there is a list")
+	}
+	check(t, register.Create(d, folder, nil))
+	for _, content := range [][]byte{d.Content(path(0)), []byte("damaged"), nil} {
+		d.SetContent(path(0), content)
+		if !load(t, d).IsThere() {
+			t.Errorf("with %q in the first copy and an empty list in the second one, there is no list", content)
+		}
+	}
+}
+
 // What somebody does with the entries of one moment must not change the list.
 func TestEntriesAreACopy(t *testing.T) {
 	list := load(t, newDisk(t, 1))
@@ -225,7 +240,9 @@ func TestDriveCannotReadOneCopy(t *testing.T) {
 }
 
 func TestNoCopyIsReadable(t *testing.T) {
-	const lossless, warning = "remove both files", "DeletedCollections" // An earlier copy can call a collection deleted that is in use now.
+	// Programs print this text, so it must not say where the database is.
+	const text = "the list of the collections is damaged: neither .opendivdb-collections-1 nor .opendivdb-collections-2 can be read. " +
+		`"opendivdb rebuild-list" or RebuildList writes it again`
 	d, _, later, _, _ := twoVersions(t)
 	for name, contents := range map[string][2][]byte{
 		"both damaged":             {damaged(later[0], 30, 1), damaged(later[1], 60, 1)},
@@ -238,9 +255,8 @@ func TestNoCopyIsReadable(t *testing.T) {
 			d.Restart()
 			before := d.Operations()
 			_, err := register.Load(d, folder)
-			if !errors.Is(err, register.ErrUnreadable) || !strings.Contains(err.Error(), register.FileNames[0]) ||
-				!strings.Contains(err.Error(), register.FileNames[1]) || !strings.Contains(err.Error(), lossless) || !strings.Contains(err.Error(), warning) {
-				t.Errorf("Load returned %v, want ErrUnreadable with both names and what to do", err)
+			if !errors.Is(err, register.ErrUnreadable) || err.Error() != text {
+				t.Errorf("Load returned %v, want ErrUnreadable with the text %s", err, text)
 			}
 			if d.Operations() != before {
 				t.Error("Load changed something")

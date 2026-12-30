@@ -294,10 +294,9 @@ func TestRenamedFolderWithoutList(t *testing.T) {
 	replica = openReplica(t, config)
 	expectForeignFiles(t, replica.Database(), "Obst", "Obst")
 	promote(t, replica, config.Path)
-	for _, list := range []string{".opendivdb-collections-1", ".opendivdb-collections-2"} {
-		if err := os.Remove(filepath.Join(config.Path, list)); err != nil {
-			t.Fatal(err)
-		}
+	removeList(t, config)
+	if _, err := opendivdb.RebuildList(config); err != nil {
+		t.Fatal(err)
 	}
 	database := open(t, config)
 	expectForeignFiles(t, database, "Obst", "Obst")

@@ -40,7 +40,11 @@ type Database struct {
 
 // Open returns the database described by config and creates its folder if it does not exist. It returns ErrInUse if somebody else uses the
 // folder, ErrWrongKey if the database has documents but config has the wrong key for them, and ErrReplica if the folder belongs to a replica.
-// If a newer version of this library wrote the identity file, nobody knows whether it does, and Open returns ErrIdentity.
+// If a newer version of this library wrote the identity file, nobody knows whether it does, and Open returns ErrIdentity. It does the same if
+// another folder takes the place of this one at that moment.
+// If the list of the collections is damaged, or missing although there are collections, Open returns ErrUnavailable, see RebuildList. A folder
+// that cannot be read counts as a collection then, unless its name is lost+found, is not valid UTF-8,
+// begins with a dot or ends in .tmp.
 // It also returns an error if the program has no permission to list the folder or to create files in it.
 //
 // A collection that cannot be used does not keep Open from returning the others: Database.Collections says which ones these are.
@@ -88,7 +92,7 @@ func openDatabase(d disk.Disk, config Config, wanted access) (*Database, error) 
 	}
 	documents, err := newRepository(locked, keysFor, config, wanted.isReadOnly)
 	if err != nil {
-		return nil, errors.Join(err, locked.Close())
+		return nil, errors.Join(identityError(err), locked.Close())
 	}
 	return &Database{path: path, repository: documents}, nil
 }

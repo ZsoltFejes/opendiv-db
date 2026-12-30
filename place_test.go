@@ -2,6 +2,7 @@ package opendivdb
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -61,10 +62,10 @@ func TestSourceOfAnotherDatabase(t *testing.T) {
 	}
 }
 
-// swappingDisk calls swap once after something has looked at the place of the folder or listed it.
+// swappingDisk calls swap once after something has looked at the place of the folder, listed it, or completed the list of the collections.
 type swappingDisk struct {
 	disk.System
-	swapAfterCheck, swapAfterEntries func()
+	swapAfterCheck, swapAfterEntries, swapAfterList func()
 }
 
 func callOnce(function *func()) {
@@ -82,6 +83,13 @@ func (d *swappingDisk) InPlace(path string, lock disk.Lock) (bool, error) {
 func (d *swappingDisk) Entries(path string) ([]disk.Entry, error) {
 	defer callOnce(&d.swapAfterEntries)
 	return d.System.Entries(path)
+}
+
+func (d *swappingDisk) Rename(from, to string) error {
+	if filepath.Base(to) == register.FileNames[1] {
+		defer callOnce(&d.swapAfterList)
+	}
+	return d.System.Rename(from, to)
 }
 
 // Whoever checks the place only before cannot know which file they read.
@@ -111,9 +119,13 @@ func TestSourceDuringReplacement(t *testing.T) {
 func TestOpenReplicaDuringReplacement(t *testing.T) {
 	t.Run("before the identity is created", func(t *testing.T) {
 		path, replacement := filepath.Join(t.TempDir(), "db"), emptyFolder(t)
-		swapping := &swappingDisk{swapAfterEntries: func() { swap(t, path, replacement) }}
+		away := ""
+		swapping := &swappingDisk{swapAfterList: func() { away = swap(t, path, replacement) }}
 		if _, err := openReplica(swapping, Config{Path: path}); !errors.Is(err, ErrIdentity) {
 			t.Errorf("openReplica returned %v, want ErrIdentity", err)
+		}
+		if away == "" {
+			t.Fatal("no list was written")
 		}
 		expectNoIdentity(t, path)
 	})
@@ -136,6 +148,73 @@ func TestOpenReplicaDuringReplacement(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+// An empty list in another folder would hide that this one has lost its own.
+func TestFirstListDuringReplacement(t *testing.T) {
+	for name, wanted := range map[string]access{"main copy": asMainCopy, "replica": asReplica} {
+		t.Run(name, func(t *testing.T) {
+			path, replacement := filepath.Join(t.TempDir(), "db"), emptyFolder(t)
+			swapping := &swappingDisk{swapAfterEntries: func() { swap(t, path, replacement) }}
+			if _, err := openDatabase(swapping, Config{Path: path}, wanted); !errors.Is(err, ErrIdentity) {
+				t.Errorf("openDatabase returned %v, want ErrIdentity", err)
+			}
+			if entries, err := os.ReadDir(path); err != nil || len(entries) > 0 {
+				t.Errorf("the other folder has %v, %v, want nothing", entries, err)
+			}
+		})
+	}
+}
+
+// Whatever a new database had written when its program or the power failed, the next program can use it. If it had a collection and no list, it
+// would look like one whose list was lost.
+func TestNewDatabaseAfterEveryInterruption(t *testing.T) {
+	useMainCopy := func(d disk.Disk, config Config) error {
+		database, err := openDatabase(d, config, asMainCopy)
+		if err != nil {
+			return err
+		}
+		_, err = database.Collection("Fruits").Write("apple", 1)
+		return errors.Join(err, database.Close())
+	}
+	useReplica := func(d disk.Disk, config Config) error {
+		replica, err := openReplica(d, config)
+		if err != nil {
+			return err
+		}
+		err = replica.Store(Document{Collection: "Fruits", ID: "apple", Data: []byte("1")})
+		return errors.Join(err, replica.Close())
+	}
+	for name, use := range map[string]func(d disk.Disk, config Config) error{"main copy": useMainCopy, "replica": useReplica} {
+		for _, isPowerFailure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, power failure %t", name, isPowerFailure), func(t *testing.T) {
+				seeds := uint64(1)
+				if isPowerFailure {
+					seeds = 10 // Each takes something else.
+				}
+				for seed := range seeds {
+					for operations, isDone := 0, false; !isDone; operations++ {
+						d := newRandomDisk(seed)
+						// The identity file is on the real disk.
+						config := Config{Path: t.TempDir(), FlushWrites: true}
+						// The second program is interrupted too, because a replica without an identity file removes the list first.
+						for _, stopAfter := range []int{operations, operations / 2} {
+							d.StopAfter(stopAfter)
+							isDone = use(d, config) == nil
+							if isPowerFailure {
+								d.FailPower()
+							} else {
+								d.Restart()
+							}
+						}
+						if err := use(d, config); err != nil {
+							t.Fatalf("seed %d, stopped after %d operations and again after %d: %v", seed, operations, operations/2, err)
+						}
+					}
+				}
+			})
+		}
+	}
 }
 
 // What was found in one folder must not become the list of another one.

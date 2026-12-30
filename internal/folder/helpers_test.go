@@ -16,6 +16,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -154,6 +155,28 @@ func expectUnchanged(t testing.TB, path string, before map[string]string) {
 	if after := everythingIn(t, path); !maps.Equal(after, before) {
 		t.Errorf("%s has %+q, and had %+q", path, slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
 	}
+}
+
+// newDatabase leaves a closed database without collections. In a folder without a list, a folder that cannot be read keeps it from being opened.
+func newDatabase(t testing.TB, path string) {
+	t.Helper()
+	check(t, open(t, disk.System{}, path, plain).Close())
+}
+
+// removeList removes the list of the collections from a database that nobody uses.
+func removeList(t testing.TB, path string) {
+	t.Helper()
+	for _, name := range register.FileNames {
+		check(t, os.Remove(filepath.Join(path, name)))
+	}
+}
+
+// rebuildList does what the owner of a database does when its list is lost.
+func rebuildList(t testing.TB, path string) {
+	t.Helper()
+	f := lock(t, disk.System{}, path)
+	_, _, err := f.RebuildList(plain)
+	check(t, errors.Join(err, f.Close()))
 }
 
 // testFolders returns an empty folder on each disk that can be tested. OPENDIVDB_TEST_DISK can name a folder on a disk that treats the

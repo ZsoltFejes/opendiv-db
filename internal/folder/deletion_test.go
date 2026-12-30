@@ -656,15 +656,29 @@ func TestUnreadableList(t *testing.T) {
 	}
 	before := everythingIn(t, path)
 	f = lock(t, disk.System{}, path)
-	if err := f.OpenCollections(plain); !errors.Is(err, register.ErrUnreadable) {
-		t.Errorf("OpenCollections returned %v, want ErrUnreadable", err)
+	if err := f.OpenCollections(plain); !errors.Is(err, register.ErrUnreadable) || !errors.Is(err, shelf.ErrUnavailable) {
+		t.Errorf("OpenCollections returned %v, want ErrUnreadable and ErrUnavailable", err)
 	}
 	check(t, f.Close())
 	expectUnchanged(t, path, before)
-	for _, name := range register.FileNames {
-		check(t, os.Remove(filepath.Join(path, name)))
-	}
+	rebuildList(t, path)
 	expectCollection(t, open(t, disk.System{}, path, plain), "Fruits")
+}
+
+// A list from a newer version is not lost, so nobody may be told to write it again.
+func TestNewerList(t *testing.T) {
+	path := t.TempDir()
+	check(t, register.Create(disk.System{}, path, map[string]register.Entry{"Fruits": {State: "a state of a newer version"}}))
+	f := lock(t, disk.System{}, path)
+	before := everythingIn(t, path)
+	_, listedErr := f.Listed()
+	for _, err := range []error{listedErr, f.OpenCollections(plain)} {
+		if !errors.Is(err, register.ErrNewerVersion) || errors.Is(err, shelf.ErrUnavailable) {
+			t.Errorf("the error is %v, want ErrNewerVersion and not ErrUnavailable", err)
+		}
+	}
+	check(t, f.Close())
+	expectUnchanged(t, path, before)
 }
 
 // Everybody who waits for a change learns about it, but only when the new state can be seen.
@@ -740,13 +754,14 @@ func TestDeleteOnFullDrive(t *testing.T) {
 // A new collection that is not in the list must not be used, or nobody would notice when it is missing.
 func TestNewCollectionCannotBeListed(t *testing.T) {
 	d := newDisk(1)
-	isBroken := true
+	isBroken := false
 	f := open(t, hookedDisk{d, func(operation, path string) error {
 		if isBroken && operation == "create" && strings.Contains(path, register.FileNames[0]) {
 			return syscall.ENOSPC
 		}
 		return nil
 	}}, "db", plain)
+	isBroken = true
 	if _, err := f.CreateCollection("Fruits"); !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, shelf.ErrUnavailable) {
 		t.Errorf("CreateCollection returned %v, want ENOSPC", err)
 	}

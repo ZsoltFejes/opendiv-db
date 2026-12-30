@@ -39,8 +39,7 @@ func (f *Folder) RebuildList(settings func(collection string) shelf.Settings) (c
 	found := make(map[string]register.Entry)
 	provesKey, withOtherKey := false, ""
 	for _, entry := range entries {
-		// It is not known what a link leads to that cannot be followed.
-		if isFile := !entry.IsFolder && entry.Err == nil; isFile || CheckCollection(entry.Name) != nil {
+		if !mayBeCollection(entry) {
 			continue
 		}
 		path := filepath.Join(f.path, entry.Name)

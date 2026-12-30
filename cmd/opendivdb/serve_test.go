@@ -208,7 +208,7 @@ func TestOccupiedPort(t *testing.T) {
 	}
 }
 
-// What only the packages check must name the setting too, and never the value.
+// The error names the setting and never the value, whoever finds out that a secret is too short.
 func TestServeWithWrongSecret(t *testing.T) {
 	t.Parallel()
 	const tooShort = "hunter2"

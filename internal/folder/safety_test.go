@@ -61,6 +61,7 @@ func TestFolderOfVersion3IsLeftAlone(t *testing.T) {
 		}
 		check(t, opened.Close())
 		before[filepath.Join(path, folder.LockName)] = ""
+		removeList(t, path)
 		expectUnchanged(t, path, before)
 	})
 }
@@ -144,6 +145,7 @@ func TestDatabaseInsideDatabaseIsLeftAlone(t *testing.T) {
 	expectError(t, outer, "db", shelf.ErrUnavailable)
 	check(t, outer.Close())
 	before[filepath.Join(path, folder.LockName)] = ""
+	removeList(t, path)
 	expectUnchanged(t, path, before)
 }
 
@@ -309,7 +311,7 @@ func TestUnfinishedCollectionsDoNotWaitForEachOther(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := t.TempDir()
 		link := filepath.Join(path, "Link")
-		check(t, os.Symlink(filepath.Join(path, "nowhere"), link))
+		check(t, errors.Join(os.Symlink(filepath.Join(path, "nowhere"), link), register.Create(disk.System{}, path, nil)))
 		for _, name := range []string{"Data 1", "Data 2"} {
 			writeFile(t, "", path, name, "0000000001.data")
 		}
@@ -333,7 +335,7 @@ func TestUnfinishedCollectionArrives(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		top := t.TempDir()
 		path := filepath.Join(top, "db")
-		check(t, os.Mkdir(path, 0o755))
+		newDatabase(t, path)
 		check(t, os.Symlink(filepath.Join(top, "volume"), filepath.Join(path, "Fruits")))
 		opened := open(t, disk.System{}, path, plain)
 		expectStates(t, opened, "!Fruits")
@@ -575,7 +577,7 @@ func TestNobodyKnowsWhetherAFolderIsGone(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "db")
-				check(t, os.Mkdir(path, 0o755))
+				newDatabase(t, path)
 				check(t, os.Symlink(path+" nowhere", filepath.Join(path, "Fruits")))
 				isOpen := false
 				opened := open(t, hookedDisk{disk.System{}, func(operation, listed string) error {

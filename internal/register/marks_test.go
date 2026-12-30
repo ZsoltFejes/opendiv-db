@@ -111,22 +111,22 @@ func TestMarksBelongToTheCaller(t *testing.T) {
 // Whoever only reads can do so while somebody else has the list, and repairs nothing.
 func TestRead(t *testing.T) {
 	d := newDisk(t, 1)
-	if entries, err := register.Read(d, folder); err != nil || len(entries) != 0 {
-		t.Errorf("without a list, Read returned %v, %v", entries, err)
+	if entries, isThere, err := register.Read(d, folder); err != nil || isThere || len(entries) != 0 {
+		t.Errorf("without a list, Read returned %v, %t, %v", entries, isThere, err)
 	}
 	want := register.Entry{State: register.Gone, DeletedAt: deletedAt, FinalDeletedAt: deletedAt}
 	set(t, load(t, d), "Fruits", want)
 	d.SetContent(path(0), []byte("damaged"))
-	entries, err := register.Read(d, folder)
+	entries, isThere, err := register.Read(d, folder)
 	check(t, err)
-	if len(entries) != 1 || entries["Fruits"] != want {
-		t.Errorf("Read returned %v", entries)
+	if !isThere || len(entries) != 1 || entries["Fruits"] != want {
+		t.Errorf("Read returned %v, %t", entries, isThere)
 	}
 	if string(d.Content(path(0))) != "damaged" {
 		t.Error("Read changed the list")
 	}
 	d.SetContent(path(1), []byte("damaged"))
-	if entries, err := register.Read(d, folder); !errors.Is(err, register.ErrUnreadable) {
+	if entries, _, err := register.Read(d, folder); !errors.Is(err, register.ErrUnreadable) {
 		t.Errorf("Read returned %v, %v, want ErrUnreadable", entries, err)
 	}
 }
