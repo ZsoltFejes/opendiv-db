@@ -3,7 +3,7 @@ package server
 import (
 	"context"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // calculationsAtOnce is how many queries can run at the same time. Each needs memory for its whole collection, however short its

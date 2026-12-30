@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"net/url"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // longestProblem is how much is read of an answer that says why a request failed. Whatever is longer is not from our server.

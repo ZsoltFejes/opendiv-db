@@ -11,7 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // writeValues stores one document for each value, with the value as JSON in the field Value.

@@ -15,6 +15,9 @@ import (
 	"slices"
 	"sync"
 	"syscall"
+	"time"
+
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 )
 
 // FileName is the name of the file in the folder of a database.
@@ -39,6 +42,8 @@ var (
 	ErrMissing = errors.New("identity file is missing")
 	// ErrDamaged reports an identity file that cannot be read.
 	ErrDamaged = errors.New("identity file is damaged")
+	// ErrNewerVersion reports an identity file that a newer version of this library wrote. It is not damaged.
+	ErrNewerVersion = errors.New("identity file was written by a newer version of the library")
 	// ErrReplaced reports that the folder now has another identity file, or an older version of it.
 	ErrReplaced = errors.New("identity file was replaced")
 )
@@ -70,16 +75,20 @@ type State struct {
 	Runs []Run
 	// Kept are the collections in which a backup has documents that the main copy lost, in alphabetical order.
 	Kept []string
+	// Missing are the collections that the main copy misses although nobody deleted them there, in alphabetical order.
+	Missing []string
+	// LastContact is when a backup last had an answer of its main copy, by its own clock. It can be up to an hour later than this.
+	LastContact time.Time
 }
 
 func (s State) clone() State {
-	s.Runs, s.Kept = slices.Clone(s.Runs), slices.Clone(s.Kept)
+	s.Runs, s.Kept, s.Missing = slices.Clone(s.Runs), slices.Clone(s.Kept), slices.Clone(s.Missing)
 	return s
 }
 
 // File is the identity file of one folder. It is complete after a power failure at any moment, with the state before or
-// after the last change. It is safe for concurrent use. If another program changes the file, every method except Reload
-// returns ErrReplaced.
+// after the last change. It is safe for concurrent use. If somebody else changes the file, every method
+// that uses it returns ErrReplaced.
 type File struct {
 	folder      string
 	flushFile   func(file *os.File) error
@@ -96,7 +105,7 @@ type File struct {
 }
 
 func newFile(folder string) *File {
-	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: flushFolder}
+	return &File{folder: folder, flushFile: (*os.File).Sync, flushFolder: disk.System{}.FlushFolder}
 }
 
 // Create writes the file for a folder that has none.
@@ -111,7 +120,7 @@ func Create(folder string, state State) (*File, error) {
 	return file, nil
 }
 
-// Load reads the file of a folder. It returns ErrMissing or ErrDamaged if that is not possible.
+// Load reads the file of a folder. It returns ErrMissing, ErrDamaged or ErrNewerVersion if that is not possible.
 func Load(folder string) (*File, error) {
 	file := newFile(folder)
 	content, err := os.ReadFile(file.path())
@@ -121,38 +130,14 @@ func Load(folder string) (*File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrDamaged, err)
 	}
-	if file.state, file.checksum, err = decode(content); err != nil {
+	file.state, file.checksum, err = decode(content)
+	if errors.Is(err, ErrNewerVersion) {
+		return nil, fmt.Errorf("%s: %w", file.path(), err)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrDamaged, file.path(), err)
 	}
 	return file, nil
-}
-
-// Reload takes over what another program wrote to the file. It returns ErrReplaced if the file belongs to another database, or
-// if something is missing in it that was there before, because then it is an older version.
-func (f *File) Reload() error {
-	current, err := Load(f.folder)
-	if err != nil {
-		return err
-	}
-	f.mutex.Lock()
-	defer f.mutex.Unlock()
-	if !current.state.follows(f.state) {
-		return fmt.Errorf("%w: %s", ErrReplaced, f.path())
-	}
-	f.state, f.checksum, f.attempted = current.state, current.checksum, 0
-	f.fileFlushed, f.folderFlushed = false, false
-	return nil
-}
-
-// follows reports whether the state can be a later one of the same database.
-func (s State) follows(earlier State) bool {
-	if s.ID != earlier.ID || s.Role != earlier.Role {
-		return false
-	}
-	return len(earlier.Runs) == 0 || slices.ContainsFunc(s.Runs, func(run Run) bool {
-		last := earlier.Runs[len(earlier.Runs)-1]
-		return run.ID == last.ID && run.Count >= last.Count
-	})
 }
 
 func (f *File) path() string {
@@ -363,12 +348,20 @@ func decode(content []byte) (State, string, error) {
 	if sum := sha256.Sum256(encoded); hex.EncodeToString(sum[:]) != checksum {
 		return State{}, "", errors.New("its checksum is wrong")
 	}
+	// A newer version can have another State, so the version is read alone first.
+	var written struct{ Version int }
+	if err := gob.NewDecoder(bytes.NewReader(encoded)).Decode(&written); err != nil {
+		return State{}, "", err
+	}
+	if written.Version > formatVersion {
+		return State{}, "", fmt.Errorf("%w: it has format %d, and this version reads format %d", ErrNewerVersion, written.Version, formatVersion)
+	}
+	if written.Version < formatVersion {
+		return State{}, "", fmt.Errorf("it has the unknown format %d", written.Version)
+	}
 	var decoded body
 	if err := gob.NewDecoder(bytes.NewReader(encoded)).Decode(&decoded); err != nil {
 		return State{}, "", err
-	}
-	if decoded.Version != formatVersion {
-		return State{}, "", fmt.Errorf("it has format %d, and this version of the library reads format %d", decoded.Version, formatVersion)
 	}
 	count, _, valid := decodeSlots(content)
 	if !valid {

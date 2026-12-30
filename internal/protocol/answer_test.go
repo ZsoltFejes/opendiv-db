@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 func TestCollectionsAnswer(t *testing.T) {
@@ -22,7 +22,7 @@ func TestCollectionsAnswer(t *testing.T) {
 		},
 		"unavailable": {
 			opendivdb.CollectionState{Name: "Fruits", Err: fmt.Errorf("%w: Fruits: no permission", opendivdb.ErrUnavailable)},
-			`{"name":"Fruits","error":{"code":"unavailable","message":"collection is not available: Fruits: no permission"}}`,
+			`{"name":"Fruits","error":{"code":"unavailable","message":"collection is unavailable: Fruits: no permission"}}`,
 			opendivdb.ErrUnavailable,
 		},
 		"not UTF-8": {

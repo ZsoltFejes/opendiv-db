@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 var (
@@ -27,19 +27,19 @@ var (
 const unknownCode = "unknown"
 
 // knownErrors has the errors that a client can get. The other errors of the package come from opening, copying or
-// identifying a database, or from a subscription that was ended on the same side.
+// identifying a database, or from a subscription that was ended on the same side. An error can be several of them, and the first one counts.
 var knownErrors = []struct {
 	err    error
 	code   string
 	status int
 }{
+	{opendivdb.ErrCollectionDeleted, "collection_deleted", http.StatusGone},
+	{opendivdb.ErrCollectionMissing, "collection_missing", http.StatusServiceUnavailable},
 	{opendivdb.ErrNotFound, "not_found", http.StatusNotFound},
 	{opendivdb.ErrChanged, "changed", http.StatusPreconditionFailed},
 	{opendivdb.ErrInvalidName, "invalid_name", http.StatusBadRequest},
 	{opendivdb.ErrUnreadable, "unreadable", http.StatusInternalServerError},
 	{opendivdb.ErrInvalidFilter, "invalid_filter", http.StatusBadRequest},
-	// The folder of an open database can become a replica as long as it is empty.
-	{opendivdb.ErrReplica, "replica", http.StatusForbidden},
 	{opendivdb.ErrReadOnly, "read_only", http.StatusForbidden},
 	{opendivdb.ErrUnavailable, "unavailable", http.StatusServiceUnavailable},
 	{ErrTooLarge, "too_large", http.StatusRequestEntityTooLarge},
@@ -61,9 +61,13 @@ type Failure struct {
 }
 
 // ProblemOf returns what the client gets for err, which must not be nil, and the HTTP status that fits. The message is the
-// text of err, in which bytes that are not valid UTF-8 are replaced.
+// text of err, in which bytes that are not valid UTF-8 are replaced. A client gets ErrUnavailable instead of ErrClosed, which would mean
+// that it was closed itself.
 func ProblemOf(err error) (status int, problem Problem) {
 	message := strings.ToValidUTF8(err.Error(), "\ufffd")
+	if errors.Is(err, opendivdb.ErrClosed) {
+		err = opendivdb.ErrUnavailable
+	}
 	for _, known := range knownErrors {
 		if errors.Is(err, known.err) {
 			return known.status, Problem{Code: known.code, Message: message}
@@ -80,6 +84,9 @@ func (p Problem) Err() error {
 		if known.code == p.Code {
 			received.cause = known.err
 		}
+	}
+	if received.cause == opendivdb.ErrCollectionMissing {
+		received.cause = errors.Join(received.cause, opendivdb.ErrUnavailable) // The package always returns both.
 	}
 	return received
 }

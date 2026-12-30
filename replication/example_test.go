@@ -8,8 +8,8 @@ import (
 	"syscall"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/replication"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/replication"
 )
 
 // The program with the main copy offers it to backups and uses the database as before.
@@ -18,6 +18,7 @@ func ExampleServer() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer database.Close()
 	server, err := replication.NewServer(database, os.Getenv("REPLICATION_KEY"))
 	if err != nil {
 		log.Fatal(err)
@@ -35,6 +36,7 @@ func ExampleBackup() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer backup.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	go func() {

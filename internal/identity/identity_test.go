@@ -2,11 +2,13 @@ package identity
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"testing"
 )
@@ -285,14 +287,15 @@ func TestDamagedFile(t *testing.T) {
 		return damaged
 	}
 	for name, damaged := range map[string][]byte{
-		"empty":                  {},
-		"only the counters":      content[:bodyStart],
-		"one byte short":         content[:len(content)-1],
-		"one byte more":          append(bytes.Clone(content), 'x'),
-		"changed state":          damage(len(content) - 5),
-		"changed checksum":       damage(bodyStart),
-		"both counters damaged":  damage(0, slotDistance),
-		"written by a later one": encodeWithVersion(t, mainState, formatVersion+1),
+		"empty":                     {},
+		"only the counters":         content[:bodyStart],
+		"one byte short":            content[:len(content)-1],
+		"one byte more":             append(bytes.Clone(content), 'x'),
+		"changed state":             damage(len(content) - 5),
+		"changed checksum":          damage(bodyStart),
+		"both counters damaged":     damage(0, slotDistance),
+		"written by an earlier one": encodeWithVersion(t, mainState, formatVersion-1),
+		"impossible version":        encodeWithVersion(t, mainState, -1),
 	} {
 		writeContent(t, path, damaged)
 		if _, err := Load(folder); !errors.Is(err, ErrDamaged) {
@@ -302,6 +305,34 @@ func TestDamagedFile(t *testing.T) {
 	writeContent(t, path, damage(0))
 	if _, err := Load(folder); err != nil {
 		t.Errorf("with one damaged counter: %v", err)
+	}
+}
+
+// A newer version can have changed everything behind the number of the version. The file must not look as if it did not matter.
+func TestNewerVersion(t *testing.T) {
+	folder := t.TempDir()
+	path := filepath.Join(folder, FileName)
+	newer := encodeWithVersion(t, mainState, formatVersion+1)
+	var body bytes.Buffer
+	if err := gob.NewEncoder(&body).Encode(struct {
+		Version int
+		State   []string
+	}{formatVersion + 1, []string{"another type"}}); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body.Bytes())
+	for name, content := range map[string][]byte{
+		"the same content": newer,
+		"another content":  slices.Concat(newer[:bodyStart], []byte(hex.EncodeToString(sum[:])), body.Bytes()),
+	} {
+		writeContent(t, path, content)
+		if _, err := Load(folder); !errors.Is(err, ErrNewerVersion) || errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: Load returned %v, want ErrNewerVersion and not ErrDamaged", name, err)
+		}
+		writeContent(t, path, content[:len(content)-1])
+		if _, err := Load(folder); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s, damaged: Load returned %v, want ErrDamaged", name, err)
+		}
 	}
 }
 
@@ -424,57 +455,6 @@ func TestCountOfAnotherProgram(t *testing.T) {
 	}
 }
 
-func TestReload(t *testing.T) {
-	folder := t.TempDir()
-	path := filepath.Join(folder, FileName)
-	create(t, folder, mainState)
-	older := readContent(t, path)
-	first, err := Load(folder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := Load(folder)
-	if err != nil {
-		t.Fatal(err)
-	}
-	setCount(t, first, 9)
-	if err := first.Change(func(state *State) {
-		state.Runs = append(state.Runs, Run{ID: "third", Count: 1})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := second.Reload(); err != nil {
-		t.Fatalf("Reload: %v", err)
-	}
-	if got, want := second.State(), first.State(); !reflect.DeepEqual(got, want) {
-		t.Errorf("after Reload the state is %+v, want %+v", got, want)
-	}
-	setCount(t, second, 2)
-
-	current := readContent(t, path)
-	for name, change := range map[string]func(state *State){
-		"another ID":    func(state *State) { state.ID = "another" },
-		"another role":  func(state *State) { state.Role = Backup },
-		"a missing run": func(state *State) { state.Runs = state.Runs[:2] },
-		"a lower count": func(state *State) { state.Runs[2].Count = 1 },
-	} {
-		state := second.State()
-		change(&state)
-		writeContent(t, path, encodeWithVersion(t, state, formatVersion))
-		if err := second.Reload(); !errors.Is(err, ErrReplaced) {
-			t.Errorf("Reload with %s returned %v, want ErrReplaced", name, err)
-		}
-	}
-	writeContent(t, path, older)
-	if err := second.Reload(); !errors.Is(err, ErrReplaced) {
-		t.Errorf("Reload of an older version returned %v, want ErrReplaced", err)
-	}
-	writeContent(t, path, current)
-	if err := second.Check(); err != nil {
-		t.Errorf("a failed Reload changed the state: %v", err)
-	}
-}
-
 // The program before may have ended between writing and flushing.
 func TestLoadedFileIsFlushedFirst(t *testing.T) {
 	folder := t.TempDir()
@@ -505,7 +485,7 @@ func TestRealFlushesAreUsed(t *testing.T) {
 	if err := file.flushFile(closed); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("flushing a closed file returned %v, want ErrClosed", err)
 	}
-	if err := file.flushFolder(filepath.Join(file.folder, "nothing")); runtime.GOOS != "windows" && !errors.Is(err, os.ErrNotExist) {
+	if err := file.flushFolder(filepath.Join(file.folder, "nothing")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("flushing a missing folder returned %v, want ErrNotExist", err)
 	}
 }

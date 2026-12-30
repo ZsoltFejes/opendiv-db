@@ -22,8 +22,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
 
 func TestNewRefuses(t *testing.T) {

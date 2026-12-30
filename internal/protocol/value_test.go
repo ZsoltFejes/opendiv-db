@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 type (

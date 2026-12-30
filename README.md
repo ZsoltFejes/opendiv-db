@@ -1,6 +1,6 @@
 # opendiv-db
 
-A document database in Go. A collection is a folder, and a document is one JSON file in it. Documents can be encrypted.
+A document database in Go. A document is a value in JSON with an ID. A collection is a folder, and each of its files has many documents. Documents can be encrypted.
 
 There are two ways to use it:
 
@@ -9,11 +9,14 @@ There are two ways to use it:
 
 Start with the package if only one program needs the data. The files are the same, so the server can take over the folder later. Decide before the first document whether they should be encrypted: a key cannot be added later, so a folder without encryption stays like that on the server too.
 
-```
-go get github.com/ZsoltFejes/opendiv-db/v3
-```
+It needs Go 1.27 or newer, and Linux or macOS. [First steps](docs/server.md#first-steps) says how to use the server and the SDK from a checkout of this repository.
 
-It needs Go 1.26 or newer. No release contains the server and the SDK. [First steps](docs/server.md#first-steps) says how to use them from a checkout.
+More about how it works:
+
+- [Architecture](docs/architecture.md): the parts, the way of a write, a read and a query, and the reasons for the main decisions
+- [How data is stored](docs/storage.md): the files, byte by byte
+- [Encryption](docs/encryption.md): how it works, and what it protects from
+- [How the live backup works](docs/replication.md)
 
 ## Usage
 
@@ -24,6 +27,7 @@ database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
 if err != nil {
 	return err
 }
+defer database.Close()
 fruits := database.Collection("Fruits")
 
 // Add creates a random ID. Write uses the given one and replaces an existing document.
@@ -53,13 +57,29 @@ added, err := fruits.Add(ctx, Fruit{Name: "Pear", Count: 1})
 The rest of this page is about the package. What it says about documents, filters, sorting and subscriptions is also true for the SDK.
 
 - Everything can be used from several goroutines at once.
-- Only one `Database` may use a folder at a time, and nothing else should change the files while it is open: documents in memory would not match them.
-- The program needs permission to list the folder and to create files in it. `Open` tries both and returns an error if one is missing.
-- Give the database a folder of its own. Files that are not documents make `Documents` return `ErrUnreadable`, except files whose names start with `.` or end in `.tmp`.
-- Collection names and document IDs become file names. They cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The document ID `.opendivdb`, the collection name `lost+found` and collection names that start with `.opendivdb-` are reserved. Whether `Apple` and `apple` are the same document depends on the disk; on most Macs they are.
+- Only one `Database` can use a folder at a time. `Open` returns `ErrInUse` for a second one, also in another program.
+- `Close` ends everything that still runs, and brings all changes to the drive. A program that ends without it loses nothing that was confirmed, as long as the computer goes on running, but the next `Open` takes longer.
+- Do not change, copy or delete files while a program uses the database. **To copy a database, close it first and copy its whole folder.** Most copies of a folder that is in use cannot be opened.
+- The program needs permission to list the folder and to create files in it.
+- A document ID can be any text of 1 to 1,024 bytes in UTF-8. IDs that differ in anything, for example in letter case, are different documents.
+- A collection name becomes the name of a folder. It must be UTF-8, cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The name `lost+found` and names that start with `.opendivdb-` are reserved.
+- Collection names are unique, and names that differ only in letter case, or in how Unicode builds the letters, count as the same. The first one that is used is right, and creating another one returns `ErrInvalidName`.
+- A collection can be a link to a folder on another volume. Two names cannot lead to the same folder: the second one is reported with `ErrInUse`.
 - `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
-- A program that stops during a write leaves the old document intact. A power failure can damage the documents written last, unless `FlushWrites` is on. With or without it, the last writes and deletes before a power failure can be missing.
-- Errors can be checked with `errors.Is`: `ErrNotFound`, `ErrChanged`, `ErrInvalidName`, `ErrInvalidFilter`, `ErrUnreadable`, `ErrWrongKey`, `ErrUnavailable`, `ErrSubscriptionClosed`, and for backups `ErrReplica`, `ErrNotReplica`, `ErrReadOnly` and `ErrIdentity`.
+- A program that stops during a write leaves the old document intact. A power failure can undo the writes and deletes of about the last second. With `FlushWrites`, a change that was confirmed is on the drive.
+- Damage never gives you a wrong document. The documents that are affected return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. If the error names a single document, saving that again repairs it. If it names a part of a collection, the folder has to be replaced, see [Damaged documents](docs/server.md#damaged-documents).
+- Errors can be checked with `errors.Is`:
+
+| Error | Meaning |
+|---|---|
+| `ErrNotFound`, `ErrChanged` | There is no such document or collection. Somebody changed the document |
+| `ErrInvalidName`, `ErrInvalidFilter` | The name or the ID is not allowed. The query does not fit the documents |
+| `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
+| `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, delete the collection. It is also an `ErrUnavailable` |
+| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read. After an error of the drive, it can still be read, but takes changes only after the database was opened again |
+| `ErrUnreadable`, `ErrWrongKey` | Something is damaged. The key is not that of the database |
+| `ErrInUse`, `ErrClosed`, `ErrSubscriptionClosed` | Another `Database` uses the folder. `Close` was called. The subscription is over |
+| `ErrReplica`, `ErrNotReplica`, `ErrReadOnly`, `ErrIdentity`, `ErrOutdated` | See [Live backup](#live-backup) |
 
 ## Filters
 
@@ -131,8 +151,20 @@ func addMember(groups *opendivdb.Collection, id, name string) error {
 - An empty `opendivdb.Document{}` means that the document must not exist yet. `Document` returns one together with `ErrNotFound`, so the function above also creates the group. Of two that create the same document at once, only one succeeds.
 - A document that was deleted since is a change too.
 - With the SDK, the collection is a `*client.Collection`, and `Document` and `WriteIfUnchanged` take a context first. The server compares the versions, so this also works between programs.
-- It always compares with the file and not with the memory, so it costs a little more than `Write`.
-- If two names lead to the same file, for example because one collection is a link to another, a change through the other name at the same moment can go unnoticed.
+
+## Deleting a collection
+
+```go
+err := database.DeleteCollection("Fruits")
+deleted, err := database.DeletedCollections() // with the time that is left
+err = database.RestoreCollection("Fruits")
+```
+
+- A deleted collection can be restored with all its documents for 90 days, or as long as `KeepDeleted` says. Only the time counts in which the database is open. After that, its files are removed for ever.
+- Until then, everybody who uses the collection gets `ErrCollectionDeleted`, and nobody can create another one with the name. After that, the name is free, and the next write creates a new collection.
+- Nothing removes a collection at once, only `KeepDeleted` decides when. [The reasons](docs/adr/0001-collection-names-are-unique.md)
+- If the files cannot be removed, for example because the volume is away, the database tries it again and again. The name stays taken meanwhile. `Config.CollectionChanged` tells the program about that, and about each collection that was deleted, restored or removed. It must not use the database, because the collection is locked meanwhile.
+- Always delete a collection with `DeleteCollection` and never by deleting its folder. Without the folder, the collection is missing, and using it returns `ErrCollectionMissing`.
 
 ## Subscriptions
 
@@ -155,24 +187,27 @@ The first call of `Next` returns the current result. Later calls wait until the 
 
 Each change of a collection runs the query of each of its subscriptions again, so use few subscriptions to large collections.
 
+If the folder of a collection is away, for example with its volume, `Next` returns `ErrCollectionMissing` or `ErrUnavailable` once. When the folder is there again, the subscription only goes on after somebody has used the collection.
+
 ## Configuration
 
 | Field of `Config` | Key in the file | Meaning |
 |---|---|---|
 | `Path` | `path` | Folder of the database. Required. |
-| `EncryptionKey` | `encryption_key` | Documents are not encrypted if this and the salt are empty. |
-| `Salt` | none | Set it in code. |
-| `CacheTimeout` | `cache_timeout`, in seconds | How long after its last use a document can still be returned from memory. Default: 5 minutes. |
-| `CacheLimit` | `cache_limit` | Number of documents kept in memory. Default: 1000. |
-| `FlushWrites` | `flush_writes` | Each write waits until the document is on the drive, so that a power failure cannot damage it. A write then takes several milliseconds instead of a fraction of one. Default: off. |
+| `EncryptionKey` | `encryption_key` | At least 26 characters. Documents are not encrypted if it is empty. |
+| `Salt` | none | A second part of the key. Set it in code. |
+| `MemoryLimit`, in bytes | `memory_limit`, in MB | Memory for finding documents quickly. With less than all documents need, reading becomes slower. Queries, and opening after a crash, need more on top of it. Default: 64 MB. |
+| `FlushWrites` | `flush_writes` | Each write waits until the document is on the drive, so that a power failure cannot undo it. A write then takes several milliseconds instead of a fraction of one. Default: off. |
+| `KeepDeleted`, a `time.Duration` or `KeepForever` | `keep_deleted`, in days, or `never` | How long a deleted collection can be restored. At least one day. Default: 90 days. |
+| `CollectionChanged` | none | A function that is called when a collection was deleted, restored or removed for ever, or could not be removed. |
 
 `LoadConfig` reads the settings from a YAML file:
 
 ```yaml
 path: "db"
 encryption_key: "<your_encryption_key>"
-cache_timeout: 600
-cache_limit: 1000
+memory_limit: 256
+keep_deleted: 30
 ```
 
 ```go
@@ -186,17 +221,13 @@ database, err := opendivdb.Open(config)
 
 ## Encryption
 
-Documents are encrypted with AES-256-GCM. The key is the SHA-256 hash of the encryption key followed by the salt, so use a long random encryption key: a short password can be guessed. Names of collections and documents are not encrypted.
+IDs, times and content are encrypted with AES-256-GCM. Create the key with `openssl rand -hex 32` and do not invent one, because whoever has the files can try out guesses. **Without the key and the salt, nobody can read the documents any more**, so keep a copy of both in another place. Names of collections are not encrypted, because they are names of folders.
 
-`Open` returns `ErrWrongKey` if the folder has documents and the key does not fit them. It does not notice a wrong key if all names of documents or their collections start with `.` or end in `.tmp`.
-
-Changed files are detected and reported as `ErrUnreadable`, and so are files that hold the document of another ID. Not detected: a file that was replaced by an older version of itself, or by the document with the same ID from another collection.
-
-Databases written by versions 1 and 2 can be opened with the same key and salt. Their encrypted documents use an older format, which does not detect changed content. A document gets the current format when it is written again.
+`Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`. What is not noticed is an older copy of a whole collection, or the folder of one collection in the place of another. The key of an existing database cannot be changed. [encryption.md](docs/encryption.md) has the details.
 
 ## Live backup
 
-The package `replication` keeps a copy of a database in a second program, best on another machine. The program `opendivdb` has it built in, see [Live backup](docs/server.md#live-backup) there. Usually a change arrives there within a fraction of a second. It is a copy of the current documents, not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. To go back in time, make snapshots of the backup's folder as well.
+The package `replication` keeps a copy of a database in a second program, best on another machine. The program `opendivdb` has it built in, see [Live backup](docs/server.md#live-backup) there. Usually a change arrives there within a fraction of a second. It is a copy of the current documents, not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. To go back in time, also keep copies of the backup's folder, made while the backup is stopped.
 
 The program with the main copy uses its database as before and also runs a `Server`:
 
@@ -217,6 +248,7 @@ backup, err := replication.OpenBackup(opendivdb.Config{Path: "backup"}, "main.ex
 if err != nil {
 	return err
 }
+defer backup.Close()
 err = backup.Run(ctx) // until ctx ends
 ```
 
@@ -224,47 +256,64 @@ err = backup.Run(ctx) // until ctx ends
 - **Network:** The backup connects to the main copy. It must reach the port directly, through a VPN or through port forwarding. A proxy that decrypts HTTPS cannot be in between.
 - **Reading:** `backup.Database()` can be read and subscribed to at any time. Its methods that change documents return `ErrReadOnly`.
 - **Interruptions:** `Run` keeps trying while the main copy cannot be reached, and then copies everything that it missed. If the network goes silent without closing the connection, the backup notices that after 90 seconds. It also compares both copies about every 10 minutes, less often if that takes long, and repairs differences.
-- **Cost:** Writes on the main copy do not wait for the network, only for a moment if the server is just reading the same document. On a fast network, the backup has a change about 10 ms later. During a comparison, the backup needs about 300 bytes of memory for each of its documents.
+- **Cost:** Writes on the main copy never wait for the backup or the network. On a fast network, the backup has a change about 10 ms later. During a comparison, the backup needs memory for a fingerprint of each of its documents.
 
 `backup.Status()` tells whether the main copy answers, when the backup last had every change, why nothing is copied at the moment, and which documents could not be copied. Watch it, because a backup that has not worked for weeks looks like any other folder. Raise an alarm if
 
-- `Run` returned an error,
+- `Run` returned an error, for example `ErrOutdated` because the main copy did not answer for more than 30 days,
 - `NotCopiedCount` stays above 0, or
-- `UpToDate` is more than an hour old. It stands still until both copies were compared after one of the programs was started. That takes about a minute for 200,000 small documents, and a first copy somewhat longer.
+- `UpToDate` is more than an hour old. It stands still until both copies were compared after one of the programs was started. With 200,000 small documents, that took less than 2 seconds on one computer, and a first copy 12 seconds.
 
 ### When documents are missing on the main copy
 
-Documents that are deleted through the library while the backup is connected are deleted in the backup too, however many they are. Only if more than 100,000 documents change faster than the backup can follow, it compares both copies instead.
+Documents that are deleted with `Delete` while the backup is connected are deleted in the backup too, however many they are. Only if more than 100,000 documents change faster than the backup can follow, it compares both copies instead.
 
 If a comparison finds that documents are missing on the main copy, it looks at each collection. The backup keeps its documents and reports the collection in `Status` if
 
-- the folder of the collection is gone, or
-- at least 10 documents and more than half of those that the backup had are missing.
+- the main copy does not have the collection, although nobody deleted it,
+- at least 10 documents and more than half of those that the backup had are missing, or
+- anything is missing, and a part of the collection is damaged in the backup.
 
 It still copies new and changed documents of this collection, and follows all others. From then on, comparisons delete nothing in this collection, also after a restart, until you decide what happens next:
 
-- **They were lost:** Stop both programs, copy the files that are missing from the collection's folder in the backup to the main copy, without replacing any (`cp -Rnp`), and start both again. This works if both use the same `EncryptionKey` and `Salt`.
-- **They were deleted on purpose:** Stop the backup, move the collection's folder out of its folder, and start it again. Delete it when you are sure.
+- **The whole collection was lost:** Stop both programs. If there still is a folder of the collection on the main copy, move it away. Then copy the one of the backup there, and start both again. This works if both use the same `EncryptionKey` and `Salt`.
+- **Only some documents were lost:** Write them on the main copy again. [Documents that only the copy has](docs/server.md#documents-that-only-the-copy-has) has a program for that.
+- **They were deleted on purpose:** Stop the backup, move the folder of the collection out of it, and start it again. Delete the moved folder when you are sure. If the whole collection is missing and nobody needs it any more, delete it on the main copy with `DeleteCollection` instead.
 
 **Smaller losses are followed like any deletion.** So if the main copy may have lost something, for example in a power failure, stop the backup and copy its folder before the main copy runs again. [After a power failure](docs/server.md#after-a-power-failure) describes how to go on.
 
-If a single document is damaged on the main copy, the backup reports it and keeps its good version. Read it from `backup.Database()` and write it on the main copy again. Do not delete the damaged file: the backup would follow that and delete its good version too.
+If documents are damaged on the main copy, the backup reports it and keeps its good versions. If the error names single documents, read them from `backup.Database()` and write them on the main copy again, which repairs them. If it names a part of a collection, that is not enough: replace the folder of the collection by that of the backup, as described in [Damaged documents](docs/server.md#damaged-documents). Never delete a damaged file.
+
+### When a collection is deleted
+
+The backup follows `DeleteCollection` and `RestoreCollection`. It removes the files when the main copy has removed its own.
+
+- If the backup missed the whole deletion, it keeps its files and reports that in `Status`. If you do not need them, move the folder of the backup away and start it with an empty one.
+- A backup that starts after a deletion does not get the documents of the deleted collection. Only the main copy can restore it.
+- What was written shortly before a deletion may never arrive in the backup, if that was behind, and neither `Status` nor `WaitForBackup` says so. If you may need the collection after changing over, restore it on the main copy before that.
+
+### When the backup was away for too long
+
+If the main copy did not answer for more than 30 days, `Run` returns `ErrOutdated` and changes nothing, because the backup cannot know any more what happened meanwhile. Check the clock of the computer, and make sure that the main copy is healthy. Then move the folder of the backup away and start the backup with an empty one, so that it gets a fresh copy. Keep the old folder until you have checked the documents. `Promote` still works, if you need the old documents.
 
 ### When the main copy is another one
 
 `Run` ends with `ErrSafetyStop` and changes nothing if the main copy is a different database than before, for example because its volume is missing and the program started with an empty folder, or if its folder was restored to an earlier state. If the main copy has the wrong folder, correct that and start both programs again. If the backup has the better documents, make it the main copy. Only if the main copy is right, move the folder of the backup away and start the backup with an empty one. Keep the old folder until you have checked the documents.
 
-If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. On the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then.
+If the file `.opendivdb-identity` is damaged, `NewServer` or `OpenBackup` returns `ErrIdentity`. If the error says that a newer version of the library wrote it, `Open` returns it too. Use that version then, and leave the file where it is. Otherwise, on the main copy, move the file away, which makes it a different database. In both cases, move the folder of the backup away then, and start the backup with an empty one. If the main copy is gone, move only the file in the folder of the backup away: `Open` opens it like any database then, but nobody tells you what `Promote` would have returned. A collection that was empty can be missing then. Delete it, or go on without the name.
 
 ### Making the backup the main copy
 
-Stop the backup and call `Promote` once for its folder:
+Close the backup and call `Promote` once for its folder:
 
 ```go
-if err := opendivdb.Promote("backup"); err != nil {
+promotion, err := opendivdb.Promote("backup")
+if err != nil {
 	return err
 }
 ```
+
+`promotion` says what you have to know about collections. Look at it before you open the database: `Deleted` has the deleted collections, and for each how much of its time has passed. `Open` removes those whose time is over, by the `KeepDeleted` that you give it. If `IsMissing` is true, there are no documents here, and restoring the collection brings nothing back. `Missing` and `Kept` are collections that the main copy had lost, completely or in part, and `Blocked` those whose files could not be removed. `NotHere` are collections of which there is nothing here: they had no documents, were not copied, or their folder was moved away. If you have such a folder, put it back before you open the database. It cannot have all of them, because a backup does not hear of every collection without documents.
 
 After that, `Open` opens it like any database, and it can have a backup itself. Make sure that the old main copy does not run any more. As soon as something was written to the promoted database, the old one is out of date: move its folder away and use it only to look for documents.
 
@@ -290,14 +339,10 @@ It returns nil when a connected backup has stored every change made so far, and 
 - The last changes before the main copy breaks can be missing in the backup. `WaitForBackup` prevents that only for a planned end.
 - Documents that the main copy loses in a power failure are removed from the backup too. With `FlushWrites`, these are at most the very last ones. To keep them, copy the folder of the backup before the main copy runs again.
 - If a single collection of the main copy is restored to an earlier state, the backup follows it.
-- If the disk of the backup ignores letter case and that of the main copy does not, only one of `Apple` and `apple` can be copied. The other is reported.
-- If the disk of the main copy ignores letter case and a program deletes or replaces `apple` under the name `APPLE`, the backup notices that only with the next comparison.
-- Use IDs that are valid UTF-8. Other bytes are replaced in the document, so the backup notices deletions only with the next comparison, and it can have only one of two IDs that differ in nothing else.
+- If the disk of the backup allows fewer names than that of the main copy, for example shorter ones, it cannot copy the collections with the others. They are reported.
 - Backups can have 100 connections together, and strangers who have not proven that they have the key another 100, so that they cannot use up the files that the main program may open. If more strangers come, the oldest has to leave, so it takes very many at once to keep a backup out. `Server.Refused` returns how many connections were closed because of this or without the key. Do not offer the port to the internet nevertheless.
 - The main copy has a file `.opendivdb-identity` in its folder, by which the backup recognises it. Without the file, it is a different database.
 - The server needs to write a little to the drive before it sends documents, so a full drive can also stop the copying.
-- On Windows, a power failure just after the first backup connected can lead to `ErrSafetyStop` although nothing is wrong.
-- The top folder of a macOS volume cannot be used for a backup, because it has hidden folders. Use a folder inside it.
 
 ## Testing
 

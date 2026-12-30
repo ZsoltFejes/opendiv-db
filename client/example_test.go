@@ -17,9 +17,9 @@ import (
 	"path/filepath"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/client"
-	"github.com/ZsoltFejes/opendiv-db/v3/server"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/client"
+	"github.com/ZsoltFejes/opendiv-db/v4/server"
 )
 
 const password = "correct horse battery staple"
@@ -49,6 +49,9 @@ func startServer() (address, caFile string, stop func()) {
 	return listener.Addr().String(), caFile, func() {
 		cancel()
 		if err := <-ended; err != nil {
+			log.Fatal(err)
+		}
+		if err := database.Close(); err != nil {
 			log.Fatal(err)
 		}
 		os.RemoveAll(directory)

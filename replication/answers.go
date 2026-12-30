@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // errUnknownSession reports that the server was started again since the backup connected, so that its numbers mean nothing now.
@@ -24,25 +25,77 @@ type session struct {
 	collected *opendivdb.Changes
 	changeLog *changeLog
 	arrivals  *arrivals
+	// looks is for whoever wants to know that the server has looked for collections that arrived. What comes from it is closed after that.
+	looks chan chan struct{}
+}
+
+// lookForCollections finds collections that nobody could use when the database was opened, for example because a volume was not there. It does
+// so again and again until ctx ends, because perhaps nobody else asks for them. The database announces what it finds. A volume that does not
+// answer can keep it from ending.
+func (s *session) lookForCollections(ctx context.Context) {
+	ticker := time.NewTicker(lookInterval)
+	defer ticker.Stop()
+	for {
+		var looked chan struct{}
+		select {
+		case <-ticker.C:
+		case looked = <-s.looks:
+		case <-ctx.Done():
+			return
+		}
+		_ = s.source.LookForCollections() // An error means that the database is closed, which others notice.
+		if looked != nil {
+			close(looked)
+		}
+	}
+}
+
+// waitForLook returns nil after the server has looked for collections once more.
+func (s *session) waitForLook(ctx context.Context) error {
+	looked := make(chan struct{})
+	asking, done := s.looks, (chan struct{})(nil)
+	for {
+		select {
+		case asking <- looked:
+			asking, done = nil, looked
+		case <-done:
+			return nil
+		case <-s.ended:
+			return errServerEnded
+		case <-ctx.Done():
+			return fmt.Errorf("the server has not looked for all collections yet: %w", ctx.Err())
+		}
+	}
 }
 
 // waitForBackup is the part of WaitForBackup that belongs to one run of the server.
 func (s *session) waitForBackup(ctx context.Context) error {
+	if err := s.waitForLook(ctx); err != nil {
+		return err
+	}
 	err := s.collected.Drained(ctx)
 	if errors.Is(err, opendivdb.ErrSubscriptionClosed) {
 		return errServerEnded
 	}
+	if errors.Is(err, opendivdb.ErrClosed) {
+		return err
+	}
 	if err != nil {
 		return fmt.Errorf("the server has not looked at the latest changes yet: %w", err)
 	}
+	marks, _, err := s.source.MarksRevision()
+	if err != nil {
+		return err
+	}
 	number, release := s.changeLog.hold()
 	defer release()
-	return s.arrivals.wait(ctx, s.ended, number)
+	return s.arrivals.wait(ctx, s.ended, progress{changes: number, marks: marks})
 }
 
 func (s *session) handler() http.Handler {
 	handler := http.NewServeMux()
 	handler.Handle("POST "+connectPath, answerWith(s, s.connect))
+	handler.Handle("POST "+marksPath, answerWith(s, s.marks))
 	handler.Handle("POST "+changesPath, answerWith(s, s.changes))
 	handler.Handle("POST "+collectionsPath, answerWith(s, s.collections))
 	handler.Handle("POST "+listPath, answerWith(s, s.list))
@@ -71,7 +124,6 @@ func answerWith[Request, Answer any](s *session, answer func(ctx context.Context
 }
 
 func (s *session) connect(ctx context.Context, request connectRequest) (connectAnswer, error) {
-	// Check comes first, because it also takes over what another program with the same folder did in the meantime.
 	if err := s.source.Check(); err != nil {
 		return connectAnswer{}, err
 	}
@@ -84,19 +136,52 @@ func (s *session) connect(ctx context.Context, request connectRequest) (connectA
 	}, nil
 }
 
+// marks tells what happened to the collections. A request for it says nothing about whether the backup compares.
+func (s *session) marks(_ context.Context, request marksRequest) (marksAnswer, error) {
+	if request.Session != s.id {
+		return marksAnswer{}, errUnknownSession
+	}
+	marks, revision, err := s.source.Marks()
+	if err != nil {
+		return marksAnswer{}, err
+	}
+	answer := marksAnswer{Revision: revision, Marks: marks}
+	answer.Position, err = s.finish(request.IsNew)
+	return answer, err
+}
+
+// whileMarkIsKnown calls read with the mark of a collection, and reports whether the mark is newer than the known revision, before or after it.
+// Then nothing that was read can be used.
+func (s *session) whileMarkIsKnown(collection string, known uint64, read func(mark opendivdb.CollectionMark) error) (isNewer bool, err error) {
+	mark, revision, err := s.source.Mark(collection)
+	if err != nil || revision > known {
+		return err == nil, err
+	}
+	readErr := read(mark)
+	if _, revision, err = s.source.Mark(collection); err != nil || revision > known {
+		return err == nil, err // Whatever went wrong while reading can be because of that.
+	}
+	return false, readErr
+}
+
 func (s *session) changes(ctx context.Context, request changesRequest) (changesAnswer, error) {
 	if request.Session != s.id {
 		return changesAnswer{}, errUnknownSession
+	}
+	revision, renewed, err := s.source.MarksRevision()
+	if err != nil {
+		return changesAnswer{}, err
 	}
 	changed := s.changeLog.changed()
 	changes, more, known := s.changeLog.after(request.After, s.limits.answerDocuments)
 	backup := askingBackupOf(ctx)
 	s.arrivals.ask(backup, request, known)
-	if known && len(changes) == 0 && request.Wait {
+	if known && len(changes) == 0 && request.Wait && revision <= request.Marks {
 		waited := time.NewTimer(longestWait)
 		defer waited.Stop()
 		select {
 		case <-changed:
+		case <-renewed:
 		case <-waited.C:
 		case <-ctx.Done():
 			return changesAnswer{}, ctx.Err()
@@ -114,34 +199,65 @@ func (s *session) changes(ctx context.Context, request changesRequest) (changesA
 			answer.More = true
 			break
 		}
-		for _, item := range s.changedItems(change.Change) {
-			answer.Items = append(answer.Items, item)
-			size += len(item.Data)
+		item, isNewer, err := s.currentItem(change.DocumentName, request.Marks)
+		if err != nil {
+			return changesAnswer{}, err
 		}
+		if isNewer {
+			answer.More = true // The next request comes with the new mark, and goes on here.
+			break
+		}
+		answer.Items = append(answer.Items, item)
+		size += len(item.Data)
 		answer.Last = change.number
 	}
-	var err error
+	if revision, _, err = s.source.MarksRevision(); err != nil {
+		return changesAnswer{}, err
+	}
+	answer.NeedsMarks = revision > request.Marks
 	answer.Position, err = s.finish(len(answer.Items) > 0)
 	return answer, err
 }
 
-// changedItems returns what is in the file of a changed document. The name comes from the library, so it is spelled right. But
-// on some disks, a document with a similar name can have replaced this one since.
-func (s *session) changedItems(change opendivdb.Change) []item {
-	name := change.DocumentName
-	document, err := s.database.Collection(name.Collection).Stored(name.ID)
-	document.Collection = name.Collection
-	switch {
-	case errors.Is(err, opendivdb.ErrNotFound) && !change.Deleted:
-		return []item{unreadableItem(name.Collection, name.ID, "the file is gone, but nobody deleted the document through the library")}
-	case errors.Is(err, opendivdb.ErrNotFound):
-		return []item{deletedItem(name.Collection, name.ID)}
-	case err != nil:
-		return []item{unreadableItem(name.Collection, name.ID, err.Error())}
-	case document.ID != name.ID:
-		return []item{deletedItem(name.Collection, name.ID), documentItem(document)}
+// currentItem returns what the main copy has under a name now, or that the collection has a newer mark than those of the known revision.
+func (s *session) currentItem(name opendivdb.DocumentName, known uint64) (current item, isNewer bool, err error) {
+	isNewer, err = s.whileMarkIsKnown(name.Collection, known, func(mark opendivdb.CollectionMark) (err error) {
+		switch mark.State {
+		case opendivdb.MarkDeleted, opendivdb.MarkRemoving, opendivdb.MarkGone:
+			current = itemInDeletedCollection(name.Collection, name.ID)
+			return nil
+		}
+		collection := s.database.Collection(name.Collection)
+		current, err = itemFrom(name, collection.Check, collection.Document)
+		return err
+	})
+	return current, isNewer, err
+}
+
+// itemFrom returns what read finds in a collection, for which check says whether it can be used. It says that a document is deleted only if
+// that is certain, because the backup then deletes it too: ErrNotFound means that nobody wrote it or that it was deleted, as long as the
+// collection was there all the time. The volume of a collection can arrive or disappear at any moment. Everything else that keeps the
+// document from being read says nothing about whether it exists. It returns an error if that is the case for all documents.
+func itemFrom(name opendivdb.DocumentName, check func() error, read func(id string) (opendivdb.Document, error)) (item, error) {
+	before := check()
+	document, err := read(name.ID)
+	if errors.Is(err, opendivdb.ErrNotFound) {
+		switch err = errors.Join(before, check()); {
+		case err == nil:
+			return deletedItem(name.Collection, name.ID), nil
+		case errors.Is(err, opendivdb.ErrNotFound) && !errors.Is(err, opendivdb.ErrClosed):
+			return itemWithoutCollection(name.Collection, name.ID), nil
+		}
 	}
-	return []item{documentItem(document)}
+	switch {
+	case errors.Is(err, opendivdb.ErrClosed):
+		return item{}, err
+	case errors.Is(err, opendivdb.ErrCollectionDeleted):
+		return itemInDeletedCollection(name.Collection, name.ID), nil
+	case err != nil:
+		return unreadableItem(name.Collection, name.ID, err), nil
+	}
+	return documentItem(document), nil
 }
 
 func (s *session) collections(ctx context.Context, request collectionsRequest) (collectionsAnswer, error) {
@@ -152,6 +268,11 @@ func (s *session) collections(ctx context.Context, request collectionsRequest) (
 	collections, err := s.database.Collections()
 	if err != nil {
 		return collectionsAnswer{}, err
+	}
+	// Marks only become newer, so it is enough to look after the names were read.
+	revision, _, err := s.source.MarksRevision()
+	if err != nil || revision > request.Marks {
+		return collectionsAnswer{NeedsMarks: err == nil}, err
 	}
 	var answer collectionsAnswer
 	for _, collection := range collections {
@@ -165,64 +286,85 @@ func (s *session) list(ctx context.Context, request listRequest) (listAnswer, er
 		return listAnswer{}, errUnknownSession
 	}
 	s.arrivals.compare(askingBackupOf(ctx))
-	answer := listAnswer{After: request.After, Through: request.After, End: true}
-	collection := s.database.Collection(request.Collection)
-	// Some disks also find the folder under a similar name, but there is no such collection.
-	if err := collection.Check(); err != nil {
-		if !hasNoFolder(err) {
-			answer.Problem = err.Error()
-		}
-		return answer, s.source.Check()
+	var answer listAnswer
+	isNewer, err := s.whileMarkIsKnown(request.Collection, request.Marks, func(opendivdb.CollectionMark) (err error) {
+		answer, err = s.listAfter(ctx, request.Collection, request.After)
+		return err
+	})
+	if isNewer || err != nil {
+		return listAnswer{NeedsMarks: isNewer}, err
 	}
-	var started time.Time
-	for document, err := range collection.AllAfter(request.After) {
-		if err != nil && document.FileName == "" {
-			answer.Problem = err.Error()
-			break
-		}
-		// The time starts with the first document, because finding the files of a large collection can take longer.
-		if len(answer.Entries) == 0 {
-			started = time.Now()
-		}
-		full := len(answer.Entries) == s.limits.listNames || len(answer.Entries) > 0 && time.Since(started) > s.limits.listTime
-		if full || ctx.Err() != nil {
-			answer.End = false
-			break
-		}
-		entry := listEntry{FileName: document.FileName}
-		switch {
-		case err != nil:
-			entry.Problem = err.Error()
-		case document.FileName != document.ID && hasOtherFile(collection, document.Document):
-			entry.Problem = fmt.Sprintf("the file has an old version of the document %q, which is in another file", document.ID)
-		default:
-			entry.ID, entry.Fingerprint = document.ID, fingerprint(document.Document)
-		}
-		answer.Entries = append(answer.Entries, entry)
-		answer.Through = document.FileName
-	}
-	answer.Count = len(answer.Entries)
+	answer.Count = len(answer.Entries) + len(answer.Damage)
 	return answer, s.source.Check()
 }
 
-// hasNoFolder reports whether an error of Collection.Check means that there is no collection with exactly this name.
-func hasNoFolder(err error) bool {
-	return errors.Is(err, opendivdb.ErrNotFound) || errors.Is(err, opendivdb.ErrInvalidName)
+// listAfter lists a collection from a place on.
+func (s *session) listAfter(ctx context.Context, name string, after opendivdb.Place) (listAnswer, error) {
+	collection := s.database.Collection(name)
+	err := collection.Check()
+	if errors.Is(err, opendivdb.ErrNotFound) {
+		return listAnswer{After: after, Through: after, IsGone: true}, nil
+	}
+	if err != nil {
+		return unlisted(after, err)
+	}
+	return s.listDocuments(ctx, after, collection.AllAfter(after))
 }
 
-// hasOtherFile reports whether the file called like the document has something else. After a database was copied to a disk that
-// tells letter case apart, writing apple no longer replaces the file Apple, although the document in that is apple.
-func hasOtherFile(collection *opendivdb.Collection, document opendivdb.Document) bool {
-	current, err := collection.Stored(document.ID)
-	if errors.Is(err, opendivdb.ErrNotFound) {
-		return false
+// unlisted returns the answer about a collection that cannot be read, or an error if the reason is not only about this collection. Whatever
+// was listed before the reason came up is left out, because nobody must take it for the whole list.
+func unlisted(after opendivdb.Place, reason error) (listAnswer, error) {
+	if errors.Is(reason, opendivdb.ErrClosed) {
+		return listAnswer{}, reason
 	}
-	return err != nil || fingerprint(current) != fingerprint(document)
+	isMissing := errors.Is(reason, opendivdb.ErrCollectionMissing)
+	return listAnswer{After: after, Through: after, Problem: reason.Error(), IsMissing: isMissing}, nil
+}
+
+// listDocuments lists documents, which are those of a collection behind a place, until the answer is full. The answer has End only if there
+// was no error except damages: the backup asks for what it has and is in no list, and may remove it.
+func (s *session) listDocuments(ctx context.Context, after opendivdb.Place, documents iter.Seq2[opendivdb.Document, error]) (listAnswer, error) {
+	answer := listAnswer{After: after, Through: after}
+	var started time.Time
+	count := 0
+	for document, err := range documents {
+		if ctx.Err() != nil {
+			return listAnswer{}, ctx.Err()
+		}
+		damage, isDamage := errors.AsType[*opendivdb.DamageError](err)
+		if err != nil && !isDamage {
+			return unlisted(after, err)
+		}
+		if isDamage && damage.ID == "" {
+			answer.Damage = append(answer.Damage, problemOf(err))
+			continue
+		}
+		// The time starts with the first document, because finding those of a large collection can take longer. Each answer has one, so that
+		// the next one starts behind it.
+		if count == 0 {
+			started = time.Now()
+		} else if count == s.limits.listNames || time.Since(started) > s.limits.listTime {
+			return answer, nil
+		}
+		count++
+		if isDamage {
+			answer.Damage = append(answer.Damage, problemOf(err))
+			answer.Through = opendivdb.PlaceOf(damage.ID)
+			continue
+		}
+		answer.Entries = append(answer.Entries, listEntry{ID: document.ID, Fingerprint: fingerprint(document)})
+		answer.Through = opendivdb.PlaceOf(document.ID)
+	}
+	answer.End = true
+	return answer, nil
 }
 
 func (s *session) fetch(_ context.Context, request fetchRequest) (fetchAnswer, error) {
 	if request.Session != s.id {
 		return fetchAnswer{}, errUnknownSession
+	}
+	if len(request.Wanted) > mostWanted {
+		return fetchAnswer{}, fmt.Errorf("a request can be for %d documents at most, and this one is for %d", mostWanted, len(request.Wanted))
 	}
 	var answer fetchAnswer
 	size := 0
@@ -230,48 +372,17 @@ func (s *session) fetch(_ context.Context, request fetchRequest) (fetchAnswer, e
 		if len(answer.Items) == s.limits.answerDocuments || size >= s.limits.answerBytes {
 			break
 		}
-		item := s.wantedItem(wanted)
+		item, isNewer, err := s.currentItem(opendivdb.DocumentName(wanted), request.Marks)
+		if isNewer || err != nil {
+			return fetchAnswer{NeedsMarks: isNewer}, err
+		}
 		answer.Items = append(answer.Items, item)
 		size += len(item.Data)
 	}
-	s.checkCollections(answer.Items)
 	answer.Answered = len(answer.Items)
 	var err error
 	answer.Position, err = s.finish(answer.Answered > 0)
 	return answer, err
-}
-
-// checkCollections corrects items after they were read. A document of a collection that cannot be read is not deleted. And some
-// disks also find the folder under similar names, but there is no such collection.
-func (s *session) checkCollections(items []item) {
-	checked := make(map[string]error)
-	for index, item := range items {
-		problem, known := checked[item.Collection]
-		if !known {
-			problem = s.database.Collection(item.Collection).Check()
-			checked[item.Collection] = problem
-		}
-		switch {
-		case hasNoFolder(problem):
-			items[index] = deletedItem(item.Collection, item.ID)
-		case problem != nil && item.State == deleted:
-			items[index] = unreadableItem(item.Collection, item.ID, problem.Error())
-		}
-	}
-}
-
-// wantedItem says that a document is deleted unless there is one with exactly this ID. Some disks also find the file under
-// similar names.
-func (s *session) wantedItem(wanted wantedDocument) item {
-	document, err := s.database.Collection(wanted.Collection).Stored(wanted.FileName)
-	switch {
-	case errors.Is(err, opendivdb.ErrNotFound) || err == nil && document.ID != wanted.ID:
-		return deletedItem(wanted.Collection, wanted.ID)
-	case err != nil:
-		return unreadableItem(wanted.Collection, wanted.ID, err.Error())
-	}
-	document.Collection = wanted.Collection
-	return documentItem(document)
 }
 
 // finish is called after everything for an answer was read. If the answer has items, it raises the counter of the database, so

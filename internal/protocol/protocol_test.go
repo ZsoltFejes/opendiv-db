@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 var updatedAt = time.Date(2026, 12, 28, 10, 0, 0, 123456789, time.UTC)

@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // stream is the answer to a subscription, which goes on until one side ends it.

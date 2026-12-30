@@ -7,6 +7,7 @@ The program `opendivdb` offers a database to several programs over the network. 
 - [Settings](#settings)
 - [Certificates](#certificates)
 - [Starting, stopping and the log](#starting-stopping-and-the-log)
+- [Deleting and restoring collections](#deleting-and-restoring-collections)
 - [Live backup](#live-backup)
 - [Switching over to the backup](#switching-over-to-the-backup)
 - [When something went wrong](#when-something-went-wrong)
@@ -17,7 +18,7 @@ The program `opendivdb` offers a database to several programs over the network. 
 
 ## First steps
 
-You need Go 1.26 or newer, OpenSSL, and a checkout of this repository in the folder `opendiv-db`. No release contains the program or the SDK, so both are used from the checkout.
+You need Go 1.27 or newer, Linux or macOS, OpenSSL, and a checkout of this repository in the folder `opendiv-db`. The program and the SDK are used from there.
 
 Build the program into a folder next to the checkout, and create the secrets there:
 
@@ -76,8 +77,8 @@ import (
 	"strings"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/client"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/client"
 )
 
 type Message struct {
@@ -178,7 +179,7 @@ Open a second terminal in the folder `chat`. Tell Go where the SDK is, and start
 
 ```sh
 go mod init chat
-go mod edit -replace github.com/ZsoltFejes/opendiv-db/v3=../opendiv-db
+go mod edit -replace github.com/ZsoltFejes/opendiv-db/v4=../opendiv-db
 go mod tidy
 go run . Anna
 ```
@@ -195,6 +196,7 @@ Type something. Then open a third terminal and start `go run . Ben` there: both 
 | `messages.Add(value)` | `messages.Add(ctx, value)`. Each method that uses the network takes a context first |
 | One program has the folder | Any number of programs can be connected |
 | `ErrNotFound`, `ErrChanged`, `ErrInvalidFilter` and so on | The same errors of the package `opendivdb`, and `client.ErrWrongPassword`, `client.ErrTooLarge`, `client.ErrTooManySubscriptions` and `client.ErrClosed` |
+| `DeleteCollection`, `RestoreCollection`, `DeletedCollections` | The same, with a context. The setting `database.keep_deleted` of the server says how long a collection can be restored |
 | `Source`, `Replica`, `Promote`, `WatchChanges`, `All`, `AllAfter`, `Stored`, `Check` | Not there. They need the files |
 
 Create one `client.Database` for the whole program and share it. All requests and subscriptions use a few connections together, and everything can be used from several goroutines at once.
@@ -218,7 +220,7 @@ if len(documents) > 0 {
 
 ### When the connection breaks
 
-**A change** (`Add`, `Write`, `WriteIfUnchanged`, `Delete`) returns the error and is not repeated. The server may have carried it out or not. What you can do:
+**A change** (`Add`, `Write`, `WriteIfUnchanged`, `Delete`, `DeleteCollection`, `RestoreCollection`) returns the error and is not repeated. The server may have carried it out or not. What you can do:
 
 - To repeat adding safely, create the ID yourself, use `Write` instead of `Add`, and repeat it with the same ID and value.
 - Repeating a `Write` to a document that others change too can overwrite their change. Use `WriteIfUnchanged`, and read the document again before you repeat it.
@@ -244,7 +246,7 @@ The context of `Subscribe` is only for starting. The subscription lasts until `U
 ### Moving from the package to the server
 
 1. Stop the program that uses the folder of the database, for good: [only one program may use it](#settings).
-2. Make a copy of the folder with `cp -RLp data data-copy`. With `L`, it also has the documents of a collection that is a link to another folder.
+2. When it has ended, make a copy of the folder with `cp -RLp data data-copy`. With `L`, it also has the documents of a collection that is a link to another folder.
 3. Write the encryption key and the salt that the program used into the files of the settings, and set `database.path` to the folder. If the database is not encrypted, write `encrypted: false` below `database:` instead.
 4. Make sure that the user who runs `opendivdb` may write to the folder and everything in it. If nobody else should read it, use `chmod -R go-rwx data`, and the same for folders that collections link to: files that exist already keep their permissions.
 5. Start `serve`, and look for documents that you know before you change any program. **A wrong `database.path` is no error**: `serve` creates the folder and offers an empty database. These lines print what is there:
@@ -284,8 +286,8 @@ database:
   encryption_key_file: "/etc/opendivdb/secrets/encryption_key"
   salt_file: "/etc/opendivdb/secrets/salt"
   flush_writes: true
-  cache_timeout: 300
-  cache_limit: 1000
+  memory_limit: 64
+  keep_deleted: 90
 
 backup:
   listen: ":7400"
@@ -305,12 +307,12 @@ For the default of a number, leave out its line. 0 is an error.
 | `max_document_size` | Size of the largest document that clients can save, in bytes. Default: 16777216 (16 MiB). |
 | `max_connections` | Default: 1000. One program with the SDK needs one connection for 100 requests and subscriptions at the same time. |
 | `max_subscriptions` | For all clients together. Default: 1000. |
-| `database.path` | Folder of the database. Needed by all commands. If it does not exist, `serve` creates an empty database there. **Only one program may use it at a time.** Nothing notices a second one, and changes can get lost then. |
-| `database.encryption_key_file`, `database.salt_file` | Files with the encryption key and the salt. |
+| `database.path` | Folder of the database. Needed by all commands. If it does not exist, `serve` creates an empty database there. Only one program can use it at a time. A second one ends with an error. |
+| `database.encryption_key_file`, `database.salt_file` | Files with the encryption key, at least 26 characters, and the salt. |
 | `database.encrypted` | Write `false` if the documents should not be encrypted. Otherwise, nothing starts without an encryption key, because a key cannot be added later. |
-| `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot damage it. The very last changes can be missing after one nevertheless. Default: `false`, which is faster. Recommended for a server, because several programs rely on it. |
-| `database.cache_timeout` | How long a document stays in memory after its last use, in seconds. Default: 300. |
-| `database.cache_limit` | Number of documents in memory. Default: 1000. See [Speed and limits](#speed-and-limits). |
+| `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot undo it. Default: `false`, which is faster, but a power failure can undo about the last second. Recommended for a server, because several programs rely on it. |
+| `database.memory_limit` | Memory for finding documents quickly, in MB. Default: 64. With less than all documents need, reading becomes slower. Queries, and starting after a crash, need more on top of it, see [Speed and limits](#speed-and-limits). |
+| `database.keep_deleted` | How long a deleted collection can be restored: whole days, at least 1, or `never` to keep it for ever. Default: 90. Only the time counts in which the database runs. See [Deleting and restoring collections](#deleting-and-restoring-collections). |
 | `backup.listen` | Where a backup connects. Without it, `serve` has no backup. |
 | `backup.main` | Address of the main copy. Needed by `backup`. |
 | `backup.key_file` | File with the key that the main copy and the backup share, at least 26 characters. |
@@ -363,11 +365,17 @@ opendivdb serve    --config FILE    runs the database
 opendivdb backup   --config FILE    runs a live backup of a database on another system
 opendivdb promote  --config FILE    makes the backup an ordinary database; the backup must be stopped
 opendivdb version
+
+opendivdb collections         --config FILE         lists the collections, also the deleted ones that can be restored
+opendivdb delete-collection   --config FILE NAME    deletes a collection
+opendivdb restore-collection  --config FILE NAME    brings a deleted collection back
 ```
 
-`serve` and `backup` run until they get SIGTERM or SIGINT (Ctrl+C). `serve` then accepts nothing more, ends the subscriptions, gives other requests up to 5 seconds, and waits up to 4 seconds until a backup has the last changes. **Give it at least 10 seconds before you kill it.** A second signal ends the program at once, without waiting for the backup. The exit code is 0 after one signal, and 1 after an error or a second signal.
+The last three are described in [Deleting and restoring collections](#deleting-and-restoring-collections).
 
-The log goes to standard error. It never contains secrets or the content of documents, but names of collections and documents. If a program ends with an error, the error follows after all lines of the log and starts with `opendivdb:`.
+`serve` and `backup` run until they get SIGTERM or SIGINT (Ctrl+C). `serve` then accepts nothing more, ends the subscriptions, gives other requests up to 5 seconds, waits up to 4 seconds until a backup has the last changes, and closes the database. `backup` closes its database too. **Give both at least 10 seconds before you kill them.** A second signal ends the program at once, without waiting for the backup. The exit code is 0 after one signal, and 1 after an error or a second signal.
+
+The log goes to standard error. It never contains secrets or the content of documents, but names of collections and documents. If a program cannot start, the error follows after all lines of the log and starts with `opendivdb:`. Later, the error is in the log.
 
 Lines of `serve`:
 
@@ -376,19 +384,24 @@ Lines of `serve`:
 | `starting the database` | With the `version` |
 | `other users of this computer can read the password, …` | Use `chmod 600` for the file that the line names, unless it is on purpose, for example in Kubernetes. The same line exists for the other secrets and the key of the certificate |
 | `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](#certificates) |
-| `the encryption key has fewer than 16 characters, so somebody who gets the files can find it by trying` | It cannot be changed for this database. Protect the files and all copies of them well |
 | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
+| `a collection cannot be used` | The `reason` says why, for example because its volume is not connected. All others work |
 | `backups can connect` | The port for backups is open |
 | `clients can connect` | Everything is ready |
+| `a collection was deleted`, `a deleted collection was restored`, `a deleted collection was removed for ever` | With the `collection`. After the last one, nothing can bring it back |
+| `the files of a deleted collection could not be removed. The database goes on trying` | Solve the `reason`. Until then, nobody can use the name |
 | `refused requests without the right password` | With their `count` and the `latest_address`. Like the next five, at most one line a minute |
 | `connections ended before they sent the password` | Clients that refused the certificate, or strangers |
 | `closed connections that did not send the password in time` | Strangers, or a very slow network. The limit is 10 seconds |
 | `closed connections because there were too many` | See `max_connections` |
 | `closed connections to the server for backups, because they did not prove that they have the key, or were too many` | Strangers, or a backup with another key. Backups can have 100 connections together |
 | `could not answer requests because of errors on this side` | `code` and `cause` say why, for example `unreadable` for a damaged file. The error at the client names the document |
-| `stopping` | With the `reason`. Without `backup.listen`, only lines about refused or cut off requests can follow. With it, one of the last two lines of this table must follow, or the program was killed before it was done |
+| `stopping` | With the `reason`. With `backup.listen`, one of the last two lines of this table must be the last one of the log. Otherwise, the program was killed |
 | `cut off requests that took too long to stop` | They did not end within 5 seconds |
 | `a request ended with a panic, which is a mistake in the program` | Please report it with the whole line |
+| `closing the database takes too long, so the program ends before that is done. …` | Nothing that was confirmed is lost. The next start can take longer |
+| `closing the database failed. Some of the latest changes may not be on the drive` | The `reason` says what is wrong with the drive. The exit code is 1 |
+| `something else failed while the program stopped` | The `reason` says what, in addition to the error with which the program ended |
 | `a connected backup has every change that could be copied. When it is stopped, the end of its log says what could not` | The last line, if `backup.listen` is set and a backup confirmed everything |
 | `could not confirm that a backup has every change` | The last line, if not. The backup can have everything nevertheless, but nobody knows |
 
@@ -401,16 +414,46 @@ Lines of `backup`:
 | `up to date for the first time since the start` | Both copies were compared, and the backup had every change at that moment. `not_copied` is the number of documents that it could not copy |
 | `nothing can be copied at the moment` | `problem` says why. The backup keeps trying |
 | `up to date again` | The end of such an interruption |
-| `some documents could not be copied` | One line `not copied` follows for each of the first 10, with `collection`, `id` and `reason` |
+| `some documents could not be copied`, with `, more than are named here` if there are more | One line `not copied` follows for each of the first 10, with `collection`, `id` and `reason`. Without an `id`, it is about a whole collection or a damaged part of it. If the `reason` starts with `in the backup:`, the problem is on this side |
 | `there are no documents any more that could not be copied` | That is solved |
 | `not up to date for more than an hour` | Repeated every hour. **Raise an alarm** |
-| `stopping` | The last line of the log, unless the program was killed. `not_copied` is a number, or `unknown` if both copies were not compared since the start |
+| `stopping` | The last line of the log, unless the program was killed. `not_copied` is a number, or `unknown` if both copies were not compared since the start, or if copying did not end in time |
 
 To check from outside whether the server runs, open a connection to the port and close it. That leaves nothing in the log.
 
+## Deleting and restoring collections
+
+These commands work with the database while `serve` runs. Use them on the same system, with the same settings file and as the same user:
+
+```
+$ ./opendivdb delete-collection --config opendivdb.yml room-7
+The collection "room-7" is deleted.
+Time left to restore it, which passes only while the database runs: 89 days and 23 hours
+
+$ ./opendivdb collections --config opendivdb.yml
+Collections:
+- "room-42"
+
+Deleted collections:
+- "room-7", deleted on 2026-01-15 10:00 UTC, time left: 89 days and 23 hours
+
+$ ./opendivdb restore-collection --config opendivdb.yml room-7
+The collection "room-7" is not deleted any more. "opendivdb collections" says if there is a problem with it.
+```
+
+If the name begins with `-`, write `--` in front of it, for example `-- -x`. Programs can do the same with the [SDK](#the-sdk).
+
+- **A deleted collection can be restored completely** until the time in `database.keep_deleted` is over. Meanwhile, programs that use it get `ErrCollectionDeleted`, and nobody can create another one with the name.
+- **After that, its files are removed for ever**, and the name is free. If you make the time in the settings shorter, that counts for collections that are deleted already, from the next start on.
+- **Nothing removes a collection earlier.** If you need its space at once, you have to wait, or choose a shorter time for the whole database.
+- **Never delete the folder of a collection.** The database then takes it for lost, and so does the backup.
+- **A backup follows** when a collection is deleted, restored or removed. One that was started after a deletion does not have the documents of that collection, so only the main copy can restore it. What was written shortly before a deletion may never arrive in the backup, and nothing reports that.
+
+The commands connect to the server like any program. With an address without a host, such as `":7500"`, they connect to `localhost`, and otherwise to the one in `address`. The certificate must be valid for that. A [self-signed one](#certificates) always is for `localhost`.
+
 ## Live backup
 
-`opendivdb backup` keeps a copy of the database on another system. A change usually arrives there within a fraction of a second. It is not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. The [README](../README.md#live-backup) describes what it does when many documents are missing on the main copy. To go back in time, copy its folder regularly. That is possible while the program runs.
+`opendivdb backup` keeps a copy of the database on another system. A change usually arrives there within a fraction of a second. It is not a history: what is deleted or overwritten on the main copy is soon deleted or overwritten in the backup too. The [README](../README.md#live-backup) describes what it does when many documents are missing on the main copy. To go back in time, copy its folder regularly. **Stop `backup` before you copy**, and start it again afterwards: most copies of a folder that is in use cannot be opened.
 
 In this example, the main copy runs on `db.example` and the backup on `db2.example`. Create the key of the backup once, next to the other secrets:
 
@@ -441,13 +484,15 @@ backup:
 3. Start `opendivdb backup --config opendivdb.yml` on `db2.example`. Port 7400 of `db.example` must be reachable from there, and nothing in between may decrypt the connection.
 4. Wait for `up to date for the first time since the start` with `not_copied=0`.
 
+**If the backup had no contact with the main copy for more than 30 days, it ends** with `the backup is outdated and cannot follow the main copy any more`, and changes nothing. Check the clock of its computer, and make sure that the main copy is healthy. Then move the folder `data` of the backup away, for example with `mv data old-data`, and start it again, so that it gets a fresh copy. Delete the old folder when the backup is up to date and you have checked the documents on the main copy.
+
 Watch the backup, because one that has not worked for weeks looks like any other folder. Raise an alarm if the program has ended, and for the lines `not up to date for more than an hour` and `not copied`.
 
 The backup cannot be read over the network. It is there to take over.
 
 ## Switching over to the backup
 
-Do this when both systems still run, for example to move to another computer. In the right order, no confirmed change is lost.
+Do this when both systems still run, for example to move to another computer. In the right order, no confirmed change is lost, except in deleted collections: the backup may not have what was written shortly before the deletion. **If you may still need a deleted collection, restore it before you begin.** You can delete it again when the backup is up to date.
 
 **There must never be two main copies at the same time.** Programs would write to one or the other, and nothing can bring the two together again. That is why the program never switches over by itself.
 
@@ -491,7 +536,10 @@ With any other last line, **do not go on**: the backup may lack changes. Start `
 | Last line | What happened |
 |---|---|
 | `could not confirm that a backup has every change` | No backup was connected, or it was not done in time. `reason` says more |
-| `stopping`, or something else | The program was killed too early, or got a second signal |
+| `closing the database takes too long, …`, `closing the database failed. …` | The program was killed before it could write the last line, so nobody knows whether the backup has every change |
+| `stopping`, or something else | The program was killed too early, got a second signal, or was stopped while it started |
+
+If the last line is the right one, but `closing the database failed` is before it, the backup has every change. Look at the drive then before you use this system again.
 
 **5. Stop `backup`** with one signal, and read the last line of its log. Do not start it again in between, because it could not say anything about the documents then. The line must have `not_copied=0`:
 
@@ -503,7 +551,7 @@ After Ctrl+C, the reason is `received a signal: interrupt`.
 
 | Last line | What to do |
 |---|---|
-| `not_copied` is above 0 | The lines `not copied` before it name the documents, or the first 100. They are missing in the backup or older there. A line without `id` is about a whole collection. Its `reason` says whether many documents of it are missing on the main copy; the [README](../README.md#when-documents-are-missing-on-the-main-copy) says what to do then. If **a whole collection** is missing on the main copy, the backup has more than the main copy and not less: going on brings these documents back, also those that somebody deleted on purpose. If single documents are named, go on only if you can do without them. Otherwise, start both programs again, solve the `reason`, for example by saving the document again, and begin with step 1 |
+| `not_copied` is above 0 | The lines `not copied` before it name the documents, or the first 100. They are missing in the backup or older there. A line without `id` is about a whole collection or a damaged part of it. Its `reason` says whether documents are damaged or missing on the main copy; the [README](../README.md#when-documents-are-missing-on-the-main-copy) says what to do then. If **a whole collection** is missing on the main copy, the backup has more than the main copy and not less: going on brings these documents back, also those that somebody deleted on purpose. If single documents are named, go on only if you can do without them. Otherwise, start both programs again, solve the `reason`, for example by saving the document again, and begin with step 1 |
 | `not_copied=unknown`, or another line | The backup cannot say anything, for example because it was started again or killed. Start both programs again and begin with step 1 |
 
 **6. Make sure that the old main copy cannot start again**, also not when its computer restarts. Then make the backup an ordinary database:
@@ -512,7 +560,7 @@ After Ctrl+C, the reason is `received a signal: interrupt`.
 ./opendivdb promote --config opendivdb.yml
 ```
 
-It must answer `The backup is an ordinary database now.`
+It must answer `The backup is an ordinary database now.` **Read the rest of the answer before you go on**, because it is shown only once. If collections were deleted, it names them, how much of their time has passed, and of which there are no documents here. In step 7, `serve` removes those whose time is over by `database.keep_deleted` in the file on this system. If you may still need one of them, choose a longer time first. It also names collections of which there is nothing here. If you moved the folder of one away before, put it back now.
 
 **7. Start the database** on this system, and wait for `clients can connect`:
 
@@ -525,17 +573,17 @@ It must answer `The backup is an ordinary database now.`
 - Either let the name `db.example` point to it. Then programs with the SDK find it by themselves when they connect again.
 - Or change the address in the programs and start them again. Then change `backup.main` in the settings of both systems too, because the next backup would look for the main copy at the old address.
 
-**9. Start another backup.** The old system can do it: move its folder `data` away, for example with `mv data old-data`, and start `opendivdb backup` there with the same file. The address in `backup.main` must lead to the present main copy. If you have more backups, do the same with each of them. They stop with `the main copy is not the database that was copied before` otherwise. Keep the old folders until the backup is up to date and you have checked the documents.
+**9. Start another backup.** The old system can do it: move its folder `data` away, for example with `mv data old-data`, or with another name if there already is an `old-data`. Then start `opendivdb backup` there with the same file. The address in `backup.main` must lead to the present main copy. If you have more backups, do the same with each of them. They stop with `the main copy is not the database that was copied before` otherwise. Keep the old folders until the backup is up to date and you have checked the documents.
 
 ### What the two last lines prove
 
 - The line of `serve` says that a connected backup has stored every change that the main copy could give it. It does not count documents that could not be copied.
 - The number in the line of `backup` closes that gap, but **only together with the good line of `serve` from the same switch-over**. Alone, `not_copied=0` can mean that the backup did not know about the latest changes.
-- Together, they say that the backup equals the main copy. They do not say that the main copy was complete: if it lost files before, for example because somebody deleted a few of them, the backup has followed that like any deletion. Compare numbers that you know, such as the number of documents in important collections, before you delete the old folder.
+- Together, they say that the backup equals the main copy, except for deleted collections. They do not say that the main copy was complete: if it lost something before, for example a few documents that were not on the drive when the power failed, the backup has followed that like any deletion. Compare numbers that you know, such as the number of documents in important collections, before you delete the old folder.
 
 ## When something went wrong
 
-**First make a copy of the folder `data` of the backup**, whatever happened. Stop `backup` before, so that it follows nothing any more. A backup becomes equal to the main copy, so what the main copy has lost can soon be deleted in the backup too:
+**First make a copy of the folder `data` of the backup**, whatever happened. Stop `backup` before: it then follows nothing any more, and only a copy of a folder that nobody uses can be opened for sure. A backup becomes equal to the main copy, so what the main copy has lost can soon be deleted in the backup too:
 
 ```sh
 cp -RLp data data-copy
@@ -554,9 +602,11 @@ And **never delete a folder of a database** before you have looked for the docum
 |---|---|
 | The computer or the drive of the main copy is broken | [The main copy is gone](#the-main-copy-is-gone) |
 | The main copy had no power or its system crashed, and it can start again | [After a power failure](#after-a-power-failure) |
-| `document is not readable` | [A damaged document](#a-damaged-document). After a power failure, go to [that section](#after-a-power-failure) first, because documents can be missing too |
+| `document is unreadable` | [Damaged documents](#damaged-documents). After a power failure, go to [that section](#after-a-power-failure) first, because documents can be missing too |
 | Documents or a whole collection are missing on the main copy, for example after a line `not copied` without `id` | [Documents that only the copy has](#documents-that-only-the-copy-has) |
-| Somebody deleted or overwrote documents by mistake | The backup did the same, so only an older copy of its folder has them. For deleted ones, go to [Documents that only the copy has](#documents-that-only-the-copy-has), for overwritten ones to [A damaged document](#a-damaged-document), with that copy |
+| Somebody deleted a collection by mistake | [Restore it](#deleting-and-restoring-collections) |
+| Somebody deleted or overwrote documents by mistake | The backup did the same, so only an older copy of its folder has them. For deleted ones, go to [Documents that only the copy has](#documents-that-only-the-copy-has) with that copy. For overwritten ones, read them from it with a program like the one there, and save them again |
+| `the backup is outdated and cannot follow the main copy any more` | [Live backup](#live-backup) says what to do. If the main copy is gone, `promote` still works, with old documents |
 | Programs wrote to two main copies | Stop both, copy both folders, and decide which one goes on. Then go to [Documents that only the copy has](#documents-that-only-the-copy-has), with the other one as `data-copy`. If a document is in both, only the version of the first one stays. Then make the other system a backup with step 9 of [Switching over to the backup](#switching-over-to-the-backup) |
 | The computer or the drive of the backup is broken | The main copy is not affected. Do steps 2 to 4 of [Live backup](#live-backup) with another one |
 | `the backup stopped to protect its documents` | [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
@@ -584,8 +634,7 @@ The backup can take over. Some of the last changes can be missing then, and no l
 
    If the backup worked until the main copy failed, usually only changes of the last moment are missing. It can be more if clients wrote without a pause, and documents after `not copied` are missing or older.
 4. If you have several backups, take the one that worked longest. Less than 3 minutes are no difference: take one without `not copied` then.
-   - Take one that was killed or paused, or one from the last row, only if no other worked until the main copy failed, and one from the last row only if there is nothing else. The logs cannot say then which one is the best. `ls -lt data/room-42 | head` shows what a backup has stored last in a collection.
-   - Then count the files of each: `find -L data -type f | wc -l`. If another backup has clearly more, find out why before you go on. Equal numbers prove nothing, because they do not show documents that were overwritten.
+   - Take one that was killed or paused, or one from the last row, only if no other worked until the main copy failed, and one from the last row only if there is nothing else. The logs cannot say then which one is the best. Files and their sizes do not show it either: use a copy of each folder, open it with a program like the one in [Documents that only the copy has](#documents-that-only-the-copy-has), and compare how many documents they have and when the latest were saved.
    - Keep the folders of all others until you have checked the documents.
 5. Go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
 
@@ -593,50 +642,134 @@ Programs may have shown their users changes that are gone now. If the old drive 
 
 ### After a power failure
 
-The main copy can lack its last changes, also those that were confirmed. Without `flush_writes`, it can be many more, and files can be damaged, see [A damaged document](#a-damaged-document). The backup usually has these changes, **but it deletes them as soon as both programs run again**. So before you start `serve` again:
+The main copy can lack its last changes. With `flush_writes`, confirmed changes are only missing if the drive itself lost them. Without it, those of about the last second can be missing. The backup usually has these changes, **but it deletes them as soon as both programs run again**. So before you start `serve` again:
 
 1. Stop `backup` and copy its folder, as above.
 2. Find out how long it worked, with step 3 of [The main copy is gone](#the-main-copy-is-gone). If that was until the failure, and there is no `not copied`, it usually has more than the main copy. If the last changes matter to you, let it take over: go on with steps 6 to 9 of [Switching over to the backup](#switching-over-to-the-backup).
-3. Otherwise, start `serve` and `backup` again. The copy still has what the main copy lost. [Documents that only the copy has](#documents-that-only-the-copy-has) brings back those that are missing completely. A document that is there in an older state is not found in this way.
+3. Otherwise, start `serve` and `backup` again. The copy still has what the main copy lost. [Documents that only the copy has](#documents-that-only-the-copy-has) brings back those that are missing completely. For a document that is there in an older state, the program there only says that the main copy has it.
 
 If `serve` starts by itself with the computer, nobody can do this in time. So start it by hand after a failure, or copy the folder of the backup regularly.
 
 ### Documents that only the copy has
 
-This works if both systems have the same encryption key and salt. Stop `backup` and `serve`. Bring the copy of the folder of the backup to the system of the main copy, next to `data` and with the name `data-copy`. Then list what is only there:
+Stop `backup`, and bring the copy of its folder to the system of the main copy, next to `data` and with the name `data-copy`. `serve` runs there. This program shows which documents of the copy the main copy does not have, and saves them there if you want:
 
-```sh
-for folder in data data-copy; do
-  (cd $folder && find -L . -type f -not -name .opendivdb-identity -not -path '*/.opendivdb/*' -not -path '*[[:cntrl:]]*' | LC_ALL=C sort) > $folder.txt
-done
-LC_ALL=C comm -13 data.txt data-copy.txt > missing.txt
-cat missing.txt
+```go
+// Command bring-back saves the documents of a copied folder that the main copy does not have.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/client"
+)
+
+func main() {
+	if err := bringBack(context.Background(), len(os.Args) == 2 && os.Args[1] == "save"); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func bringBack(ctx context.Context, save bool) error {
+	// Open would create an empty database if the folder were not there.
+	if _, err := os.Stat("data-copy"); err != nil {
+		return err
+	}
+	// The copy of a backup must become an ordinary database before it can be opened.
+	if _, err := opendivdb.Promote("data-copy"); err != nil && !errors.Is(err, opendivdb.ErrNotReplica) {
+		return err
+	}
+	older, err := opendivdb.Open(opendivdb.Config{
+		Path: "data-copy", EncryptionKey: secret("encryption_key"), Salt: secret("salt"), KeepDeleted: opendivdb.KeepForever,
+	})
+	if err != nil {
+		return err
+	}
+	defer older.Close()
+	database, err := client.Connect(ctx, client.Config{
+		Address: "localhost:7500", Password: secret("password"), CAFile: "certificate/server.crt",
+	})
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+
+	collections, err := older.Collections()
+	if err != nil {
+		return err
+	}
+	for _, collection := range collections {
+		for document, err := range older.Collection(collection.Name).All() {
+			if err != nil {
+				log.Print(err) // The others can still be read.
+				continue
+			}
+			current := database.Collection(collection.Name)
+			if _, err := current.Document(ctx, document.ID); !errors.Is(err, opendivdb.ErrNotFound) {
+				if err != nil {
+					log.Print(err)
+				}
+				continue // The main copy has it, or nobody knows.
+			}
+			fmt.Printf("%q %q saved at %s\n", collection.Name, document.ID, document.UpdatedAt)
+			if !save {
+				continue
+			}
+			// The empty Document makes sure that nothing is replaced.
+			if _, err := current.WriteIfUnchanged(ctx, document.ID, opendivdb.Document{}, document.Data); err != nil {
+				log.Print(err)
+			}
+		}
+	}
+	return nil
+}
+
+func secret(name string) string {
+	content, err := os.ReadFile("secrets/" + name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return strings.TrimSpace(string(content))
+}
 ```
 
-Each line is a collection and a document. Remove the lines of documents that somebody deleted on purpose after the copy was made or just before the failure. Then copy the others, as the user who runs `serve`:
+Save it as `main.go` in a new folder `bring-back` next to `data-copy`. It runs in the folder with `data-copy`, `secrets` and `certificate`. If the checkout `opendiv-db` is next to that folder, these commands build and start it. Otherwise, correct the path:
 
 ```sh
-tar -C data-copy -c -f - -T missing.txt | tar -C data -x -k -P -p -f -
+cd bring-back
+go mod init bring-back
+go mod edit -replace github.com/ZsoltFejes/opendiv-db/v4=../../opendiv-db
+go mod tidy
+go build -o ../bring-back-documents .
+cd ..
+./bring-back-documents
 ```
 
-With `-k`, this replaces no document that the main copy has. On Linux, `File exists` can say so, for example if `Apple` and `apple` are the same on its disk. Start `serve` and `backup` again.
+Without encryption or without a salt, remove `EncryptionKey` or `Salt` from the program first. **Make sure that `data-copy` is the copy that you mean**, and not an older one. Without an argument, it only prints what is missing. **Look at that first**: documents that somebody deleted on purpose are there too. To leave them out, add a condition to the program. With the argument `save`, it saves the rest. They get the present time as `UpdatedAt`. Start `backup` again at the end.
 
-On a Mac, `tar` leaves out names that start with `._`, so copy their files by hand. Names with a line break or another control character are not in the list. This shows them, and you have to copy their files by hand:
+If a whole collection is missing on the main copy, and nobody deleted it, the program cannot save anything in it. Stop `serve`. If `data/room-42` is still there, move it away first, because `cp` would put the copy inside it. Then copy the folder of the collection, for example with `cp -Rp data-copy/room-42 data/room-42`. The files must belong to the user who runs `serve`. This works if both systems have the same encryption key and salt.
 
-```sh
-find -L data-copy -type f -path '*[[:cntrl:]]*'
-```
+### Damaged documents
 
-### A damaged document
+The error names the document, for example `room-42/7` for the document `7` in the collection `room-42`, or a part of a collection if nobody knows which documents were in it. **Never delete a file in the folder of a collection**: it has many other documents.
 
-The error names the document, for example `room-42/7` for the document `7` in the collection `room-42`. **Do not just remove its file.** For the backup, that is a deletion, and it deletes its good version too.
+**If single documents are named, save them again.** That repairs them. A program can read the content from a copy of the folder of the backup, which it opens like the one in [Documents that only the copy has](#documents-that-only-the-copy-has), and save it with `Write`. The program there does not do this, because it leaves out damaged documents. If nobody has the content, delete the document. Then the collection can be queried again.
 
-1. Stop `backup`, then `serve`. Copy the folder of the backup, as above.
-2. Move the damaged file away on the main copy: `mv data/room-42/7 damaged-7`
-3. Copy the file `data/room-42/7` from the system of the backup to the same place on the main copy. It must belong to the user who runs `serve`. This works if both systems have the same encryption key and salt.
-4. Start `serve`, read the document, and start `backup`.
+**If a part of a collection is damaged, use the collection of the backup.** This works if both systems have the same encryption key and salt:
 
-If no backup and no other copy has the file, leave out step 3. The document is lost then, but its collection can be queried again. If the file never was a document, step 2 is enough.
+1. Look at the log of the backup. If a line `not copied` for this collection has a reason that starts with `in the backup:`, the backup has a problem with it too. Do not go on then without a copy of both folders.
+2. Stop `serve`, then `backup`, and copy the folder of the backup, as above.
+3. Move the folder of the collection away on the main copy: `mv data/room-42 damaged-room-42`
+4. Copy the folder `room-42` from `data-copy` to the same place on the main copy. The files must belong to the user who runs `serve`.
+5. Start `serve`, query the collection, and start `backup`.
+
+The main copy then has what the backup had. Changes that never arrived there are only in the folder that you moved away, so keep it.
 
 ### The backup stopped to protect its documents
 
@@ -652,7 +785,7 @@ The main copy is another database than before, or an earlier state of it. Nothin
 
 - **On the main copy:** Move the file away and start `serve`. The database counts as another one then, so move the folder `data` of each backup away and start `backup` again.
 - **On the backup:** Move the folder `data` away and start `backup` again.
-- **On the backup, and the main copy is gone:** Move only the file away. The folder is an ordinary database then, so leave out `promote` and start `serve`.
+- **On the backup, and the main copy is gone:** Move only the file away. The folder is an ordinary database then, so leave out `promote` and start `serve`. Set `database.keep_deleted` to `never` before, because nobody tells you which deleted collections it would remove. A collection that was empty can be missing then. Delete it, or go on without the name.
 
 ## Containers
 
@@ -750,7 +883,7 @@ docker run --detach --name opendivdb-2 --stop-timeout 15 \
   opendivdb serve --config /etc/opendivdb/opendivdb.yml
 ```
 
-`docker rm` keeps the volumes, so the old database is still in the volume `opendivdb-1`. Step 9 moves it away inside the volume and starts the next backup there:
+`docker rm` keeps the volumes, so the old database is still in the volume `opendivdb-1`. Step 9 moves it away inside the volume and starts the next backup there. Use another name if there already is an `old-database`:
 
 ```sh
 docker run --rm --volume opendivdb-1:/data ubuntu:24.04 mv /data/database /data/old-database
@@ -802,29 +935,26 @@ All numbers were measured on one computer, a Mac with an M1 processor and an SSD
 
 | | Package | SDK |
 |---|---|---|
-| Save a document | 0.16 ms | 0.28 ms |
-| Save a document with `flush_writes` | 5 ms | 5 ms |
-| Read a document that is in memory | under 0.001 ms | 0.08 ms |
-| From the beginning of a write until a subscriber has the latest 50 messages, in a collection of 100 | 0.4 ms | 0.6 ms |
-| The same in a collection of 1,000 | 2.6 ms | 2.9 ms |
+| Save a document | 0.03 ms | 0.13 ms |
+| Save a document with `flush_writes` | 4 ms | 4 ms |
+| Read a document | 0.002 ms | 0.09 ms |
+| From the beginning of a write until a subscriber has the latest 50 messages, in a collection of 100 | 0.2 ms | 0.4 ms |
+| The same in a collection of 1,000 | 2.2 ms | 2.5 ms |
 
-These are the values while nothing else ran, and three runs differed by up to 6 %. While other programs kept the computer busy, everything took up to three times as long. While they used the drive a lot, everything that saves a document took 2 to 12 ms. `go test -run '^$' -bench . ./client` in the checkout measures this on your computer, except for `flush_writes`.
+These are the values while nothing else ran. A busy computer or drive makes everything slower. `go test -run '^$' -bench . ./client` in the checkout measures this on your computer, except for `flush_writes`.
 
-**Every query reads its whole collection**, also with a filter or a limit. Measured with the package, the latest 50 of 1,000 documents took 2.3 ms, and of 10,000 documents 270 ms with the default settings. Most of that is reading files: with `cache_limit: 20000`, so that all of them stay in memory, it was 25 ms. So:
-
-- Divide data into many collections, for example one for each conversation.
-- Set `cache_limit` above the number of documents that are in use, if there is enough memory.
+**Every query reads its whole collection**, also with a filter or a limit. Measured with the package, the latest 50 of 1,000 documents took 2 ms, and of 10,000 documents 22 ms. So divide data into many collections, for example one for each conversation.
 
 **Each change of a collection runs the query of each subscription to it again.** Subscribe once per conversation in each backend and pass the result on, not once for each chat user.
 
-**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 190 MB while all of them started, which took 4 seconds, and about 1 GB for 2 seconds each time one document changed. Documents that clients save at the same moment have no common limit either: 20 of 10 MB needed 276 MB.
+**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 180 MB while all of them started, which took 0.6 seconds, and about 800 MB for a moment each time one document changed. Documents that clients save at the same moment have no common limit either. Starting after a crash needs several times the size of the journals, for example 200 to 250 MB for a journal of 67 MB. A journal can have about 150 MB, and 8 collections are opened at the same time, so it can be up to about 4 GB (calculated, not measured).
 
-**Backup:** It stores one document after the other, but the main copy can save several at once. With one client that wrote without a pause, the backup kept up. With 8 clients that wrote other documents without a pause for 30 seconds, about 67,000 were saved, and the backup needed 28 seconds more to catch up. With `flush_writes`, it was 3,800 documents in 20 seconds, and 16 seconds more. Both copies were on the same drive. More than 100,000 changes behind, the backup compares both copies instead.
+**Backup:** It stores one document after the other, but the main copy can save several at once. If many clients write without a pause, it falls behind. With 8 writers in the program of the main copy, 374,000 documents were saved in 15 seconds, and the backup needed 76 seconds more to catch up. With `flush_writes`, it was 7,800 documents in 15 seconds, and 24 seconds more. Both copies were on the same drive. More than 100,000 changes behind, the backup compares both copies instead.
 
 **Sizes and names**
 
 - A document can have 16 MiB (`max_document_size`). It is counted as it is sent, in JSON.
-- Names of collections and documents must be valid UTF-8 and can have at most 1,024 bytes. Most disks allow fewer, often 255.
+- Names of collections and IDs of documents must be valid UTF-8 and can have at most 1,024 bytes. For collections, most disks allow fewer, often 255.
 - If a document has 9,997 levels of objects and lists inside each other, the SDK cannot subscribe to its collection, and with more it cannot query it either. The package can do both.
 
 **Security**
@@ -854,7 +984,8 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `the password has 5 characters and needs at least 16` | Create one with `openssl rand -hex 32` |
 | `reading the file named in password_file, where a relative path starts at the folder of the settings: no such file or directory` | Correct the path. With `permission denied`, the user who runs the program may not read the file |
 | `database.encrypted is false, but there is an encryption key` | Remove the line `encrypted: false`, or the key if the database is not encrypted |
-| `documents cannot be read with this key` | The encryption key or the salt is not the one with which the documents were written. Nothing was changed. Bring the right one back |
+| `the encryption key from …, or the salt from …, is not the one of the database in database.path` | Nothing was changed. Bring the right one back |
+| `the folder in database.path is used by another program` | Maybe a second `serve` or a `backup`. Stop it first |
 | `there is no certificate` | Set `self_signed_folder`, or `certificate` and `certificate_key` |
 | `it is not valid for name 1 in server_names` | You added a name. Delete `server.crt` and `server.key`, start again, and give the other `server.crt` to all clients |
 | `server.key is missing and server.crt is there` | Bring the file back, or delete the other one and give the clients the certificate that is created then |
@@ -866,7 +997,18 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `the folder in database.path cannot be used for a backup` | It is an ordinary database, and maybe the only one with some of its documents. Never delete it. Move it away, or set `database.path` to another folder |
 | `the folder in database.path is not the folder of a backup` | `promote` was used already, or `database.path` is wrong. Nothing was changed |
 | `the folder in database.path cannot be used, because its file .opendivdb-identity is damaged or from another version of the program` | See [A damaged identity file](#a-damaged-identity-file) |
+| `the backup is outdated and cannot follow the main copy any more` | See [Live backup](#live-backup) |
 | `the backup stopped to protect its documents`, with `the main copy is not the database that was copied before` or `the main copy was restored to an earlier state than the backup has` | See [The backup stopped to protect its documents](#the-backup-stopped-to-protect-its-documents) |
+
+`collections`, `delete-collection` and `restore-collection` have these errors too:
+
+| Text | What to do |
+|---|---|
+| `the database does not run with these settings` | Start `serve` with the same file |
+| `the password from … is not the one of the server` | The password was changed, and `serve` was not started again since |
+| `The certificate must be valid for the name in address, or for localhost if there is none` | Your certificate is only for another name. Use a certificate that also has this one, or the functions of the SDK |
+| `there is no collection "room-7"` | The name is wrong, or the collection was removed already |
+| `"opendivdb collections" shows whether it was done` | The text before it says what went wrong. The change may have been made nevertheless |
 
 If `backup` runs and logs `nothing can be copied at the moment`, look at the end of `problem`:
 
@@ -889,12 +1031,14 @@ Compare with `errors.Is` and not with the text.
 | `the address "localhost" is not a name and a port, such as db.example:7500` | The port is missing |
 | `connection refused`, `no such host`, `i/o timeout`, `TLS handshake timeout` | The server does not run or is overloaded, the address is wrong, or a firewall is in between |
 | `no connection to the server within 1m0s` | The server cannot be reached. The error has the reason of the last attempt |
-| `opendivdb.ErrNotFound` | There is no document with this ID |
+| `opendivdb.ErrNotFound` | There is no document with this ID, or no such collection |
 | `opendivdb.ErrChanged` | Somebody changed, created or deleted the document. Read it again and repeat |
 | `opendivdb.ErrInvalidName` | See the [README](../README.md#usage) for the names that are allowed |
 | `opendivdb.ErrInvalidFilter` | The text names the document that has another type in the field, or what is wrong with the query |
-| `opendivdb.ErrUnreadable` | A file is damaged or not a document. The text names it. **Do not delete it**, see [A damaged document](#a-damaged-document). The whole collection cannot be queried until then, but its other documents can be read one by one |
-| `opendivdb.ErrUnavailable` | Only in the list that `Collections` returns: the folder of this collection cannot be read on the server, or is a link that leads nowhere |
+| `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](#damaged-documents). The whole collection cannot be queried until then, but its other documents can be read one by one |
+| `opendivdb.ErrCollectionDeleted` | Somebody deleted the collection. [Restore it](#deleting-and-restoring-collections), or correct the program |
+| `opendivdb.ErrCollectionMissing` | The folder of the collection is gone on the server, although nobody deleted the collection. Bring it back, for example by connecting its volume |
+| `opendivdb.ErrUnavailable` | The collection cannot be used on the server at the moment. The text says why, for example because its folder cannot be read or its drive had an error. After an error of the drive, `serve` has to be started again |
 | `permission denied` | The user who runs the server may not read or write the folder or the file that the text names |
 | `client.ErrTooLarge` | Make the document smaller, or raise `max_document_size` |
 | `client.ErrTooManySubscriptions` | Unsubscribe from what nobody looks at, or raise `max_subscriptions` |

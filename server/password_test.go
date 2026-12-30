@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 func TestPasswordIsNeeded(t *testing.T) {

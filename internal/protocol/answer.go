@@ -3,9 +3,10 @@ package protocol
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // CollectionsAnswer is the answer to a request for CollectionsPath.
@@ -33,6 +34,20 @@ func CollectionOf(state opendivdb.CollectionState) Collection {
 		collection.Problem = &problem
 	}
 	return collection
+}
+
+// DeletedCollectionsAnswer is the answer to a request for DeletedCollectionsPath.
+type DeletedCollectionsAnswer struct {
+	Collections []DeletedCollection `json:"deleted_collections"`
+}
+
+// DeletedCollection is an opendivdb.DeletedCollection on its way to the client. Go converts one into the other.
+type DeletedCollection struct {
+	Name      string        `json:"name"`
+	DeletedAt time.Time     `json:"deleted_at"`
+	TimeLeft  time.Duration `json:"time_left"` // In nanoseconds.
+	Documents int           `json:"documents"`
+	IsMissing bool          `json:"is_missing"`
 }
 
 // DocumentsAnswer is the answer to a request for QueryPath.

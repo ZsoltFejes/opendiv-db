@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
-	"github.com/ZsoltFejes/opendiv-db/v3/server"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
+	"github.com/ZsoltFejes/opendiv-db/v4/server"
 )
 
 // benchmarkMessage is a short message of a chat.
@@ -39,10 +39,11 @@ func forPackageAndSDK(b *testing.B, benchmark func(b *testing.B, database anyDat
 
 func openForBenchmark(b *testing.B) *opendivdb.Database {
 	b.Helper()
-	database, err := opendivdb.Open(opendivdb.Config{Path: b.TempDir(), EncryptionKey: "key", Salt: "salt"})
+	database, err := opendivdb.Open(opendivdb.Config{Path: b.TempDir(), EncryptionKey: "only for tests, 26 characters", Salt: "salt"})
 	if err != nil {
 		b.Fatal(err)
 	}
+	closeAtEnd(b, database)
 	return database
 }
 

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/rand/v2"
 	"os"
@@ -23,8 +24,8 @@ import (
 	"syscall"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/replication"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/replication"
 )
 
 const (
@@ -68,14 +69,20 @@ func run(ctx context.Context, arguments []string) error {
 	case "backup":
 		return follow(ctx, folder, option)
 	case "promote":
-		return opendivdb.Promote(folder)
+		_, err := opendivdb.Promote(folder)
+		return err
 	case "compare":
 		return compare(folder, option)
 	}
 	return fmt.Errorf("unknown command %q", command)
 }
 
-func fill(folder, countText string) error {
+// closeInto closes a database or a backup, and adds a failure to the error that its caller returns.
+func closeInto(result *error, opened io.Closer) {
+	*result = errors.Join(*result, opened.Close())
+}
+
+func fill(folder, countText string) (result error) {
 	count, err := strconv.Atoi(countText)
 	if err != nil {
 		return err
@@ -84,6 +91,7 @@ func fill(folder, countText string) error {
 	if err != nil {
 		return err
 	}
+	defer closeInto(&result, database)
 	for number := range count {
 		if _, err := database.Collection("Fruits").Write(documentID(number), number); err != nil {
 			return err
@@ -96,11 +104,12 @@ func documentID(number int) string {
 	return fmt.Sprintf("%06d", number)
 }
 
-func serve(ctx context.Context, folder string, writing bool) error {
+func serve(ctx context.Context, folder string, writing bool) (result error) {
 	database, err := opendivdb.Open(opendivdb.Config{Path: folder})
 	if err != nil {
 		return err
 	}
+	defer closeInto(&result, database)
 	server, err := replication.NewServer(database, os.Getenv("OPENDIVDB_KEY"))
 	if err != nil {
 		return err
@@ -135,11 +144,12 @@ func changeDocuments(ctx context.Context, database *opendivdb.Database) {
 	}
 }
 
-func follow(ctx context.Context, folder, address string) error {
+func follow(ctx context.Context, folder, address string) (result error) {
 	backup, err := replication.OpenBackup(opendivdb.Config{Path: folder}, address, os.Getenv("OPENDIVDB_KEY"))
 	if err != nil {
 		return err
 	}
+	defer closeInto(&result, backup)
 	ctx, stop := context.WithCancel(ctx)
 	var printer sync.WaitGroup
 	defer printer.Wait()
@@ -169,15 +179,17 @@ func printStatus(ctx context.Context, backup *replication.Backup) {
 	}
 }
 
-func compare(mainFolder, backupFolder string) error {
+func compare(mainFolder, backupFolder string) (result error) {
 	database, err := opendivdb.Open(opendivdb.Config{Path: mainFolder})
 	if err != nil {
 		return err
 	}
+	defer closeInto(&result, database)
 	replica, err := opendivdb.OpenReplica(opendivdb.Config{Path: backupFolder})
 	if err != nil {
 		return err
 	}
+	defer closeInto(&result, replica)
 	original, mainErr := contents(database)
 	copied, backupErr := contents(replica.Database())
 	if err := errors.Join(mainErr, backupErr); err != nil {

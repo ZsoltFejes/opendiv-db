@@ -2,16 +2,17 @@ package replication
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,8 +22,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
 
 func write(t testing.TB, database *opendivdb.Database, collection, id string, value any) opendivdb.Document {
@@ -51,9 +52,13 @@ func describeItems(items []item) []string {
 			text += "=" + string(item.Data)
 		case deleted:
 			text += " deleted"
+		case withoutCollection:
+			text += " without collection"
+		case inDeletedCollection:
+			text += " in deleted collection"
 		case unreadable:
 			text += " unreadable"
-			if item.Problem == "" {
+			if item.Problem.Text == "" {
 				text += " without a reason"
 			}
 		default:
@@ -131,11 +136,7 @@ func TestNewServerRefuses(t *testing.T) {
 	if _, err := NewServer(openDatabase(t, opendivdb.Config{}), "too short"); err == nil {
 		t.Error("a short key was accepted")
 	}
-	replica, err := opendivdb.OpenReplica(opendivdb.Config{Path: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewServer(replica.Database(), testKey); !errors.Is(err, opendivdb.ErrReplica) {
+	if _, err := NewServer(openReplica(t, opendivdb.Config{}).Database(), testKey); !errors.Is(err, opendivdb.ErrReplica) {
 		t.Errorf("the database of a backup returned %v, want ErrReplica", err)
 	}
 }
@@ -147,9 +148,7 @@ func TestServeEnds(t *testing.T) {
 		server := newServer(t, openDatabase(t, opendivdb.Config{}))
 		stop := connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		waiting := make(chan error)
 		go func() {
 			_, err := client.changes(t.Context(), 0, true)
@@ -260,7 +259,7 @@ func TestAnswerLimits(t *testing.T) {
 		_, client := connected(t, server)
 		var wanted []wantedDocument
 		want := func(id string) {
-			wanted = append(wanted, wantedDocument{Collection: "Fruits", FileName: id, ID: id})
+			wanted = append(wanted, wantedDocument{Collection: "Fruits", ID: id})
 			synctest.Wait() // Changes that are noticed together have no order.
 		}
 		for number := range 4 {
@@ -312,42 +311,52 @@ func TestListParts(t *testing.T) {
 		}
 		server.limits.listNames = 10
 		_, client := connected(t, server)
+		var ids []string
 		for number := range 25 {
-			write(t, database, "Fruits", fmt.Sprintf("%02d", number), number)
+			ids = append(ids, fmt.Sprintf("%02d", number))
+			write(t, database, "Fruits", ids[number], number)
 		}
-		writeFile(t, folder, "Fruits", "07", "damaged")
-		writeFile(t, folder, "Fruits", ".DS_Store", "of the system")
-		after, listed := "", 0
+		damage(t, folder, "Fruits", "07")
+		slices.SortFunc(ids, func(one, other string) int {
+			return cmp.Compare(opendivdb.PlaceOf(one).Hash, opendivdb.PlaceOf(other).Hash)
+		})
+		after, listed, damaged := opendivdb.Place{}, 0, 0
 		for part, want := range []struct {
-			count   int
-			through string
-			end     bool
-		}{{10, "09", false}, {10, "19", false}, {5, "24", true}} {
+			count int
+			end   bool
+		}{{10, false}, {10, false}, {5, true}} {
 			answer, err := client.list(t.Context(), "Fruits", after)
-			if err != nil || answer.After != after || answer.Through != want.through || answer.End != want.end ||
-				answer.Count != want.count || len(answer.Entries) != want.count || answer.Problem != "" {
-				t.Fatalf("part %d is %+v, %v", part, answer, err)
+			through := opendivdb.PlaceOf(ids[listed+want.count-1])
+			if err != nil || answer.After != after || answer.Through != through || answer.End != want.end || answer.Problem != "" ||
+				answer.Count != want.count || len(answer.Entries)+len(answer.Damage) != want.count {
+				t.Fatalf("part %d is %+v, %v, want it to end at %v", part, answer, err, through)
 			}
-			for _, entry := range answer.Entries {
-				name := fmt.Sprintf("%02d", listed)
-				listed++
-				if name == "07" {
-					if entry.FileName != name || entry.ID != "" || entry.Problem == "" {
-						t.Errorf("the damaged document is listed as %+v", entry)
-					}
+			for _, damage := range answer.Damage {
+				if damage.ID != "07" || !damage.IsDamage || damage.Text == "" {
+					t.Errorf("the damaged document is listed as %+v", damage)
+				}
+				damaged++
+			}
+			var wantEntries []listEntry
+			for _, id := range ids[listed:][:want.count] {
+				if id == "07" {
 					continue
 				}
-				document, err := database.Collection("Fruits").Document(name)
+				document, err := database.Collection("Fruits").Document(id)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if want := (listEntry{FileName: name, ID: name, Fingerprint: fingerprint(document)}); entry != want {
-					t.Errorf("listed %+v, want %+v", entry, want)
-				}
+				wantEntries = append(wantEntries, listEntry{ID: id, Fingerprint: fingerprint(document)})
 			}
-			after = answer.Through
+			if !slices.Equal(answer.Entries, wantEntries) {
+				t.Errorf("part %d has %+v, want %+v", part, answer.Entries, wantEntries)
+			}
+			after, listed = answer.Through, listed+want.count
 		}
-		if answer, err := client.list(t.Context(), "Vegetables", ""); err != nil || !answer.End || answer.Count != 0 {
+		if damaged != 1 {
+			t.Errorf("%d documents are listed as damaged, want 1", damaged)
+		}
+		if answer, err := client.list(t.Context(), "Vegetables", opendivdb.Place{}); err != nil || !answer.IsGone || answer.End || answer.Count != 0 {
 			t.Errorf("a missing collection is listed as %+v, %v", answer, err)
 		}
 	})
@@ -362,7 +371,7 @@ func TestListEndsInTime(t *testing.T) {
 		for _, id := range []string{"apple", "pear"} {
 			write(t, database, "Fruits", id, 1)
 		}
-		first, firstErr := client.list(t.Context(), "Fruits", "")
+		first, firstErr := client.list(t.Context(), "Fruits", opendivdb.Place{})
 		second, secondErr := client.list(t.Context(), "Fruits", first.Through)
 		if err := errors.Join(firstErr, secondErr); err != nil || first.Count != 1 || first.End || second.Count != 1 || !second.End {
 			t.Errorf("the parts are %+v and %+v, %v", first, second, err)
@@ -390,7 +399,7 @@ func TestCounterIsRaisedAfterReading(t *testing.T) {
 		}
 		expectItems(t, changed.Items, `Fruits/apple="old"`)
 		write(t, database, "Fruits", "apple", "old")
-		fetched, err := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", FileName: "apple", ID: "apple"}})
+		fetched, err := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", ID: "apple"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -413,7 +422,7 @@ func TestAnswersWithoutItemsRaiseNothing(t *testing.T) {
 		_, client := connected(t, server)
 		_, changesErr := client.changes(t.Context(), 0, true)
 		_, collectionsErr := client.collections(t.Context())
-		_, listErr := client.list(t.Context(), "Fruits", "")
+		_, listErr := client.list(t.Context(), "Fruits", opendivdb.Place{})
 		if err := errors.Join(changesErr, collectionsErr, listErr); err != nil {
 			t.Error(err)
 		}
@@ -433,9 +442,9 @@ func TestMissingIdentityFile(t *testing.T) {
 		_, connectErr := client.connect(t.Context(), opendivdb.Position{})
 		_, changesErr := client.changes(t.Context(), 0, false)
 		_, collectionsErr := client.collections(t.Context())
-		_, listErr := client.list(t.Context(), "Fruits", "")
-		_, emptyListErr := client.list(t.Context(), "Herbs", "")
-		_, fetchErr := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", FileName: "apple", ID: "apple"}})
+		_, listErr := client.list(t.Context(), "Fruits", opendivdb.Place{})
+		_, emptyListErr := client.list(t.Context(), "Herbs", opendivdb.Place{})
+		_, fetchErr := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", ID: "apple"}})
 		for name, err := range map[string]error{
 			"connect": connectErr, "changes": changesErr, "collections": collectionsErr, "fetch": fetchErr,
 			"list": listErr, "list of a missing collection": emptyListErr,
@@ -451,13 +460,15 @@ func TestFetchTellsReasonsApart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		folder := t.TempDir()
 		database := openDatabase(t, opendivdb.Config{Path: folder})
-		_, client := connected(t, newServer(t, database))
-		write(t, database, "Fruits", "apple", 1)
-		writeFile(t, folder, "Fruits", "damaged", "damaged")
 		write(t, database, "Secret", "apple", 1)
-		if err := os.Chmod(filepath.Join(folder, "Secret"), 0); err != nil {
+		if err := errors.Join(database.Close(), os.Chmod(filepath.Join(folder, "Secret"), 0)); err != nil {
 			t.Fatal(err)
 		}
+		database = openDatabase(t, opendivdb.Config{Path: folder})
+		_, client := connected(t, newServer(t, database))
+		write(t, database, "Fruits", "apple", 1)
+		write(t, database, "Fruits", "damaged", 1)
+		damage(t, folder, "Fruits", "damaged")
 		defer os.Chmod(filepath.Join(folder, "Secret"), 0o755)
 		if _, err := os.ReadDir(filepath.Join(folder, "Secret")); err == nil {
 			t.Skip("this user can read everything")
@@ -466,24 +477,23 @@ func TestFetchTellsReasonsApart(t *testing.T) {
 		for _, name := range [][2]string{
 			{"Fruits", "apple"}, {"Fruits", "nothing"}, {"Fruits", "Apple"}, {"Fruits", "damaged"}, {"fruits", "apple"}, {"Herbs", "mint"}, {"Secret", "apple"},
 		} {
-			wanted = append(wanted, wantedDocument{Collection: name[0], FileName: name[1], ID: name[1]})
+			wanted = append(wanted, wantedDocument{Collection: name[0], ID: name[1]})
 		}
 		answer, err := client.fetch(t.Context(), wanted)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The other spellings can lead to the document, depending on the disk, but it does not have these names.
 		expectItems(t, answer.Items, "Fruits/apple=1", "Fruits/nothing deleted", "Fruits/Apple deleted", "Fruits/damaged unreadable",
-			"fruits/apple deleted", "Herbs/mint deleted", "Secret/apple unreadable")
+			"fruits/apple without collection", "Herbs/mint without collection", "Secret/apple unreadable")
 
 		collections, err := client.collections(t.Context())
 		if err != nil || !slices.Equal(collections.Names, []string{"Fruits", "Secret"}) {
 			t.Errorf("the collections are %+v, %v", collections, err)
 		}
-		if list, err := client.list(t.Context(), "Secret", ""); err != nil || list.Problem == "" {
+		if list, err := client.list(t.Context(), "Secret", opendivdb.Place{}); err != nil || list.Problem == "" {
 			t.Errorf("a collection that cannot be read is listed as %+v, %v", list, err)
 		}
-		if list, err := client.list(t.Context(), "fruits", ""); err != nil || list.Count != 0 || !list.End || list.Problem != "" {
+		if list, err := client.list(t.Context(), "fruits", opendivdb.Place{}); err != nil || list.Count != 0 || !list.IsGone || list.End || list.Problem != "" {
 			t.Errorf("a collection with another spelling is listed as %+v, %v", list, err)
 		}
 	})
@@ -499,50 +509,37 @@ func TestFetchChecksCollectionsAfterReading(t *testing.T) {
 		database := openDatabase(t, opendivdb.Config{Path: folder})
 		session := &session{Server: newServer(t, database)}
 		write(t, database, "Fruits", "apple", 1)
-		items := []item{session.wantedItem(wantedDocument{Collection: "Fruits", FileName: "apple", ID: "apple"})}
+		expectCurrent(t, session, "pear", "Fruits/pear deleted")
 		if err := os.RemoveAll(volume); err != nil {
 			t.Fatal(err)
 		}
-		items = append(items, session.wantedItem(wantedDocument{Collection: "Fruits", FileName: "pear", ID: "pear"}))
-		session.checkCollections(items)
-		expectItems(t, items, "Fruits/apple=1", "Fruits/pear unreadable")
+		expectCurrent(t, session, "apple", "Fruits/apple=1") // The files stay open.
+		expectCurrent(t, session, "pear", "Fruits/pear unreadable")
 	})
 }
 
-// On a disk that ignores letter case, writing Apple replaces apple.
-func TestReplacedByOtherSpelling(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		folder := t.TempDir()
-		database := openDatabase(t, opendivdb.Config{Path: folder})
-		_, client := connected(t, newServer(t, database))
-		write(t, database, "Fruits", "apple", 1)
-		if _, err := os.Stat(filepath.Join(folder, "Fruits", "Apple")); errors.Is(err, fs.ErrNotExist) {
-			t.Skip("this disk does not ignore case")
-		}
-		synctest.Wait() // Changes that are noticed together have no order.
-		write(t, database, "Fruits", "Apple", 2)
-		synctest.Wait()
-		answer, err := client.changes(t.Context(), 0, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		expectItems(t, answer.Items, "Fruits/apple deleted", "Fruits/Apple=2", "Fruits/Apple=2")
-	})
+func expectCurrent(t testing.TB, session *session, id, want string) {
+	t.Helper()
+	current, isNewer, err := session.currentItem(opendivdb.DocumentName{Collection: "Fruits", ID: id}, everyMark)
+	if err != nil || isNewer {
+		t.Fatalf("the mark is newer: %t, %v", isNewer, err)
+	}
+	expectItems(t, []item{current}, want)
 }
 
 func TestUnknownSessionAndVersion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		_, client := connected(t, newServer(t, openDatabase(t, opendivdb.Config{})))
-		if _, err := ask[connectAnswer](t.Context(), client, "/opendivdb/2/connect", connectRequest{}); !errors.Is(err, ErrIncompatible) {
+		if _, err := ask[connectAnswer](t.Context(), client, "/opendivdb/1/connect", connectRequest{}, longestConnectAnswer); !errors.Is(err, ErrIncompatible) {
 			t.Errorf("another version returned %v, want ErrIncompatible", err)
 		}
-		if _, err := ask[connectAnswer](t.Context(), client, connectPath, "not this message"); err == nil || errors.Is(err, ErrIncompatible) {
+		if _, err := ask[connectAnswer](t.Context(), client, connectPath, "not this message", longestConnectAnswer); err == nil || errors.Is(err, ErrIncompatible) {
 			t.Errorf("a wrong message returned %v", err)
 		}
 		client.session = "another"
 		_, changesErr := client.changes(t.Context(), 0, false)
 		_, collectionsErr := client.collections(t.Context())
-		_, listErr := client.list(t.Context(), "Fruits", "")
+		_, listErr := client.list(t.Context(), "Fruits", opendivdb.Place{})
 		_, fetchErr := client.fetch(t.Context(), nil)
 		for name, err := range map[string]error{"changes": changesErr, "collections": collectionsErr, "list": listErr, "fetch": fetchErr} {
 			if !errors.Is(err, errUnknownSession) {
@@ -555,8 +552,16 @@ func TestUnknownSessionAndVersion(t *testing.T) {
 func TestLargeRequestIsRefused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server := newServer(t, openDatabase(t, opendivdb.Config{}))
-		if server.limits.requestBytes != 16<<20 {
-			t.Errorf("the limits are %+v", server.limits)
+		longest := fetchRequest{Session: strings.Repeat("s", 26), Wanted: make([]wantedDocument, mostWanted)}
+		for number := range longest.Wanted {
+			longest.Wanted[number] = wantedDocument{Collection: strings.Repeat("c", 255), ID: strings.Repeat("i", 1024)}
+		}
+		var encoded bytes.Buffer
+		if err := writeMessage(&encoded, longest); err != nil {
+			t.Fatal(err)
+		}
+		if server.limits.requestBytes != 2<<20 || encoded.Len() > 2<<20 {
+			t.Errorf("a request can have %d bytes, and the longest has %d", server.limits.requestBytes, encoded.Len())
 		}
 		server.limits.requestBytes = 10_000
 		_, client := connected(t, server)
@@ -567,6 +572,49 @@ func TestLargeRequestIsRefused(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Empty entries need few bytes in a message and many in memory.
+func TestRequestForManyDocumentsIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, client := connected(t, newServer(t, openDatabase(t, opendivdb.Config{})))
+		for count, accepted := range map[int]bool{mostWanted: true, mostWanted + 1: false} {
+			if _, err := client.fetch(t.Context(), make([]wantedDocument, count)); (err == nil) != accepted {
+				t.Errorf("a request for %d documents returned %v", count, err)
+			}
+		}
+	})
+}
+
+// Whoever answers has the key, but a wrong answer must not take all the memory.
+func TestLongAnswerIsRefused(t *testing.T) {
+	encryption, err := serverTLS(testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", 100<<10)
+	web := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		answer := any(connectAnswer{Session: long})
+		if request.URL.Path == listPath {
+			answer = listAnswer{Problem: long}
+		}
+		_ = writeMessage(writer, answer)
+	}))
+	web.TLS = encryption
+	web.StartTLS()
+	defer web.Close()
+	config, err := clientTLS(testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newClient(t.Context(), web.Listener.Addr().String(), config, new(net.Dialer).DialContext)
+	defer client.http.CloseIdleConnections()
+	if answer, err := client.connect(t.Context(), opendivdb.Position{}); !errors.Is(err, errLongAnswer) {
+		t.Errorf("a session with a name of %d bytes returned %v, want errLongAnswer", len(answer.Session), err)
+	}
+	if answer, err := client.list(t.Context(), "Fruits", opendivdb.Place{}); err != nil || answer.Problem != long {
+		t.Errorf("a list with a long text returned %v", err)
+	}
 }
 
 func TestSlowConnection(t *testing.T) {
@@ -625,7 +673,7 @@ func TestSilentConnectionIsGivenUp(t *testing.T) {
 			return silentConnection{Conn: ordinary, left: &left, closed: make(chan struct{})}
 		})
 		started := time.Now()
-		if _, err := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", FileName: "apple", ID: "apple"}}); err == nil {
+		if _, err := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", ID: "apple"}}); err == nil {
 			t.Error("fetch returned nil although the answer never arrived")
 		}
 		if duration := time.Since(started); duration != 90*time.Second {
@@ -711,13 +759,13 @@ func TestAnswerWithoutItsEnd(t *testing.T) {
 		var moved atomic.Int64
 		connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return countingConnection{Conn: ordinary, moved: &moved} })
 		client.http.CloseIdleConnections()
-		if _, err := client.list(t.Context(), "Fruits", ""); err != nil {
+		if _, err := client.list(t.Context(), "Fruits", opendivdb.Place{}); err != nil {
 			t.Fatal(err)
 		}
 		all := int(moved.Load())
 		connection.ChangeConnections(func(ordinary net.Conn) net.Conn { return testnetwork.Cut(ordinary, all-1) })
 		client.http.CloseIdleConnections()
-		if answer, err := client.list(t.Context(), "Fruits", ""); err == nil {
+		if answer, err := client.list(t.Context(), "Fruits", opendivdb.Place{}); err == nil {
 			t.Errorf("without the last byte, list returned %+v and no error", answer)
 		}
 	})
@@ -787,9 +835,7 @@ func TestSilentStrangers(t *testing.T) {
 		server.limits.strangers = 3
 		connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		var strangers []net.Conn
 		connect := func(count int) {
 			for range count {
@@ -944,7 +990,7 @@ func TestNumbersInAnswersAreExact(t *testing.T) {
 		database := openDatabase(t, opendivdb.Config{})
 		_, client := connected(t, newServer(t, database))
 		document := write(t, database, "Fruits", "apple", json.RawMessage(`{"n": 12345678901234567890123}`))
-		answer, err := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", FileName: "apple", ID: "apple"}})
+		answer, err := client.fetch(t.Context(), []wantedDocument{{Collection: "Fruits", ID: "apple"}})
 		if err != nil || len(answer.Items) != 1 || fingerprint(answer.Items[0].document()) != fingerprint(document) {
 			t.Errorf("fetch returned %+v, %v, want %+v", answer, err, document)
 		}
@@ -1099,9 +1145,7 @@ func TestWaitWithoutBackup(t *testing.T) {
 		write(t, database, "Fruits", "apple", 1)
 
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		askAfter(t, client, 1, false, true)
 		expectError("with a backup that compares", "no connected backup is known to have compared all documents", time.Minute, server.WaitForBackup)
 		askAfter(t, client, 0, true, true)
@@ -1143,9 +1187,7 @@ func TestNumbersThatDoNotCount(t *testing.T) {
 		server, connection := newServer(t, database), &network{}
 		stop := connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		write(t, database, "Fruits", "apple", 1)
 		synctest.Wait()
 		askAfter(t, client, 1, true, true)
@@ -1161,9 +1203,7 @@ func TestNumbersThatDoNotCount(t *testing.T) {
 			t.Errorf("a number of the earlier session returned %v, want errUnknownSession", err)
 		}
 		expectStillWaiting(t, ended, "after a number of an earlier session")
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		askAfter(t, client, 0, true, true)
 		askAfter(t, client, 2, true, false)
 		expectStillWaiting(t, ended, "after a number that does not exist yet")
@@ -1179,9 +1219,7 @@ func TestWaitForBackupThatMissedChanges(t *testing.T) {
 		server.limits.rememberedChanges = 2
 		connection, first := connected(t, server)
 		other := connection.client(t, testKey)
-		if _, err := other.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, other)
 		askAfter(t, first, 0, true, true)
 		for number := range 4 {
 			write(t, database, "Fruits", fmt.Sprint(number), number)
@@ -1193,9 +1231,7 @@ func TestWaitForBackupThatMissedChanges(t *testing.T) {
 		askAfter(t, first, 4, true, true)
 		expectStillWaiting(t, ended, "before the backup compared")
 		again := connection.client(t, testKey)
-		if _, err := again.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, again)
 		askAfter(t, again, 4, false, true)
 		askAfter(t, again, 4, true, true)
 		expectStillWaiting(t, ended, "before the backup compared, after connecting again")
@@ -1390,9 +1426,7 @@ func TestWaitForBackupThatIsSilent(t *testing.T) {
 		})
 		connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		askAfter(t, client, 0, true, true)
 		silent.Silence()
 		time.Sleep(longestSilence + time.Second)
@@ -1409,9 +1443,7 @@ func TestTwoIncompleteBackupsAreNotEnough(t *testing.T) {
 		askAfter(t, behind, 0, true, true)
 		write(t, database, "Fruits", "apple", 1)
 		comparing := connection.client(t, testKey)
-		if _, err := comparing.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, comparing)
 		ended := waitForBackup(t.Context(), server)
 		synctest.Wait()
 		askAfter(t, comparing, 1, false, true)
@@ -1426,9 +1458,7 @@ func TestOneOfSeveralBackupsIsEnough(t *testing.T) {
 		both := newPair(t)
 		both.start(t)
 		behind := both.connection.client(t, testKey)
-		if _, err := behind.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, behind)
 		askAfter(t, behind, 0, true, true)
 		write(t, both.database, "Fruits", "apple", 1)
 		ended := waitForBackup(t.Context(), both.server)

@@ -10,8 +10,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // startOccupied returns a server with a document. All places for calculations are taken for the given time.

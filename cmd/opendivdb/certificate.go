@@ -39,6 +39,8 @@ const (
 	clockDifference = 24 * time.Hour
 )
 
+var errMissingCertificate = errors.New("there is no certificate. Set certificate and certificate_key, or self_signed_folder to have one created there")
+
 // serverCertificate returns the own certificate if the settings name one, and the self-signed one with its file otherwise.
 func (s settings) serverCertificate() (certificate tls.Certificate, selfSignedFile string, err error) {
 	switch {
@@ -48,7 +50,7 @@ func (s settings) serverCertificate() (certificate tls.Certificate, selfSignedFi
 	case s.certificate != "" || s.certificateKey != "":
 		return tls.Certificate{}, "", errors.New("only one of certificate and certificate_key is set, and both are needed")
 	case s.selfSignedFolder == "":
-		return tls.Certificate{}, "", errors.New("there is no certificate. Set certificate and certificate_key, or self_signed_folder to have one created there")
+		return tls.Certificate{}, "", errMissingCertificate
 	case liesInside(s.selfSignedFolder, s.database.path):
 		return tls.Certificate{}, "", errors.New("self_signed_folder is in the folder of the database (database.path), where it would be a collection")
 	}

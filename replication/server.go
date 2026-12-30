@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 const (
@@ -24,6 +24,8 @@ const (
 	longestSilence = longestWait + 60*time.Second
 	// longestGreeting is how long the other side has for proving that it has the key, and for each beginning of a request.
 	longestGreeting = 30 * time.Second
+	// lookInterval is the time between two looks for collections that arrived.
+	lookInterval = 10 * time.Second
 )
 
 // limits keep single answers small. An answer has at least one document, however large that is. requestBytes is far more than
@@ -73,7 +75,7 @@ func NewServer(database *opendivdb.Database, key string) (*Server, error) {
 		advance:  source.Advance,
 		tls:      config,
 		limits: limits{
-			requestBytes:      16 << 20,
+			requestBytes:      2 << 20,
 			rememberedChanges: 100_000,
 			listNames:         10_000,
 			listTime:          500 * time.Millisecond,
@@ -86,7 +88,8 @@ func NewServer(database *opendivdb.Database, key string) (*Server, error) {
 }
 
 // ListenAndServe answers backups at a TCP address such as ":7400" until ctx ends, and returns nil then. It returns an error
-// straight away if it cannot use the address. Everything that it started has ended when it returns.
+// straight away if it cannot use the address. Everything that it started has ended when it returns, so it does not return while the
+// disk does not answer.
 func (s *Server) ListenAndServe(ctx context.Context, address string) error {
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", address)
 	if ctx.Err() != nil && err != nil {
@@ -103,17 +106,20 @@ var errNotServing = errors.New("the server does not run")
 // WaitForBackup waits until a connected backup has stored every change made so far. Call it before the main copy stops for
 // good, while ListenAndServe or Serve still runs, so that the backup can take its place without losing anything.
 //
-// A change was made so far if the Write or Delete had returned before WaitForBackup was called. Others can go on writing: if a
-// document is written again meanwhile, the backup has this version or a later one, or none if it was deleted in between. Other
-// later changes are not waited for.
+// A change was made so far if the Write or Delete had returned before WaitForBackup was called. That collections were deleted, restored or
+// removed for ever is a change too. Others can go on writing: if a document is written again meanwhile, the backup has this version or a later
+// one, or none if it was deleted in between. Other later changes are not waited for.
+//
+// Documents of a deleted collection are not waited for. If the backup was behind, what was written shortly before the deletion may never have
+// been copied, and is missing if somebody restores the collection after Promote.
 //
 // A backup counts only after it has compared all documents once since the server started, and once more if it was too slow for
-// all changes, because only then nothing from before is missing. It counts until its connection is closed. If the network is
-// cut without a sign, the server closes it only after up to two minutes.
+// all changes or if a collection can be used that could not before, because only then nothing from before is missing. It counts
+// until its connection is closed. If the network is cut without a sign, the server closes it only after up to two minutes.
 //
 // One backup that has everything is enough, and WaitForBackup does not say which one it is. If there are several, stop all
 // except the one that takes over before. Its Status reports documents that cannot be copied. They do not keep WaitForBackup
-// from returning nil, and changes that another program made are not noticed.
+// from returning nil.
 //
 // It returns an error at once if the server does not run, as soon as the server ends, and at the latest when ctx ends. An error
 // means that nobody confirmed the changes, and says why. The backup can have them nevertheless.
@@ -147,20 +153,25 @@ func (s *Server) Serve(ctx context.Context, listener net.Listener) error {
 		collected: changes,
 		changeLog: newChangeLog(s.limits.rememberedChanges),
 		arrivals:  newArrivals(),
+		looks:     make(chan chan struct{}),
 	}
 	s.current.Store(session)
 	defer s.current.Store(nil)
-	var started sync.WaitGroup // the goroutine below and all connections
+	var started sync.WaitGroup // the goroutines below and all connections
 	started.Go(func() {
 		defer changes.Stop()
 		for {
 			changed, err := changes.Next(ctx)
 			if err != nil {
-				return // ctx has ended.
+				// If the database was closed, every answer is an error now. WaitForBackup can find out why until the server ends.
+				<-ctx.Done()
+				return
 			}
 			session.changeLog.add(changed)
 		}
 	})
+
+	started.Go(func() { session.lookForCollections(ctx) })
 
 	admission := &admission{
 		ctx:          ctx,

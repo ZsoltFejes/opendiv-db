@@ -23,10 +23,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // Config says how to connect to a server.
@@ -178,4 +180,47 @@ func (d *Database) Collections(ctx context.Context) ([]opendivdb.CollectionState
 		states = append(states, state)
 	}
 	return states, nil
+}
+
+// DeleteCollection deletes a collection with all its documents. From then on, everybody who uses it gets opendivdb.ErrCollectionDeleted.
+// RestoreCollection can bring it back for the time that is set on the server. Then its files are removed, and the name is free again.
+//
+// DeleteCollection returns opendivdb.ErrNotFound if there is no such collection, and nil if it is deleted already, which does not start the
+// time again. If the error is opendivdb.ErrCollectionDeleted, the collection was deleted, but its latest writes may not be on the drive.
+func (d *Database) DeleteCollection(ctx context.Context, name string) error {
+	return d.changeCollection(ctx, "deleting", name, request{method: http.MethodDelete, path: protocol.CollectionPath})
+}
+
+// RestoreCollection brings a deleted collection back, with all documents. It returns nil if the collection is not deleted, and
+// opendivdb.ErrNotFound if there is none or if the time for restoring it is over. A collection that could not be used when it was deleted
+// comes back like that: Collections says why.
+func (d *Database) RestoreCollection(ctx context.Context, name string) error {
+	return d.changeCollection(ctx, "restoring", name, request{method: http.MethodPost, path: protocol.RestorePath})
+}
+
+func (d *Database) changeCollection(ctx context.Context, doing, name string, request request) (err error) {
+	if request.names, err = namesOf(name); err == nil {
+		err = d.ask(ctx, request, nil)
+	}
+	if err == nil || strings.Contains(err.Error(), strconv.Quote(name)) { // Most errors of the server say which collection it is.
+		return err
+	}
+	return fmt.Errorf("%s collection %q: %w", doing, name, err)
+}
+
+// DeletedCollections returns the collections that RestoreCollection can bring back, in alphabetical order.
+func (d *Database) DeletedCollections(ctx context.Context) ([]opendivdb.DeletedCollection, error) {
+	var answer protocol.DeletedCollectionsAnswer
+	err := d.ask(ctx, request{method: http.MethodGet, path: protocol.DeletedCollectionsPath}, &answer)
+	if err == nil && answer.Collections == nil {
+		err = errForeignAnswer
+	}
+	if err != nil {
+		return nil, fmt.Errorf("listing deleted collections: %w", err)
+	}
+	collections := make([]opendivdb.DeletedCollection, 0, len(answer.Collections))
+	for _, collection := range answer.Collections {
+		collections = append(collections, opendivdb.DeletedCollection(collection))
+	}
+	return collections, nil
 }

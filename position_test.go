@@ -5,10 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
+	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/identity"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 )
 
 func advance(t testing.TB, source *opendivdb.Source) opendivdb.Position {
@@ -29,7 +31,8 @@ func expectReached(t testing.TB, source *opendivdb.Source, position opendivdb.Po
 
 func TestAdvance(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir()}
-	source := openSource(t, open(t, config))
+	database := open(t, config)
+	source := openSource(t, database)
 	first := advance(t, source)
 	second := advance(t, source)
 	if first.Run == "" || second.Run != first.Run || first.Count != 1 || second.Count != 2 {
@@ -40,7 +43,7 @@ func TestAdvance(t *testing.T) {
 	expectReached(t, source, opendivdb.Position{Run: first.Run, Count: 3}, false)
 	expectReached(t, source, opendivdb.Position{Run: "another", Count: 1}, false)
 
-	reopened := openSource(t, open(t, config))
+	reopened := openSource(t, openAgain(t, database, config))
 	expectReached(t, reopened, second, true)
 	third := advance(t, reopened)
 	if third.Run == first.Run || third.Count != 1 {
@@ -101,4 +104,36 @@ func TestAdvanceWithoutFolder(t *testing.T) {
 	if next := advance(t, source); next.Run != position.Run || next.Count <= position.Count {
 		t.Errorf("with the file back, Advance returned %v after %v", next, position)
 	}
+}
+
+// A server can still run for a moment when its database is closed. The next program has the counter then.
+func TestAdvanceAfterClose(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	database := open(t, config)
+	source := openSource(t, database)
+	advance(t, source)
+	var servers sync.WaitGroup
+	for range 4 {
+		servers.Go(func() {
+			for {
+				if _, err := source.Advance(); errors.Is(err, opendivdb.ErrClosed) {
+					return
+				} else if err != nil {
+					t.Errorf("Advance: %v", err)
+					return
+				}
+			}
+		})
+	}
+	time.Sleep(20 * time.Millisecond)
+	closeNow(t, database)
+	before := contents(t, config.Path)
+	servers.Wait()
+	if _, err := source.Advance(); !errors.Is(err, opendivdb.ErrClosed) {
+		t.Errorf("Advance returned %v, want ErrClosed", err)
+	}
+	if err := source.Check(); !errors.Is(err, opendivdb.ErrClosed) {
+		t.Errorf("Check returned %v, want ErrClosed", err)
+	}
+	expectUnchanged(t, config.Path, before)
 }

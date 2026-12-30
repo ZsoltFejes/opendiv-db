@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 func TestDatabaseFolderWithoutPermission(t *testing.T) {
@@ -31,19 +31,29 @@ func TestDatabaseFolderWithoutPermission(t *testing.T) {
 			if err := os.Chmod(folder, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
-				t.Errorf("%s: %s left %v behind, %v", name, kind, entries, err)
-			}
+			expectOnlyLock(t, folder)
 		}
 	}
 }
 
-func TestOpenLeavesNoFile(t *testing.T) {
-	folder := t.TempDir()
-	open(t, opendivdb.Config{Path: folder})
-	if entries, err := os.ReadDir(folder); err != nil || len(entries) != 0 {
-		t.Errorf("Open left %v behind, %v", entries, err)
+// expectOnlyLock expects that a folder has nothing except the file that is locked, which stays after the first use.
+func expectOnlyLock(t testing.TB, folder string) {
+	t.Helper()
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, entry := range entries {
+		if entry.Name() != ".opendivdb-database" {
+			t.Errorf("%s was left behind", entry.Name())
+		}
+	}
+}
+
+func TestOpenLeavesOnlyTheLock(t *testing.T) {
+	folder := t.TempDir()
+	closeNow(t, open(t, opendivdb.Config{Path: folder}))
+	expectOnlyLock(t, folder)
 }
 
 // A new Linux volume has the folder lost+found, which usually only root can read.
@@ -60,7 +70,8 @@ func TestNewVolume(t *testing.T) {
 		if collections, err := replica.Database().Collections(); err != nil || len(collections) != 0 {
 			t.Errorf("Collections returned %v, %v, want none", collections, err)
 		}
-		if err := opendivdb.Promote(folder); err != nil {
+		closeNow(t, replica)
+		if _, err := opendivdb.Promote(folder); err != nil {
 			t.Errorf("Promote: %v", err)
 		}
 		database := open(t, opendivdb.Config{Path: folder, EncryptionKey: testKey})

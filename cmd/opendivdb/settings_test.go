@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 const allSettings = `
@@ -31,8 +33,8 @@ database:
   salt_file: "secrets/salt"
   encrypted: false
   flush_writes: true
-  cache_timeout: 1.5
-  cache_limit: 40
+  memory_limit: 40
+  keep_deleted: 30
 
 backup:
   listen: ":7400"
@@ -95,8 +97,8 @@ func TestAllSettings(t *testing.T) {
 			saltFile:          filepath.Join(folder, "config", "secrets", "salt"),
 			encrypted:         false,
 			flushWrites:       true,
-			cacheTimeout:      1500 * time.Millisecond,
-			cacheLimit:        40,
+			memoryLimit:       40 << 20,
+			keepDeleted:       30 * 24 * time.Hour,
 		},
 		backup: backupSettings{
 			listen:  ":7400",
@@ -106,6 +108,17 @@ func TestAllSettings(t *testing.T) {
 	}
 	if loaded := mustLoad(t, file); !reflect.DeepEqual(loaded, want) {
 		t.Errorf("loadSettings returned\n%+v, want\n%+v", loaded, want)
+	}
+}
+
+func TestKeepDeleted(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"1": 24 * time.Hour, "106751": 106751 * 24 * time.Hour, "never": opendivdb.KeepForever, `"never"`: opendivdb.KeepForever,
+	} {
+		loaded, _ := loadText(t, "database:\n  keep_deleted: "+value)
+		if loaded.database.keepDeleted != want {
+			t.Errorf("%s means %v, want %v", value, loaded.database.keepDeleted, want)
+		}
 	}
 }
 
@@ -211,12 +224,15 @@ func TestWrongSettings(t *testing.T) {
 		"max_connections: 99999999999999999999":            {"max_connections", "whole number"},
 		"max_subscriptions: many":                          {"max_subscriptions", "whole number"},
 		"max_subscriptions:":                               {"max_subscriptions", "no value"},
-		"database:\n  cache_limit: -1":                     {"database.cache_limit", "whole number"},
-		"database:\n  cache_timeout: -0.5":                 {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: .nan":                 {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: .inf":                 {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: 1e10":                 {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: soon":                 {"database.cache_timeout", "seconds"},
+		"database:\n  memory_limit: -1":                    {"database.memory_limit", "whole number"},
+		"database:\n  memory_limit: 1.5":                   {"database.memory_limit", "whole number"},
+		"database:\n  memory_limit: 8796093022208":         {"database.memory_limit", "too large"},
+		"database:\n  keep_deleted:":                       {"line 2", "database.keep_deleted", "no value"},
+		"database:\n  keep_deleted: 0":                     {"line 2", "database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: -1":                    {"database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: 1.5":                   {"database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: 106752":                {"database.keep_deleted", "from 1 to 106751", "never"},
+		"database:\n  keep_deleted: [never]":               {"database.keep_deleted", "from 1", "never"},
 		"database:\n  encrypted: 0":                        {"database.encrypted", "true or false"},
 		"database:\n  encrypted: \"false\"":                {"database.encrypted", "true or false"},
 		"database:\n  flush_writes: maybe":                 {"database.flush_writes", "true or false"},
@@ -243,26 +259,19 @@ func TestWrongSettings(t *testing.T) {
 		"backup:\n  main: ::1:7400":           {"backup.main"},
 
 		// Zero would silently mean the default, although it looks like none, or like no limit.
-		"max_document_size: 0":              {"line 1", "max_document_size", "at least 1", "default"},
-		"max_connections: 0":                {"max_connections", "at least 1", "default"},
-		"max_subscriptions: 0":              {"max_subscriptions", "at least 1", "default"},
-		"database:\n  cache_limit: 0":       {"database.cache_limit", "at least 1", "default"},
-		"database:\n  cache_timeout: 0":     {"line 2", "database.cache_timeout", "more than 0", "default"},
-		"database:\n  cache_timeout: 0.000": {"database.cache_timeout", "more than 0", "default"},
+		"max_document_size: 0":         {"line 1", "max_document_size", "at least 1", "default"},
+		"max_connections: 0":           {"max_connections", "at least 1", "default"},
+		"max_subscriptions: 0":         {"max_subscriptions", "at least 1", "default"},
+		"database:\n  memory_limit: 0": {"database.memory_limit", "at least 1", "default"},
 
-		"database.path: data":                        {"line 1", `below "database:"`},
-		"max_connections: 010":                       {"max_connections", "whole number"},
-		"max_connections: 0x10":                      {"max_connections", "whole number"},
-		"max_connections: 1_000":                     {"max_connections", "whole number"},
-		"max_connections: \"5\"":                     {"max_connections", "whole number"},
-		"database:\n  cache_timeout: 010":            {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: 1e-12":          {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: 0.000000000001": {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: 10000000000":    {"database.cache_timeout", "seconds"},
-		"database:\n  cache_timeout: \"5\"":          {"database.cache_timeout", "seconds"},
-		"database:\n  encrypted: no":                 {"database.encrypted", "true or false"},
-		"database:\n  encrypted: \"no\"":             {"database.encrypted", "true or false"},
-		"database:\n  flush_writes: yes":             {"database.flush_writes", "true or false"},
+		"database.path: data":            {"line 1", `below "database:"`},
+		"max_connections: 010":           {"max_connections", "whole number"},
+		"max_connections: 0x10":          {"max_connections", "whole number"},
+		"max_connections: 1_000":         {"max_connections", "whole number"},
+		"max_connections: \"5\"":         {"max_connections", "whole number"},
+		"database:\n  encrypted: no":     {"database.encrypted", "true or false"},
+		"database:\n  encrypted: \"no\"": {"database.encrypted", "true or false"},
+		"database:\n  flush_writes: yes": {"database.flush_writes", "true or false"},
 
 		"password_file: ~/password":             {"line 1", "password_file", "~"},
 		"certificate: ~/a":                      {"certificate", "~"},
@@ -323,7 +332,8 @@ func TestWrongSettingsDoNotShowSecrets(t *testing.T) {
 		"database: {encryption_key: hunter2}",
 		"max_connections: hunter2",
 		"max_connections: !hunter2 5",
-		"database: {cache_timeout: !hunter2 5}",
+		"database: {memory_limit: !hunter2 5}",
+		"database: {keep_deleted: hunter2}",
 		"server_names: hunter2",
 		"backup:\n  key: hunter2",
 		"address: a\n---\npassword: *hunter2",

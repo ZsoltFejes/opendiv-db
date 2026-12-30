@@ -24,9 +24,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
-	"github.com/ZsoltFejes/opendiv-db/v3/server"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
+	"github.com/ZsoltFejes/opendiv-db/v4/server"
 )
 
 // The server must not see the password if the client cannot be sure that it is the right server.
@@ -223,6 +223,7 @@ func TestConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closeAtEnd(t, database)
 	running, err := server.New(database, server.Config{Password: testPassword, Certificate: certificate})
 	if err != nil {
 		t.Fatal(err)

@@ -14,7 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // The database decides which names are too long, and not the limit for headers.
@@ -25,10 +25,17 @@ func TestLongestNames(t *testing.T) {
 		client := running.client(t, version)
 		client.password = password
 		name := strings.Repeat("\U0001f34e", 255) // No disk takes more than 255 characters, which have at most 4 bytes.
-		received := client.ask(t, http.MethodGet, documentTarget(name, name), "", "If-Match", `"`+strings.Repeat("x", 100)+`"`)
+		id := strings.Repeat("\U0001f34e", 256)   // This is the longest ID.
+		received := client.ask(t, http.MethodGet, documentTarget(name, id), "", "If-Match", `"`+strings.Repeat("x", 100)+`"`)
 		if err := received.problem(t); !errors.Is(err, opendivdb.ErrNotFound) && !errors.Is(err, opendivdb.ErrInvalidName) {
 			t.Errorf("the answer is %d %v", received.status, err)
 		}
+		client.ask(t, http.MethodPut, documentTarget("Fruits", id), "1").document(t)
+		if document := client.ask(t, http.MethodGet, documentTarget("Fruits", id), "").document(t); document.ID != id {
+			t.Errorf("the document has the ID %q", document.ID)
+		}
+		received = client.ask(t, http.MethodPut, documentTarget("Fruits", id+"x"), "1")
+		expectProblem(t, "one byte more", received, http.StatusBadRequest, opendivdb.ErrInvalidName)
 	})
 }
 
@@ -47,9 +54,7 @@ func TestErrorsOfServerAreLogged(t *testing.T) {
 		}
 		running.start(t)
 		running.write(t, "Fruits", "apple", 1)
-		if err := os.WriteFile(filepath.Join(running.folder, "Fruits", "damaged"), []byte(secret), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		running.damage(t, "Fruits", "damaged", secret)
 		client := running.client(t, http2)
 		expect := func(when string, want ...string) {
 			t.Helper()
@@ -91,22 +96,16 @@ func TestErrorOfDiskIsLogged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		running := started(t, nil)
 		running.write(t, "Fruits", "apple", 1)
-		folder := filepath.Join(running.folder, "Fruits")
-		if err := os.RemoveAll(folder); err != nil {
+		if err := os.Symlink(filepath.Join(running.folder, "nowhere"), filepath.Join(running.folder, "Lost")); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(folder, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		received := running.client(t, http2).ask(t, http.MethodPut, documentTarget("Fruits", "pear"), `"`+secret+`"`)
-		if received.status != http.StatusInternalServerError {
-			t.Fatalf("saving in a file returned %+v", received)
-		}
+		received := running.client(t, http2).ask(t, http.MethodPut, documentTarget("Lost", "pear"), `"`+secret+`"`)
+		expectProblem(t, "saving in a link that leads nowhere", received, http.StatusServiceUnavailable, opendivdb.ErrUnavailable)
 		if err := running.stop(); err != nil {
 			t.Error(err)
 		}
 		lines := running.logged(t, "could not answer")
-		if len(lines) != 1 || lines[0]["count"] != 1.0 || lines[0]["code"] != "unknown" || lines[0]["cause"] == nil {
+		if len(lines) != 1 || lines[0]["count"] != 1.0 || lines[0]["code"] != "unavailable" || lines[0]["cause"] == nil {
 			t.Errorf("the log has %v", lines)
 		}
 	})

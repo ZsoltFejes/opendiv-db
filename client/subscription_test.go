@@ -15,9 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/testnetwork"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
 
 func subscribe(t testing.TB, source interface {

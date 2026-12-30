@@ -8,19 +8,21 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/replication"
-	"github.com/ZsoltFejes/opendiv-db/v3/server"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/replication"
+	"github.com/ZsoltFejes/opendiv-db/v4/server"
 )
 
 const (
-	// stoppingTime is for the requests in progress and the backup together. Whatever stops the program, for example Docker, must
-	// give it 10 seconds before it kills it.
-	stoppingTime = 9 * time.Second
-	// longestBackupWait is how much of it the backup gets at most.
+	// longestRequestWait is how much of stoppingTime the server for clients gets at most. It gives requests 5 seconds, and net/http can need half
+	// a second more to cut them off. If the server has not ended after that, all its connections are closed, and something in the database
+	// keeps it, for example a disk that does not answer.
+	longestRequestWait = 6 * time.Second
+	// longestBackupWait is how much of stoppingTime the backup gets at most.
 	longestBackupWait = 4 * time.Second
 	// refusedInterval is the time between two lines about refused connections. Strangers decide how many there are.
 	refusedInterval = time.Minute
@@ -49,21 +51,23 @@ func serve(ctx context.Context, options serveOptions, log *slog.Logger) error {
 	if options.selfSignedFile != "" {
 		log.Info("clients need this file to trust the server, as their CA file", "certificate", options.selfSignedFile)
 	}
+	clock := newStopClock(ctx)
 	started, err := openServers(ctx, options, log)
 	if ctx.Err() != nil {
-		started.close()
+		err := started.close(clock)
 		logStop(log, context.Cause(ctx))
-		return nil
+		return err
 	}
 	if err != nil {
-		started.close()
+		_ = started.close(clock) // It is in the log.
 		return err
 	}
 	return started.serve(ctx)
 }
 
-// servers are the server for clients and the one for backups. backups and its listener are nil if there are none.
+// servers are a database, the server for clients and the one for backups. backups and its listener are nil if there are none.
 type servers struct {
+	database       databaseFolder
 	clients        *server.Server
 	clientListener net.Listener
 	backups        *replication.Server
@@ -72,12 +76,19 @@ type servers struct {
 }
 
 // openServers opens the database and both ports, so that an occupied one is noticed before anybody can connect. If it returns
-// an error, the listeners that it opened are still open.
+// an error, the database and the listeners that it opened are still open.
 func openServers(ctx context.Context, options serveOptions, log *slog.Logger) (servers, error) {
 	opened := servers{log: log}
-	database, err := opendivdb.Open(options.database())
+	databaseConfig := options.database()
+	path := filepath.Clean(databaseConfig.Path)
+	databaseConfig.CollectionChanged = logDeletions(log, path)
+	database, err := opendivdb.Open(databaseConfig)
 	if err != nil {
 		return opened, folderProblem(err)
+	}
+	opened.database = databaseFolder{Closer: database, path: path}
+	if err := opened.database.logUnusable(database, log); err != nil {
+		return opened, err
 	}
 	config := options.server()
 	config.Log = log
@@ -106,63 +117,87 @@ func listen(ctx context.Context, setting, address string) (net.Listener, error) 
 	return listener, nil
 }
 
-// close closes the listeners of servers that do not serve.
-func (s servers) close() {
+// close closes everything that was opened for servers that do not serve. Its error is a loggedError.
+func (s servers) close(clock *stopClock) error {
 	for _, listener := range []net.Listener{s.clientListener, s.backupListener} {
 		if listener != nil {
 			listener.Close()
 		}
 	}
+	if s.database.Closer == nil {
+		return nil
+	}
+	return s.database.close(clock.left(), s.log)
 }
 
 // serve runs both servers until ctx ends or one of them fails, and then ends both. The order protects the last changes: only when
 // the server for clients has returned, nobody can write any more. Then a backup can still fetch what it does not have, and the
-// server for backups ends last.
+// server for backups ends after that. The database is closed last, because both servers need it.
 //
 // If the server for clients fails, a backup gets the same time, because the program ends then too, and this system may not come
 // back.
+//
+// All of it ends within stoppingTime, also if the disk does not answer. A server that has not ended then can do no harm: its connections are
+// closed, so it confirms nothing any more, and the database is not closed under it.
+//
+// The error is a loggedError.
 func (s servers) serve(ctx context.Context) error {
 	serving, stopServing := context.WithCancelCause(ctx)
 	defer stopServing(nil)
-	stopping := make(chan time.Time, 1)
+	clock := newStopClock(serving)
+	stopping := make(chan struct{})
 	context.AfterFunc(serving, func() {
-		began := time.Now()
+		defer close(stopping)
 		logStop(s.log, context.Cause(serving))
-		stopping <- began
 	})
 
 	// This context does not end with ctx.
 	backingUp, stopBackingUp := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopBackingUp()
-	backupsEnded := make(chan error, 1)
+	var backups *part
 	var refusedLogged sync.WaitGroup
 	if s.backups != nil {
 		refusedLogged.Go(func() { s.logRefused(serving) })
 		s.log.Info("backups can connect", "address", s.backupListener.Addr().String())
-		go func() {
+		backups = startPart(func() error {
 			err := s.backups.Serve(backingUp, s.backupListener)
 			if err != nil {
 				err = fmt.Errorf("the server for backups failed: %w", err)
 				stopServing(err)
 			}
-			backupsEnded <- err
-		}()
-	} else {
-		backupsEnded <- nil
+			return err
+		})
 	}
+	clients := startPart(func() error {
+		err := s.clients.Serve(serving, s.clientListener)
+		if err != nil {
+			err = fmt.Errorf("the server for clients failed: %w", err)
+		}
+		stopServing(err)
+		return err
+	})
 
-	err := s.clients.Serve(serving, s.clientListener)
-	if err != nil {
-		err = fmt.Errorf("the server for clients failed: %w", err)
-	}
-	stopServing(err)
-	began := <-stopping
-	refusedLogged.Wait() // The line about the backup must be the last one.
+	<-stopping
+	refusedLogged.Wait()
+	requestsEnded := clients.endsWithin(longestRequestWait - (stoppingTime - clock.left()))
+	parts, logBackup := []*part{clients}, func() {}
 	if s.backups != nil {
-		s.waitForBackup(min(longestBackupWait, stoppingTime-time.Since(began)))
+		logBackup = s.waitForBackup(min(longestBackupWait, clock.left()-shortestClose), requestsEnded)
+		parts = append(parts, backups)
 	}
 	stopBackingUp()
-	return errors.Join(err, <-backupsEnded)
+	err := s.database.close(clock.left(), s.log, parts...)
+	for _, ended := range parts {
+		if !ended.endsWithin(0) || ended.err == nil {
+			continue
+		}
+		if ended.err != context.Cause(serving) { // That one is in the log as the reason for stopping.
+			s.log.Error("something else failed while the program stopped", "reason", ended.err)
+		}
+		err = loggedError{errors.Join(ended.err, err)}
+	}
+	logBackup() // People look for this line at the end of the log, so nothing can follow it.
+	return err
 }
 
 // logRefused writes a line when the server for backups has refused connections since the last one, until ctx ends.
@@ -184,16 +219,27 @@ func (s servers) logRefused(ctx context.Context) {
 	}
 }
 
-// waitForBackup writes into the log whether a backup has everything. It claims no more than the server knows: without an answer,
-// the backup can have everything nevertheless, and with one, documents can be missing that could not be read or stored. Only the
-// backup knows those, and only when it has ended in the right way, its log certainly names them.
-func (s servers) waitForBackup(limit time.Duration) {
+var errRequestsHang = errors.New("requests of clients have not ended in time")
+
+// waitForBackup returns a function that writes into the log whether a backup has everything. That claims no more than the server
+// knows: without an answer, the backup can have everything nevertheless, and with one, documents can be missing that could not be read
+// or stored. Only the backup knows those, and only when it has ended in the right way, its log certainly names them. While requests have not
+// ended, they can still change something, so nobody can say that the backup has everything.
+func (s servers) waitForBackup(limit time.Duration, requestsEnded bool) (logResult func()) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	started := time.Now()
-	if err := s.backups.WaitForBackup(ctx); err != nil {
-		s.log.Warn("could not confirm that a backup has every change", "waited", time.Since(started).Round(time.Millisecond), "reason", err)
-		return
+	err := s.backups.WaitForBackup(ctx)
+	if err == nil && !requestsEnded {
+		err = errRequestsHang
 	}
-	s.log.Info("a connected backup has every change that could be copied. When it is stopped, the end of its log says what could not")
+	if err != nil {
+		waited := time.Since(started).Round(time.Millisecond)
+		return func() {
+			s.log.Warn("could not confirm that a backup has every change", "waited", waited, "reason", err)
+		}
+	}
+	return func() {
+		s.log.Info("a connected backup has every change that could be copied. When it is stopped, the end of its log says what could not")
+	}
 }

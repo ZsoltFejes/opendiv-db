@@ -1,15 +1,11 @@
 package opendivdb
 
-import (
-	"sync"
+import "sync"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/names"
-)
-
-// changeNotices tells listeners that a document of a collection was written or deleted.
+// changeNotices tells listeners that a document of a collection was written or deleted, or that the collection arrived.
 type changeNotices struct {
 	mutex sync.Mutex
-	// listeners are grouped by collection key, so that a write only looks at the listeners of its own collection.
+	// listeners are grouped by collection, so that a write only looks at the listeners of its own collection.
 	listeners map[string]map[chan struct{}]struct{}
 	// watchers get every change.
 	watchers map[*Changes]struct{}
@@ -22,23 +18,22 @@ func newChangeNotices() *changeNotices {
 // listen returns a channel that holds a value if the collection changed since the last receive, and a function that ends
 // the notices.
 func (c *changeNotices) listen(collection string) (changed chan struct{}, stop func()) {
-	key := names.Key(collection)
 	changed = make(chan struct{}, 1)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	if c.listeners[key] == nil {
-		c.listeners[key] = make(map[chan struct{}]struct{})
+	if c.listeners[collection] == nil {
+		c.listeners[collection] = make(map[chan struct{}]struct{})
 	}
-	c.listeners[key][changed] = struct{}{}
-	return changed, func() { c.remove(key, changed) }
+	c.listeners[collection][changed] = struct{}{}
+	return changed, func() { c.remove(collection, changed) }
 }
 
-func (c *changeNotices) remove(key string, changed chan struct{}) {
+func (c *changeNotices) remove(collection string, changed chan struct{}) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	delete(c.listeners[key], changed)
-	if len(c.listeners[key]) == 0 {
-		delete(c.listeners, key)
+	delete(c.listeners[collection], changed)
+	if len(c.listeners[collection]) == 0 {
+		delete(c.listeners, collection)
 	}
 }
 
@@ -54,14 +49,34 @@ func (c *changeNotices) unwatch(watcher *Changes) {
 	delete(c.watchers, watcher)
 }
 
-func (c *changeNotices) announce(change Change) {
+// announce is called for each change before the call that made it returns, and with a name without an ID for a collection whose damage was
+// settled. The storage calls it with a lock held, so it never waits and never uses the storage.
+func (c *changeNotices) announce(name DocumentName) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	for changed := range c.listeners[names.Key(change.Collection)] {
+	for changed := range c.listeners[name.Collection] {
 		setFlag(changed)
 	}
 	for watcher := range c.watchers {
-		watcher.add(change)
+		watcher.add(name)
+	}
+}
+
+// arrive tells the watchers that a collection can be used in a moment. The listeners would find it as it was before, see wake.
+func (c *changeNotices) arrive(collection string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for watcher := range c.watchers {
+		watcher.add(DocumentName{Collection: collection})
+	}
+}
+
+// wake tells the listeners that everybody finds the collection in another state now, although no document changed.
+func (c *changeNotices) wake(collection string) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	for changed := range c.listeners[collection] {
+		setFlag(changed)
 	}
 }
 

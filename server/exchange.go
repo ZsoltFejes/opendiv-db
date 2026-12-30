@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // ServeHTTP refuses every request without the password before it looks at anything else in it.

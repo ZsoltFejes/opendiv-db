@@ -3,17 +3,17 @@ package opendivdb_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 func writeIfUnchanged(t testing.TB, collection *opendivdb.Collection, id string, previous opendivdb.Document, value any) opendivdb.Document {
@@ -35,7 +35,6 @@ func expectRefused(t testing.TB, folder string, collection *opendivdb.Collection
 	expectUnchanged(t, folder, before)
 }
 
-// With a cache of one document, writing the pear pushes the apple out, so that the previous version comes from the file.
 func TestWriteIfUnchanged(t *testing.T) {
 	type fruit struct {
 		Name   string
@@ -49,12 +48,17 @@ func TestWriteIfUnchanged(t *testing.T) {
 		"Document": func(t *testing.T, fruits *opendivdb.Collection, _ opendivdb.Document) opendivdb.Document {
 			return read(t, fruits, "apple")
 		},
-		"Stored": func(t *testing.T, fruits *opendivdb.Collection, _ opendivdb.Document) opendivdb.Document {
-			document, err := fruits.Stored("apple")
-			if err != nil {
-				t.Fatalf("Stored: %v", err)
+		"All": func(t *testing.T, fruits *opendivdb.Collection, _ opendivdb.Document) opendivdb.Document {
+			for document, err := range fruits.All() {
+				if err != nil {
+					t.Fatalf("All: %v", err)
+				}
+				if document.ID == "apple" {
+					return document
+				}
 			}
-			return document
+			t.Fatal("All did not return the apple")
+			return opendivdb.Document{}
 		},
 		"Where": func(t *testing.T, fruits *opendivdb.Collection, _ opendivdb.Document) opendivdb.Document {
 			documents := expectIDs(t, fruits.Where("Picked", opendivdb.Equal, picked), "apple")
@@ -72,23 +76,24 @@ func TestWriteIfUnchanged(t *testing.T) {
 		},
 	}
 	for name, config := range configurations {
-		for limitName, limit := range map[string]int{"default cache": 0, "cache of one document": 1} {
-			for source, previousFrom := range sources {
-				t.Run(name+"/"+limitName+"/"+source, func(t *testing.T) {
-					config.Path, config.CacheLimit = t.TempDir(), limit
-					fruits := open(t, config).Collection("Fruits")
-					written := writeIfUnchanged(t, fruits, "apple", opendivdb.Document{}, fruit{Name: "<Apple> & \u2028", Picked: picked})
-					write(t, fruits, "pear", fruit{Name: "Pear"})
-					previous := previousFrom(t, fruits, written)
-					saved := writeIfUnchanged(t, fruits, "apple", previous, "new")
-					if saved.ID != "apple" || saved.Collection != "Fruits" || string(saved.Data) != `"new"` {
-						t.Errorf("WriteIfUnchanged returned %+v", saved)
-					}
-					expectDocument(t, open(t, opendivdb.Config{Path: config.Path, EncryptionKey: config.EncryptionKey, Salt: config.Salt}), saved)
-					writeIfUnchanged(t, fruits, "apple", saved, "newer")
-					expectRefused(t, config.Path, fruits, "apple", saved, opendivdb.ErrChanged)
-				})
-			}
+		for source, previousFrom := range sources {
+			t.Run(name+"/"+source, func(t *testing.T) {
+				config.Path = t.TempDir()
+				database := open(t, config)
+				fruits := database.Collection("Fruits")
+				written := writeIfUnchanged(t, fruits, "apple", opendivdb.Document{}, fruit{Name: "<Apple> & \u2028", Picked: picked})
+				write(t, fruits, "pear", fruit{Name: "Pear"})
+				previous := previousFrom(t, fruits, written)
+				saved := writeIfUnchanged(t, fruits, "apple", previous, "new")
+				if saved.ID != "apple" || saved.Collection != "Fruits" || string(saved.Data) != `"new"` {
+					t.Errorf("WriteIfUnchanged returned %+v", saved)
+				}
+				database = openAgain(t, database, config)
+				expectDocument(t, database, saved)
+				fruits = database.Collection("Fruits")
+				writeIfUnchanged(t, fruits, "apple", saved, "newer")
+				expectRefused(t, config.Path, fruits, "apple", saved, opendivdb.ErrChanged)
+			})
 		}
 	}
 }
@@ -177,9 +182,14 @@ func TestWriteIfUnchangedCreatesOnce(t *testing.T) {
 }
 
 func TestWriteIfUnchangedCounts(t *testing.T) {
-	for name, limit := range map[string]int{"default cache": 0, "cache of one document": 1} {
+	for name, config := range map[string]opendivdb.Config{"plenty of memory": {}, "little memory": {MemoryLimit: 1}, "flushed": {FlushWrites: true}} {
 		t.Run(name, func(t *testing.T) {
-			numbers := open(t, opendivdb.Config{CacheLimit: limit}).Collection("Numbers")
+			database := open(t, config)
+			numbers := database.Collection("Numbers")
+			workerCount, rounds := 20, 50
+			if config.FlushWrites || config.MemoryLimit > 0 { // Then every attempt takes longer.
+				workerCount, rounds = 5, 10
+			}
 			addOne := func() error {
 				for {
 					document, err := numbers.Document("total")
@@ -192,18 +202,16 @@ func TestWriteIfUnchangedCounts(t *testing.T) {
 							return err
 						}
 					}
-					if _, err := numbers.Write("other", total); err != nil { // Uses the cache too.
-						return err
-					}
+					useMemory(t, database)
 					if _, err := numbers.WriteIfUnchanged("total", document, total+1); !errors.Is(err, opendivdb.ErrChanged) {
 						return err
 					}
 				}
 			}
 			var workers sync.WaitGroup
-			for range 20 {
+			for range workerCount {
 				workers.Go(func() {
-					for range 50 {
+					for range rounds {
 						if err := addOne(); err != nil {
 							t.Errorf("adding 1: %v", err)
 							return
@@ -212,8 +220,8 @@ func TestWriteIfUnchangedCounts(t *testing.T) {
 				})
 			}
 			workers.Wait()
-			if total := string(read(t, numbers, "total").Data); total != "1000" {
-				t.Errorf("the total is %s, want 1000", total)
+			if total, want := string(read(t, numbers, "total").Data), strconv.Itoa(workerCount*rounds); total != want {
+				t.Errorf("the total is %s, want %s", total, want)
 			}
 		})
 	}
@@ -229,161 +237,6 @@ func TestWriteIfUnchangedInReplica(t *testing.T) {
 	expectRefused(t, folder, fruits, "pear", opendivdb.Document{}, opendivdb.ErrReadOnly)
 }
 
-func TestWriteIfUnchangedOfUnreadableDocument(t *testing.T) {
-	for name, config := range configurations {
-		t.Run(name, func(t *testing.T) {
-			config.Path = t.TempDir()
-			fruits := open(t, config).Collection("Fruits")
-			apple := write(t, fruits, "apple", 1)
-			write(t, fruits, "pear", 1)
-			pear, err := os.ReadFile(filepath.Join(config.Path, "Fruits", "pear"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, content := range []string{"damaged", "", string(pear)} {
-				writeFile(t, content, config.Path, "Fruits", "apple")
-				for _, previous := range []opendivdb.Document{apple, {}} {
-					expectRefused(t, config.Path, fruits, "apple", previous, opendivdb.ErrUnreadable)
-				}
-			}
-		})
-	}
-}
-
-func TestWriteIfUnchangedWithoutPermission(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	fruits := open(t, config).Collection("Fruits")
-	apple := write(t, fruits, "apple", 1)
-	path := filepath.Join(config.Path, "Fruits", "apple")
-	if err := os.Chmod(path, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.ReadFile(path); err == nil {
-		t.Skip("this user can read everything")
-	}
-	for _, previous := range []opendivdb.Document{apple, {}} {
-		if document, err := fruits.WriteIfUnchanged("apple", previous, 2); !errors.Is(err, fs.ErrPermission) {
-			t.Errorf("WriteIfUnchanged returned %+v, %v, want an error about the permission", document, err)
-		}
-	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	expectDocument(t, open(t, config), apple)
-}
-
-// Reading finds no document in these places, but there is something that must not be replaced.
-func TestWriteIfUnchangedWhenPlaceIsTaken(t *testing.T) {
-	folder := t.TempDir()
-	database := open(t, opendivdb.Config{Path: folder})
-	fruits := database.Collection("Fruits")
-	writeFile(t, "", folder, "Fruits", "folder", "a file")
-	link(t, "folder", filepath.Join(folder, "Fruits", "link to a folder"))
-	link(t, "nowhere", filepath.Join(folder, "Fruits", "link to nowhere"))
-	for _, id := range []string{"folder", "link to a folder", "link to nowhere"} {
-		expectMissing(t, database, "Fruits", id)
-		expectRefused(t, folder, fruits, id, opendivdb.Document{}, opendivdb.ErrUnreadable)
-	}
-}
-
-// Two collections can be the same folder. What was written through one of them must not be replaced unseen through the other,
-// and reading again must return it.
-func TestWriteIfUnchangedInLinkedCollection(t *testing.T) {
-	for name, limit := range map[string]int{"default cache": 0, "cache of one document": 1} {
-		t.Run(name, func(t *testing.T) {
-			folder := t.TempDir()
-			database := open(t, opendivdb.Config{Path: folder, CacheLimit: limit})
-			users, people := database.Collection("Users"), database.Collection("People")
-			old := write(t, users, "bob", "old")
-			link(t, "Users", filepath.Join(folder, "People"))
-
-			write(t, people, "bob", "unseen")
-			expectRefused(t, folder, users, "bob", old, opendivdb.ErrChanged)
-			found := read(t, users, "bob")
-			if string(found.Data) != `"unseen"` {
-				t.Fatalf("reading again returned %s, want what was written through the link", found.Data)
-			}
-			saved := writeIfUnchanged(t, users, "bob", found, "seen")
-			expectDocument(t, open(t, opendivdb.Config{Path: folder}), saved)
-
-			if err := people.Delete("bob"); err != nil {
-				t.Fatal(err)
-			}
-			expectRefused(t, folder, users, "bob", saved, opendivdb.ErrChanged)
-			expectMissing(t, database, "Users", "bob")
-			writeIfUnchanged(t, users, "bob", opendivdb.Document{}, "created again")
-
-			writeFile(t, "damaged", folder, "Users", "bob")
-			expectRefused(t, folder, users, "bob", opendivdb.Document{}, opendivdb.ErrUnreadable)
-			if document, err := users.Document("bob"); !errors.Is(err, opendivdb.ErrUnreadable) {
-				t.Errorf("Document returned %+v, %v, want ErrUnreadable", document, err)
-			}
-		})
-	}
-}
-
-// The volume with the documents may not be connected. That does not mean that a document does not exist.
-func TestWriteIfUnchangedWithoutFolder(t *testing.T) {
-	parent := t.TempDir()
-	folder := filepath.Join(parent, "database")
-	users := open(t, opendivdb.Config{Path: folder}).Collection("Users")
-	bob := write(t, users, "bob", 1)
-	rename(t, folder, filepath.Join(parent, "elsewhere"))
-	for _, previous := range []opendivdb.Document{bob, {}} {
-		expectRefused(t, parent, users, "bob", previous, fs.ErrNotExist)
-		if _, err := users.WriteIfUnchanged("bob", previous, 2); errors.Is(err, opendivdb.ErrNotFound) || errors.Is(err, opendivdb.ErrChanged) {
-			t.Errorf("WriteIfUnchanged returned %v, which says something about the document", err)
-		}
-	}
-	rename(t, filepath.Join(parent, "elsewhere"), folder)
-	writeIfUnchanged(t, users, "bob", bob, 2)
-}
-
-func TestWriteIfUnchangedInCollectionThatLeadsNowhere(t *testing.T) {
-	folder := t.TempDir()
-	users := open(t, opendivdb.Config{Path: folder}).Collection("Users")
-	link(t, "nowhere", filepath.Join(folder, "Users"))
-	expectRefused(t, folder, users, "bob", opendivdb.Document{}, fs.ErrExist)
-}
-
-// Some disks have one file for both names and others have two. An unseen document must not be replaced on any of them.
-func TestWriteIfUnchangedWithSimilarID(t *testing.T) {
-	for disk, parent := range testFolders(t) {
-		for _, limit := range []int{0, 1} {
-			for _, names := range similarNames {
-				t.Run(fmt.Sprintf("%s/cache limit %d/%+q", disk, limit, names), func(t *testing.T) {
-					folder, err := os.MkdirTemp(parent, "database")
-					if err != nil {
-						t.Fatal(err)
-					}
-					database := open(t, opendivdb.Config{Path: folder, CacheLimit: limit})
-					users := database.Collection("Users")
-					first := write(t, users, names[0], "first")
-					write(t, users, "somebody else", 1) // With a cache of one document, the first one is not in memory any more.
-					found, err := users.Document(names[1])
-					if errors.Is(err, opendivdb.ErrNotFound) {
-						expectRefused(t, folder, users, names[1], first, opendivdb.ErrChanged)
-						second := writeIfUnchanged(t, users, names[1], opendivdb.Document{}, "second")
-						expectDocument(t, database, first)
-						expectDocument(t, database, second)
-						return
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					expectRefused(t, folder, users, names[1], opendivdb.Document{}, opendivdb.ErrChanged)
-					expectDocument(t, database, first)
-					// Who read the document under the other name has seen it, and can replace it like Write does.
-					second := writeIfUnchanged(t, users, names[1], found, "second")
-					expectDocument(t, database, second)
-					expectRefused(t, folder, users, names[0], first, opendivdb.ErrChanged)
-					expectRefused(t, folder, users, names[0], opendivdb.Document{}, opendivdb.ErrChanged)
-				})
-			}
-		}
-	}
-}
-
 // Time stands still in the bubble, so these documents differ in nothing but their names.
 func TestWriteIfUnchangedAfterAnotherDocument(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -396,15 +249,146 @@ func TestWriteIfUnchangedAfterAnotherDocument(t *testing.T) {
 	})
 }
 
+func TestWriteIfUnchangedOfUnreadableDocument(t *testing.T) {
+	for name, config := range configurations {
+		t.Run(name, func(t *testing.T) {
+			config.Path = t.TempDir()
+			database := open(t, config)
+			fruits := database.Collection("Fruits")
+			apple := write(t, fruits, "apple", 1)
+			expectUnreadable := func() {
+				t.Helper()
+				for _, previous := range []opendivdb.Document{apple, {}} {
+					expectRefused(t, config.Path, fruits, "apple", previous, opendivdb.ErrUnreadable)
+				}
+			}
+			damaged(config, "Fruits").Document(t, "apple")
+			expectUnreadable()
+			closeNow(t, database)
+
+			damaged(config, "Fruits").DataFiles(t)
+			database = open(t, config)
+			fruits = database.Collection("Fruits")
+			_, err := fruits.Document("apple") // From now on, another file takes the writes of the damaged one.
+			if !errors.Is(err, opendivdb.ErrUnreadable) {
+				t.Errorf("Document returned %v, want ErrUnreadable", err)
+			}
+			expectUnreadable()
+		})
+	}
+}
+
+func TestWriteIfUnchangedWithoutPermission(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	database := open(t, config)
+	apple := write(t, database.Collection("Fruits"), "apple", 1)
+	closeNow(t, database)
+	path := filepath.Join(config.Path, "Fruits")
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(path, 0o755)
+	if _, err := os.ReadDir(path); err == nil {
+		t.Skip("this user can read everything")
+	}
+	database = open(t, config)
+	for _, previous := range []opendivdb.Document{apple, {}} {
+		document, err := database.Collection("Fruits").WriteIfUnchanged("apple", previous, 2)
+		if !errors.Is(err, fs.ErrPermission) || errors.Is(err, opendivdb.ErrChanged) || errors.Is(err, opendivdb.ErrNotFound) {
+			t.Errorf("WriteIfUnchanged returned %+v, %v, want an error about the permission", document, err)
+		}
+	}
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	expectDocument(t, openAgain(t, database, config), apple)
+}
+
+// Two collections can be the same folder. Then only one of them can be used, or each would replace what the other wrote.
+func TestWriteIfUnchangedInLinkedCollection(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	database := open(t, config)
+	bob := write(t, database.Collection("Users"), "bob", "old")
+	closeNow(t, database)
+	link(t, "Users", filepath.Join(config.Path, "People"))
+	database = open(t, config)
+	refusals := 0
+	for _, name := range []string{"Users", "People"} {
+		previous := bob
+		previous.Collection = name
+		_, err := database.Collection(name).WriteIfUnchanged("bob", previous, "new")
+		if errors.Is(err, opendivdb.ErrInUse) && errors.Is(err, opendivdb.ErrUnavailable) {
+			refusals++
+		} else if err != nil {
+			t.Errorf("WriteIfUnchanged in %s: %v", name, err)
+		}
+	}
+	if refusals != 1 {
+		t.Errorf("%d of the two collections cannot be used, want 1", refusals)
+	}
+}
+
+// The volume with the documents may not be connected. That does not mean that a document does not exist.
+func TestWriteIfUnchangedWithoutFolder(t *testing.T) {
+	parent := t.TempDir()
+	config := opendivdb.Config{Path: filepath.Join(parent, "database"), FlushWrites: true}
+	database := open(t, config)
+	users := database.Collection("Users")
+	bob := write(t, users, "bob", 1)
+	rename(t, config.Path, filepath.Join(parent, "elsewhere"))
+	for _, previous := range []opendivdb.Document{bob, {}} {
+		for _, collection := range []string{"Users", "Others"} {
+			_, err := database.Collection(collection).WriteIfUnchanged("bob", previous, 2)
+			isRight := errors.Is(err, opendivdb.ErrUnavailable)
+			if previous.ID != "" && collection == "Others" {
+				isRight = errors.Is(err, opendivdb.ErrChanged) // There was never such a collection.
+			}
+			if !isRight || errors.Is(err, opendivdb.ErrNotFound) {
+				t.Errorf("WriteIfUnchanged in %s after %+v returned %v", collection, previous, err)
+			}
+		}
+	}
+	if _, err := os.Stat(config.Path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("there is a folder in the place of the database: %v", err)
+	}
+	if err := database.Close(); !errors.Is(err, opendivdb.ErrUnavailable) {
+		t.Errorf("Close returned %v, want ErrUnavailable", err)
+	}
+	rename(t, filepath.Join(parent, "elsewhere"), config.Path)
+	database = open(t, config)
+	writeIfUnchanged(t, database.Collection("Users"), "bob", read(t, database.Collection("Users"), "bob"), 3)
+}
+
+func TestWriteIfUnchangedInCollectionThatLeadsNowhere(t *testing.T) {
+	folder := t.TempDir()
+	link(t, "nowhere", filepath.Join(folder, "Users"))
+	users := open(t, opendivdb.Config{Path: folder}).Collection("Users")
+	expectRefused(t, folder, users, "bob", opendivdb.Document{}, opendivdb.ErrUnavailable)
+}
+
+func TestWriteIfUnchangedWithSimilarID(t *testing.T) {
+	for _, names := range similarNames {
+		folder := t.TempDir()
+		database := open(t, opendivdb.Config{Path: folder})
+		users := database.Collection("Users")
+		first := write(t, users, names[0], "first")
+		expectRefused(t, folder, users, names[1], first, opendivdb.ErrChanged)
+		second := writeIfUnchanged(t, users, names[1], opendivdb.Document{}, "second")
+		expectDocument(t, database, first)
+		expectDocument(t, database, second)
+	}
+}
+
 func TestWriteIfUnchangedRefusesInvalidInput(t *testing.T) {
 	folder := t.TempDir()
 	database := open(t, opendivdb.Config{Path: folder})
+	expectRefused(t, folder, database.Collection("Fruits"), "", opendivdb.Document{}, opendivdb.ErrInvalidName)
 	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b"} {
-		expectRefused(t, folder, database.Collection("Fruits"), name, opendivdb.Document{}, opendivdb.ErrInvalidName)
 		expectRefused(t, folder, database.Collection(name), "apple", opendivdb.Document{}, opendivdb.ErrInvalidName)
 	}
 	if document, err := database.Collection("Fruits").WriteIfUnchanged("apple", opendivdb.Document{}, make(chan int)); err == nil {
 		t.Errorf("WriteIfUnchanged saved a channel as %+v", document)
 	}
+	expectRefused(t, folder, database.Collection("Fruits"), "apple", opendivdb.Document{ID: "apple"}, opendivdb.ErrChanged)
 	expectMissing(t, database, "Fruits", "apple")
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"gopkg.in/yaml.v3"
 )
 
@@ -43,10 +44,12 @@ type databaseSettings struct {
 	encryptionKeyFile string
 	saltFile          string
 	// encrypted is true unless the file says something else, so that a forgotten key is noticed.
-	encrypted    bool
-	flushWrites  bool
-	cacheTimeout time.Duration
-	cacheLimit   int
+	encrypted   bool
+	flushWrites bool
+	// memoryLimit is in bytes.
+	memoryLimit int64
+	// keepDeleted is zero if it is not in the file.
+	keepDeleted time.Duration
 }
 
 type backupSettings struct {
@@ -133,8 +136,8 @@ func (s *settings) readers() reader {
 			"salt_file":           s.path(&s.database.saltFile),
 			"encrypted":           yesOrNo(&s.database.encrypted),
 			"flush_writes":        yesOrNo(&s.database.flushWrites),
-			"cache_timeout":       seconds(&s.database.cacheTimeout),
-			"cache_limit":         wholeNumber(&s.database.cacheLimit),
+			"memory_limit":        megabytes(&s.database.memoryLimit),
+			"keep_deleted":        daysOrNever(&s.database.keepDeleted),
 		}),
 		"backup": section(map[string]reader{
 			"listen":   address(&s.backup.listen, canListen, `a port such as ":7400", or an address of this computer with a port such as "localhost:7400"`),
@@ -295,10 +298,9 @@ func texts(destination *[]string) reader {
 
 // Numbers are written with digits only, because YAML reads 010 as 8. Zero has an error of its own: to the packages it means the
 // default, and whoever writes it wants something else, such as no limit.
-var (
-	wholeNumberPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
-	secondsPattern     = regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]+)?$`)
-)
+var wholeNumberPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+
+const megabyte = 1 << 20
 
 func wholeNumber[number int | int64](destination *number) reader {
 	return func(key string, value *yaml.Node) error {
@@ -316,22 +318,38 @@ func wholeNumber[number int | int64](destination *number) reader {
 	}
 }
 
-func seconds(destination *time.Duration) reader {
+// megabytes reads a number of megabytes and stores bytes.
+func megabytes(destination *int64) reader {
+	return func(key string, value *yaml.Node) error {
+		var number int64
+		if err := wholeNumber(&number)(key, value); err != nil {
+			return err
+		}
+		if number > math.MaxInt64/megabyte {
+			return wrongValue(key, value, "is too large")
+		}
+		*destination = number * megabyte
+		return nil
+	}
+}
+
+func daysOrNever(destination *time.Duration) reader {
 	return func(key string, value *yaml.Node) error {
 		value = target(value)
 		if isNull(value) {
 			return noValue(key, value)
 		}
-		var number float64
-		isNumber := secondsPattern.MatchString(value.Value) && value.Decode(&number) == nil
-		nanoseconds := number * float64(time.Second)
-		if !isNumber || nanoseconds >= math.MaxInt64 { // A Duration ends after 292 years.
-			return wrongValue(key, value, "must be a number of seconds such as 300 or 0.5, not negative and without a zero in front")
+		if isText(value) && value.Value == "never" {
+			*destination = opendivdb.KeepForever
+			return nil
 		}
-		if nanoseconds < 1 { // A Duration would be zero.
-			return wrongValue(key, value, "must be more than 0 seconds. For the default, remove this line")
+		const day = 24 * time.Hour
+		const most = int64(opendivdb.KeepForever / day)
+		var days int64
+		if wholeNumber(&days)(key, value) != nil || days > most {
+			return wrongValue(key, value, fmt.Sprintf("must be a whole number of days, from 1 to %d, or never", most))
 		}
-		*destination = time.Duration(nanoseconds)
+		*destination = time.Duration(days) * day
 		return nil
 	}
 }

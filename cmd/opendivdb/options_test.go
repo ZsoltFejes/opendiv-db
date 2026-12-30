@@ -6,18 +6,21 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/server"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/server"
 )
 
 const (
-	testKey       = "the key of the documents"
+	// shortKey has one character less than it needs.
+	shortKey      = "twenty-five characters ab"
+	testKey       = "the encryption key of the documents"
 	testSalt      = "the salt of the documents"
 	testBackupKey = "the key that main copy and backup share"
 )
@@ -51,7 +54,7 @@ func TestServeWithMinimalSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (opendivdb.Config{Path: filepath.Join(folder, "data"), EncryptionKey: testKey}); options.database() != want {
+	if want := (opendivdb.Config{Path: filepath.Join(folder, "data"), EncryptionKey: testKey}); !reflect.DeepEqual(options.database(), want) {
 		t.Errorf("the database is %+v, want %+v", options.database(), want)
 	}
 	if options.address != ":7500" || options.server().Password != testPassword {
@@ -94,9 +97,9 @@ func TestServeWithAllSettings(t *testing.T) {
 	}
 	wantDatabase := opendivdb.Config{
 		Path: filepath.Join(folder, "data"), EncryptionKey: testKey, Salt: testSalt,
-		CacheTimeout: 1500 * time.Millisecond, CacheLimit: 40, FlushWrites: true,
+		MemoryLimit: 40 << 20, FlushWrites: true, KeepDeleted: 30 * 24 * time.Hour,
 	}
-	if options.database() != wantDatabase {
+	if !reflect.DeepEqual(options.database(), wantDatabase) {
 		t.Errorf("the database is %+v, want %+v", options.database(), wantDatabase)
 	}
 	if limits := options.server(); limits.MaxDocumentSize != 5000 || limits.MaxConnections != 20 || limits.MaxSubscriptions != 30 {
@@ -121,8 +124,8 @@ func TestBackupOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := opendivdb.Config{Path: filepath.Join(folder, "data"), CacheTimeout: 1500 * time.Millisecond, CacheLimit: 40, FlushWrites: true}
-	if options.database() != want {
+	want := opendivdb.Config{Path: filepath.Join(folder, "data"), MemoryLimit: 40 << 20, FlushWrites: true, KeepDeleted: 30 * 24 * time.Hour}
+	if !reflect.DeepEqual(options.database(), want) {
 		t.Errorf("the database is %+v, want %+v", options.database(), want)
 	}
 	if options.mainAddress != "db.example:7400" || options.key() != testBackupKey {
@@ -177,6 +180,7 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 		"no encryption":               {[]command{serve, backup}, minimalSettings, without("OPENDIVDB_ENCRYPTION_KEY"), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "\"encrypted: false\" below \"database:\""}},
 		"key without encryption":      {[]command{serve, backup}, unencrypted, testVariables, []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "database.encrypted"}},
 		"empty key":                   {[]command{serve, backup}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", ""), []string{"OPENDIVDB_ENCRYPTION_KEY", "empty"}},
+		"short key":                   {[]command{serve, backup}, minimalSettings, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_ENCRYPTION_KEY", shortKey), []string{"database.encryption_key_file", "OPENDIVDB_ENCRYPTION_KEY", "25 characters", "at least 26"}},
 		"salt without key":            {[]command{serve, backup}, minimalSettings, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
 		"salt without encryption":     {[]command{serve, backup}, unencrypted, append(without("OPENDIVDB_ENCRYPTION_KEY"), "OPENDIVDB_SALT", testSalt), []string{"database.salt_file", "OPENDIVDB_SALT"}},
 		"two passwords":               {[]command{serve}, "password_file: password\n" + minimalSettings, testVariables, []string{"password_file", "OPENDIVDB_PASSWORD"}},
@@ -196,7 +200,7 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 				continue
 			}
 			checkError(t, err, append(wrong.wanted, loaded.file)...)
-			for _, secret := range []string{testPassword, testKey, testSalt, testBackupKey} {
+			for _, secret := range []string{testPassword, testKey, testSalt, testBackupKey, shortKey} {
 				if strings.Contains(err.Error(), secret) {
 					t.Errorf("%s: the error has a secret: %v", name, err)
 				}
@@ -204,6 +208,21 @@ func TestMissingAndContradictingSettings(t *testing.T) {
 			if files, err := os.ReadDir(folder); err != nil || len(files) != 1 {
 				t.Errorf("%s: command %d left something behind: %v, %v", name, i, files, err)
 			}
+		}
+	}
+}
+
+// The program must refuse the same keys as the package, whose error cannot say where the key comes from.
+func TestShortestEncryptionKey(t *testing.T) {
+	for _, key := range []string{shortKey, shortKey + "s"} {
+		loaded, folder := loadText(t, minimalSettings)
+		_, optionsErr := loaded.forBackup(environment("OPENDIVDB_BACKUP_KEY", testBackupKey, "OPENDIVDB_ENCRYPTION_KEY", key))
+		database, openErr := opendivdb.Open(opendivdb.Config{Path: filepath.Join(folder, "data"), EncryptionKey: key})
+		if openErr == nil {
+			openErr = database.Close()
+		}
+		if isAccepted := len(key) == shortestEncryptionKey; (optionsErr == nil) != isAccepted || (openErr == nil) != isAccepted {
+			t.Errorf("a key with %d characters: the program returned %v, and the package %v", len(key), optionsErr, openErr)
 		}
 	}
 }
@@ -281,18 +300,6 @@ func TestWarnings(t *testing.T) {
 	}
 	if found := warnings(testVariables...); len(found) > 0 {
 		t.Errorf("there are warnings without a reason: %q", found)
-	}
-
-	const shortKey = "fifteen letters"
-	short := []string{"OPENDIVDB_PASSWORD", testPassword, "OPENDIVDB_BACKUP_KEY", testBackupKey, "OPENDIVDB_ENCRYPTION_KEY", shortKey}
-	forBackup, err := loaded.forBackup(environment(short...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for command, found := range map[string][]string{"serve": warnings(short...), "backup": forBackup.warnings} {
-		if len(found) != 1 || !strings.Contains(found[0], "encryption key") || strings.Contains(found[0], shortKey) {
-			t.Errorf("a short encryption key leads to these warnings of %s: %q", command, found)
-		}
 	}
 
 	if err := os.Chmod(filepath.Join(folder, "certificate", keyFileName), 0o644); err != nil {

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // Document is an opendivdb.Document on its way between server and client. It is a type of its own, so that the format of the

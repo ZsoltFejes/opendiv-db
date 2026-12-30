@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // Encode writes message as JSON on one line, with a line break at the end. The data of documents stays as it is, byte by

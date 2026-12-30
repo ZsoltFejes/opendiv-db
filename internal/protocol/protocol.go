@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // The paths of the requests. They start with the version of the protocol.
@@ -19,19 +19,22 @@ import (
 // something else. Everything else needs a new version, for example another meaning of a field, a field in an answer that a
 // client must understand, or another way to calculate VersionOf.
 const (
-	PingPath        = "/v1/ping"
-	CollectionsPath = "/v1/collections"
-	DocumentPath    = "/v1/document"
-	QueryPath       = "/v1/query"
-	SubscribePath   = "/v1/subscribe"
+	PingPath               = "/v1/ping"
+	CollectionsPath        = "/v1/collections"
+	DeletedCollectionsPath = "/v1/deleted-collections"
+	CollectionPath         = "/v1/collection"
+	RestorePath            = "/v1/restore"
+	DocumentPath           = "/v1/document"
+	QueryPath              = "/v1/query"
+	SubscribePath          = "/v1/subscribe"
 )
 
 // SubscriptionType is the Content-Type of the answer to SubscribePath, which has one Message on each line and no end. Clients
 // know by it that the answer comes from a server of this project.
 const SubscriptionType = "application/x-ndjson"
 
-// The parameters in the URL of a request, which say what it is about. PingPath and CollectionsPath have none, DocumentPath has
-// both, and the others only the collection.
+// The parameters in the URL of a request, which say what it is about. PingPath, CollectionsPath and
+// DeletedCollectionsPath have none, DocumentPath has both, and the others only the collection.
 const (
 	CollectionParameter = "collection"
 	IDParameter         = "id"

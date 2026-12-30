@@ -35,9 +35,18 @@ type askingBackup struct {
 	connected bool
 	// compares says that it began to compare on this connection, and that its number was known since.
 	compares bool
-	// complete says that it has every document up to the number stored, with which it asked last.
+	// complete says that it has every document up to what is stored, with which it asked last.
 	complete bool
-	stored   uint64
+	stored   progress
+}
+
+// progress says how much of what happens on the main copy a backup has stored: all changes up to a number, and the marks of a revision.
+type progress struct {
+	changes, marks uint64
+}
+
+func (p progress) reaches(wanted progress) bool {
+	return p.changes >= wanted.changes && p.marks >= wanted.marks
 }
 
 func newArrivals() *arrivals {
@@ -99,7 +108,10 @@ func (a *arrivals) ask(backup *askingBackup, request changesRequest, known bool)
 		*backup = askingBackup{connected: true}
 		return
 	}
-	backup.connected, backup.stored = true, request.After
+	backup.connected, backup.stored = true, progress{changes: request.After, marks: request.Marks}
+	if request.Marks == 0 {
+		backup.complete = false // What it does because of the marks can need a comparison.
+	}
 	if request.Wait && (backup.compares || !a.hasUnknown) {
 		backup.complete = true
 	}
@@ -107,10 +119,10 @@ func (a *arrivals) ask(backup *askingBackup, request changesRequest, known bool)
 
 var errServerEnded = errors.New("the server ended")
 
-// wait waits until a connected backup has stored everything up to a number, or until ended is closed because the server ends.
-func (a *arrivals) wait(ctx context.Context, ended <-chan struct{}, number uint64) error {
+// wait waits until a connected backup has stored everything that is wanted, or until ended is closed because the server ends.
+func (a *arrivals) wait(ctx context.Context, ended <-chan struct{}, wanted progress) error {
 	for {
-		unknown, news := a.unknown(number)
+		unknown, news := a.unknown(wanted)
 		if unknown == "" {
 			return nil
 		}
@@ -124,14 +136,14 @@ func (a *arrivals) wait(ctx context.Context, ended <-chan struct{}, number uint6
 	}
 }
 
-// unknown says what is not known yet about the connected backups, or nothing if one of them has certainly stored everything up
-// to a number. news is closed when that can have changed.
-func (a *arrivals) unknown(number uint64) (unknown string, news <-chan struct{}) {
+// unknown says what is not known yet about the connected backups, or nothing if one of them has certainly stored everything
+// that is wanted. news is closed when that can have changed.
+func (a *arrivals) unknown(wanted progress) (unknown string, news <-chan struct{}) {
 	a.mutex.Lock()
 	defer a.mutex.Unlock()
 	connected, complete := false, false
 	for _, backup := range a.backups {
-		if backup.complete && backup.stored >= number {
+		if backup.complete && backup.stored.reaches(wanted) {
 			return "", nil
 		}
 		connected = connected || backup.connected

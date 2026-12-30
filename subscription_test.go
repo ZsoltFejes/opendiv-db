@@ -11,7 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 type subscriber interface {
@@ -345,19 +345,11 @@ func TestSubscriptionToSimilarCollection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, names := range similarNames {
 			database := open(t, opendivdb.Config{})
-			collection := database.Collection(names[0])
-			write(t, collection, "apple", 1)
-			subscription := subscribe(t, collection)
-			expectResult(t, subscription, "apple")
-			write(t, database.Collection(names[1]), "pear", 1)
-			documents, err := collection.Documents()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(documents) == 2 {
-				expectResult(t, subscription, "apple", "pear")
-			}
-			expectNoResult(t, subscription)
+			similar := subscribe(t, database.Collection(names[1]))
+			expectResult(t, similar)
+			write(t, database.Collection(names[0]), "apple", 1)
+			expectNoResult(t, similar)
+			expectResult(t, subscribe(t, database.Collection(names[0])), "apple")
 		}
 	})
 }

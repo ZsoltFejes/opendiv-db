@@ -17,8 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 func TestDocumentRequests(t *testing.T) {
@@ -32,15 +32,16 @@ func TestDocumentRequests(t *testing.T) {
 		}
 		expectProblem(t, "missing document", client.ask(t, http.MethodGet, apple, ""), http.StatusNotFound, opendivdb.ErrNotFound)
 
-		// The numbers, the order of the fields and the bytes that are not UTF-8 stay as they are.
+		// The server stores the same as the package, which keeps the numbers and the order of the fields.
 		value := `{"b":12345678901234567890123, "a":"` + "<&> \u2028 \xff" + `"}`
 		written := client.ask(t, http.MethodPut, apple, value).document(t)
-		stored, err := running.database.Collection("Fruits").Stored("apple")
+		stored, err := running.database.Collection("Fruits").Document("apple")
 		if err != nil || protocol.VersionOf(written) != protocol.VersionOf(stored) {
 			t.Errorf("the answer to writing has %+v, and the file has %+v, %v", written, stored, err)
 		}
-		if !bytes.HasPrefix(stored.Data, []byte(`{"b":12345678901234567890123,"a":"`)) || !bytes.Contains(stored.Data, []byte("\xff")) {
-			t.Errorf("the file has %q", stored.Data)
+		direct := running.write(t, "Fruits", "directly", json.RawMessage(value))
+		if !bytes.HasPrefix(stored.Data, []byte(`{"b":12345678901234567890123,"a":"`)) || !bytes.Equal(stored.Data, direct.Data) {
+			t.Errorf("the file has %q, want %q", stored.Data, direct.Data)
 		}
 		if read := client.ask(t, http.MethodGet, apple, "").document(t); protocol.VersionOf(read) != protocol.VersionOf(stored) {
 			t.Errorf("reading returned %+v, and the file has %+v", read, stored)
@@ -82,9 +83,13 @@ func TestCollectionsRequest(t *testing.T) {
 		}
 		running.write(t, "Größen", "a", 1)
 		running.write(t, "Fruits", "a", 1)
-		want := []string{"Fruits", "Größen"}
-		if err := os.Symlink(filepath.Join(running.folder, "nowhere"), filepath.Join(running.folder, "Lost")); err == nil {
-			want = []string{"Fruits", "Größen", "Lost unavailable"}
+		want := []string{"Fruits", "Größen", "Lost unavailable"}
+		if err := os.Symlink(filepath.Join(running.folder, "nowhere"), filepath.Join(running.folder, "Lost")); err != nil {
+			t.Fatal(err)
+		}
+		// Somebody has to ask for a folder that was created since the database was opened.
+		if _, err := running.database.Collection("Lost").Write("a", 1); !errors.Is(err, opendivdb.ErrUnavailable) {
+			t.Errorf("writing through a link that leads nowhere returned %v", err)
 		}
 		if listed := list(); !slices.Equal(listed, want) {
 			t.Errorf("the list is %q, want %q", listed, want)
@@ -212,6 +217,31 @@ func TestUnclearConditions(t *testing.T) {
 	})
 }
 
+// Whoever sends a condition believes that something is only changed if it is met.
+func TestCollectionsHaveNoConditions(t *testing.T) {
+	eachVersion(t, func(t *testing.T, version string) {
+		running := started(t, nil)
+		running.write(t, "Fruits", "apple", 1)
+		running.write(t, "Herbs", "basil", 1)
+		if err := running.database.DeleteCollection("Herbs"); err != nil {
+			t.Fatal(err)
+		}
+		client := running.client(t, version)
+		for _, headers := range [][]string{{"If-Match", `"x"`}, {"If-None-Match", "*"}} {
+			for name, received := range map[string]answer{
+				"deleting":  client.ask(t, http.MethodDelete, protocol.CollectionPath+"?collection=Fruits", "", headers...),
+				"restoring": client.ask(t, http.MethodPost, protocol.RestorePath+"?collection=Herbs", "", headers...),
+			} {
+				expectProblem(t, fmt.Sprintf("%s with %q", name, headers), received, http.StatusBadRequest, protocol.ErrInvalidMessage)
+			}
+		}
+		running.expectData(t, "Fruits", "apple", "1")
+		if deleted, err := running.database.DeletedCollections(); err != nil || len(deleted) != 1 || deleted[0].Name != "Herbs" {
+			t.Errorf("the deleted collections are %v, %v, want only Herbs", deleted, err)
+		}
+	})
+}
+
 func TestTwoClientsWithTheSameVersion(t *testing.T) {
 	eachVersion(t, func(t *testing.T, version string) {
 		running := started(t, nil)
@@ -255,7 +285,16 @@ func TestNames(t *testing.T) {
 				t.Errorf("collection %q has %q", name, ids)
 			}
 		}
-		for _, name := range []string{"\xff", "a\xffb", "", ".", "..", "a/b", `a\b`, "a\x00b", ".opendivdb", ".opendivdb-identity", strings.Repeat("x", 5000)} {
+		for _, id := range []string{".", "..", "a/b", "/", `a\b`, "a\x00b", ".opendivdb-identity", strings.Repeat("x", 1024)} {
+			saved := client.ask(t, http.MethodPut, documentTarget("Fruits", id), `1`).document(t)
+			if read := client.ask(t, http.MethodGet, documentTarget("Fruits", id), "").document(t); saved.ID != id || read.ID != id {
+				t.Errorf("%.20q was saved as %.20q and read as %.20q", id, saved.ID, read.ID)
+			}
+			running.expectData(t, "Fruits", id, "1")
+			client.ask(t, http.MethodDelete, documentTarget("Fruits", id), "")
+			expectProblem(t, "deleted document", client.ask(t, http.MethodGet, documentTarget("Fruits", id), ""), http.StatusNotFound, opendivdb.ErrNotFound)
+		}
+		for _, name := range []string{"\xff", "a\xffb", "", ".", "..", "a/b", `a\b`, "a\x00b", ".opendivdb-", ".opendivdb-identity", strings.Repeat("x", 1025), strings.Repeat("x", 5000)} {
 			// Some names are reserved only for collections, or only for documents.
 			_, collectionErr := running.database.Collection(name).Documents()
 			_, documentErr := running.database.Collection("Fruits").Document(name)
@@ -372,9 +411,7 @@ func TestErrorsOfTheDatabase(t *testing.T) {
 		running := started(t, nil)
 		client := running.client(t, version)
 		running.write(t, "Fruits", "apple", 1)
-		if err := os.WriteFile(filepath.Join(running.folder, "Fruits", "damaged"), []byte("damaged"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		running.damage(t, "Fruits", "damaged", 1)
 		for name, received := range map[string]answer{
 			"reading":               client.ask(t, http.MethodGet, documentTarget("Fruits", "damaged"), ""),
 			"query":                 client.ask(t, http.MethodPost, queryTarget("Fruits"), "{}"),
@@ -390,12 +427,55 @@ func TestErrorsOfTheDatabase(t *testing.T) {
 			t.Fatal(err)
 		}
 		running := prepare(t, nil)
+		t.Cleanup(func() {
+			if err := replica.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		running.server.database = replica.Database()
 		running.start(t)
 		client := running.client(t, http2)
 		for method, headers := range map[string][]string{http.MethodPut: nil, http.MethodDelete: nil, "PUT ": {"If-None-Match", "*"}, " PUT": {"If-Match", `"x"`}} {
 			received := client.ask(t, strings.TrimSpace(method), documentTarget("Fruits", "apple"), "1", headers...)
 			expectProblem(t, method, received, http.StatusForbidden, opendivdb.ErrReadOnly)
+		}
+	})
+}
+
+// A client would take ErrClosed for its own end. Usually the database is closed after the server, but nobody has to do that.
+func TestClosedDatabase(t *testing.T) {
+	eachVersion(t, func(t *testing.T, version string) {
+		running := started(t, nil)
+		running.write(t, "Fruits", "apple", 1)
+		client := running.client(t, version)
+		fruits := client.subscribe(t, subscribeTarget("Fruits"), "{}")
+		fruits.expect(t, "complete 0:apple=1")
+		if err := running.database.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for name, received := range map[string]answer{
+			"reading":     client.ask(t, http.MethodGet, documentTarget("Fruits", "apple"), ""),
+			"saving":      client.ask(t, http.MethodPut, documentTarget("Fruits", "apple"), "1"),
+			"deleting":    client.ask(t, http.MethodDelete, documentTarget("Fruits", "apple"), ""),
+			"collections": client.ask(t, http.MethodGet, protocol.CollectionsPath, ""),
+			"query":       client.ask(t, http.MethodPost, queryTarget("Fruits"), "{}"),
+			"subscribing": client.ask(t, http.MethodPost, subscribeTarget("Fruits"), "{}"),
+		} {
+			expectProblem(t, name, received, http.StatusServiceUnavailable, opendivdb.ErrUnavailable)
+			if errors.Is(received.problem(t), opendivdb.ErrClosed) {
+				t.Errorf("%s returned ErrClosed", name)
+			}
+		}
+		fruits.expect(t, "unavailable")
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		// The server must not say it again and again.
+		count := 0.0
+		for _, line := range running.logged(t, "could not answer") {
+			count += line["count"].(float64)
+		}
+		if count != 7 {
+			t.Errorf("the log has %v errors, want one for each request", count)
 		}
 	})
 }

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -18,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ZsoltFejes/opendiv-db/v3/client"
+	"github.com/ZsoltFejes/opendiv-db/v4/client"
 )
 
 const (
@@ -49,9 +48,6 @@ var buildProgram = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	file := filepath.Join(programFolder, "opendivdb")
-	if runtime.GOOS == "windows" {
-		file += ".exe"
-	}
 	arguments := []string{"build", "-o", file, "-ldflags", "-X main.version=" + testVersion}
 	if information, found := debug.ReadBuildInfo(); found && slices.Contains(information.Settings, debug.BuildSetting{Key: "-race", Value: "true"}) {
 		arguments = append(arguments, "-race")
@@ -221,13 +217,6 @@ func (p *program) stop() {
 	p.expectEnd(0)
 	if took := time.Since(started); took > longestStop {
 		p.Errorf("the program needed %v to stop, want at most %v", took, longestStop)
-	}
-}
-
-func needSignals(t testing.TB) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("programs cannot send signals on Windows")
 	}
 }
 

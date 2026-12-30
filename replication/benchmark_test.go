@@ -7,14 +7,14 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // Both copies are on the same computer here, so with a backup it also does the work of that.
 func BenchmarkWrite(b *testing.B) {
 	for _, hasBackup := range []bool{false, true} {
 		b.Run(fmt.Sprintf("backup=%t", hasBackup), func(b *testing.B) {
-			database := openDatabase(b, opendivdb.Config{EncryptionKey: "of the main copy"})
+			database := openDatabase(b, opendivdb.Config{EncryptionKey: mainKey})
 			var backup *Backup
 			if hasBackup {
 				backup = followOverPort(b, database)
@@ -36,7 +36,7 @@ func BenchmarkWrite(b *testing.B) {
 
 // BenchmarkArrival measures the time from a write on the main copy until the backup has the document.
 func BenchmarkArrival(b *testing.B) {
-	database := openDatabase(b, opendivdb.Config{EncryptionKey: "of the main copy"})
+	database := openDatabase(b, opendivdb.Config{EncryptionKey: mainKey})
 	backup := followOverPort(b, database)
 	changes := backup.Database().WatchChanges()
 	defer changes.Stop()
@@ -69,10 +69,11 @@ func followOverPort(b *testing.B, database *opendivdb.Database) *Backup {
 			b.Error(err)
 		}
 	})
-	backup, err := OpenBackup(opendivdb.Config{Path: b.TempDir(), EncryptionKey: "of the backup"}, listener.Addr().String(), testKey)
+	backup, err := OpenBackup(opendivdb.Config{Path: b.TempDir(), EncryptionKey: backupKey}, listener.Addr().String(), testKey)
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.Cleanup(func() { _ = backup.Close() })
 	run(b, backup)
 	for backup.Status().UpToDate.IsZero() {
 		time.Sleep(time.Millisecond)

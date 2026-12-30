@@ -2,14 +2,15 @@ package replication
 
 import (
 	"container/list"
+	"slices"
 	"sync"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
-// changeLog numbers changes in their order. It has each document once, with the number of its latest change, and forgets the
-// oldest changes when there are too many. While somebody waits until a backup has reached a number, documents can be in it
-// more than once, see hold. It is safe for concurrent use.
+// changeLog numbers changes in their order. It has each document once, with the number of its latest change, and forgets the oldest changes
+// when there are too many, and all when a collection arrives. While somebody waits until a backup has reached a number, documents can be in
+// it more than once, see hold. It is safe for concurrent use.
 type changeLog struct {
 	limit int
 
@@ -28,7 +29,7 @@ type changeLog struct {
 
 type numberedChange struct {
 	number uint64
-	opendivdb.Change
+	opendivdb.DocumentName
 }
 
 func newChangeLog(limit int) *changeLog {
@@ -40,18 +41,18 @@ func newChangeLog(limit int) *changeLog {
 	}
 }
 
-func (l *changeLog) add(changes []opendivdb.Change) {
-	if len(changes) == 0 {
+func (l *changeLog) add(changed []opendivdb.DocumentName) {
+	if len(changed) == 0 {
 		return
 	}
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	for _, change := range changes {
+	for _, name := range changed {
 		l.last++
-		if place, found := l.places[change.DocumentName]; found && place.Value.(numberedChange).number > l.held {
+		if place, found := l.places[name]; found && place.Value.(numberedChange).number > l.held {
 			l.changes.Remove(place)
 		}
-		l.places[change.DocumentName] = l.changes.PushBack(numberedChange{number: l.last, Change: change})
+		l.places[name] = l.changes.PushBack(numberedChange{number: l.last, DocumentName: name})
 		if l.changes.Len() > l.limit {
 			place := l.changes.Front()
 			oldest := l.changes.Remove(place).(numberedChange)
@@ -61,8 +62,19 @@ func (l *changeLog) add(changes []opendivdb.Change) {
 			l.forgotten = oldest.number
 		}
 	}
+	if slices.ContainsFunc(changed, func(name opendivdb.DocumentName) bool { return name.ID == "" }) {
+		l.forgetAll()
+	}
 	close(l.waiting)
 	l.waiting = make(chan struct{})
+}
+
+// forgetAll makes all numbers so far unknown. It is called with the mutex held after a collection arrived, because the changes do not say
+// what is in it, so every backup has to compare again.
+func (l *changeLog) forgetAll() {
+	l.changes.Init()
+	clear(l.places)
+	l.forgotten = l.last
 }
 
 // hold returns the number of the latest change, and until release is called, no change up to it moves to a later number. So a
@@ -96,8 +108,7 @@ func (l *changeLog) release() {
 }
 
 // after returns the changes after a number, at most limit of them. more reports whether there are others. If changes after this
-// number were forgotten or the number does not exist yet, known is false. Each change says what happened to its document last,
-// also if that has a later number.
+// number were forgotten or the number does not exist yet, known is false.
 func (l *changeLog) after(number uint64, limit int) (changes []numberedChange, more, known bool) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -112,9 +123,7 @@ func (l *changeLog) after(number uint64, limit int) (changes []numberedChange, m
 		if len(changes) == limit {
 			return changes, true, true
 		}
-		change := place.Value.(numberedChange)
-		change.Change = l.places[change.DocumentName].Value.(numberedChange).Change
-		changes = append(changes, change)
+		changes = append(changes, place.Value.(numberedChange))
 	}
 	return changes, false, true
 }

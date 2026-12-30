@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 type fruit struct {
@@ -27,7 +27,8 @@ func TestWriteAndRead(t *testing.T) {
 	for name, config := range configurations {
 		t.Run(name, func(t *testing.T) {
 			config.Path = t.TempDir()
-			fruits := open(t, config).Collection("Fruits")
+			database := open(t, config)
+			fruits := database.Collection("Fruits")
 			want := fruit{Name: "Pêar <&>", Count: 3, Ripe: true, Picked: time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC)}
 			before := time.Now()
 			added, err := fruits.Add(want)
@@ -37,9 +38,10 @@ func TestWriteAndRead(t *testing.T) {
 			if added.ID == "" || added.Collection != "Fruits" || added.UpdatedAt.Before(before.Add(-time.Second)) || added.UpdatedAt.Location() != time.UTC {
 				t.Errorf("Add returned %+v", added)
 			}
-			fromCache := read(t, fruits, added.ID)
-			fromDisk := read(t, open(t, config).Collection("Fruits"), added.ID)
-			for source, document := range map[string]opendivdb.Document{"cache": fromCache, "disk": fromDisk} {
+			documents := map[string]opendivdb.Document{"the open database": read(t, fruits, added.ID)}
+			fruits = openAgain(t, database, config).Collection("Fruits")
+			documents["the next one"] = read(t, fruits, added.ID)
+			for source, document := range documents {
 				if !reflect.DeepEqual(document, added) {
 					t.Errorf("document from %s is %+v, want %+v", source, document, added)
 				}
@@ -64,17 +66,18 @@ func TestFlushedWrites(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			config.Path = t.TempDir()
 			config.FlushWrites = true
-			fruits := open(t, config).Collection("Fruits")
+			database := open(t, config)
 			for _, want := range []string{`"first"`, `"second"`} {
-				write(t, fruits, "apple", json.RawMessage(want))
-				if got := string(read(t, open(t, config).Collection("Fruits"), "apple").Data); got != want {
-					t.Errorf("the file contains %s, want %s", got, want)
+				write(t, database.Collection("Fruits"), "apple", json.RawMessage(want))
+				database = openAgain(t, database, config)
+				if got := string(read(t, database.Collection("Fruits"), "apple").Data); got != want {
+					t.Errorf("the next database has %s, want %s", got, want)
 				}
 			}
-			if err := fruits.Delete("apple"); err != nil {
+			if err := database.Collection("Fruits").Delete("apple"); err != nil {
 				t.Fatalf("Delete: %v", err)
 			}
-			if _, err := open(t, config).Collection("Fruits").Document("apple"); !errors.Is(err, opendivdb.ErrNotFound) {
+			if _, err := openAgain(t, database, config).Collection("Fruits").Document("apple"); !errors.Is(err, opendivdb.ErrNotFound) {
 				t.Errorf("Document after Delete returned %v, want ErrNotFound", err)
 			}
 		})
@@ -82,7 +85,8 @@ func TestFlushedWrites(t *testing.T) {
 }
 
 // A flush can only be seen from outside by the time it takes. Other programs can make everything slower for a while, so the
-// three kinds of writes take turns, and the fastest of each kind is compared.
+// three kinds of writes take turns, and the fastest of each kind is compared. Some flushes take less than half as long as others, but a
+// write without one is about a hundred times as fast.
 func TestFlushedWritesWaitForDrive(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "file")
 	fruits := open(t, opendivdb.Config{FlushWrites: true}).Collection("Fruits")
@@ -114,41 +118,8 @@ func TestFlushedWritesWaitForDrive(t *testing.T) {
 	if fastest[writeAndFlush] < 10*fastest[writeOnly] {
 		t.Skipf("flushing is too fast here to be noticed: %v instead of %v", fastest[writeAndFlush], fastest[writeOnly])
 	}
-	if fastest[flushedWrite] < fastest[writeAndFlush]/2 {
+	if fastest[flushedWrite] < fastest[writeAndFlush]/10 {
 		t.Errorf("a write took %v, but flushing alone takes %v", fastest[flushedWrite], fastest[writeAndFlush])
-	}
-}
-
-func TestStoredFileFormat(t *testing.T) {
-	directory := t.TempDir()
-	write(t, open(t, opendivdb.Config{Path: directory}).Collection("Fruits"), "apple", map[string]int{"Count": 3})
-	content, err := os.ReadFile(filepath.Join(directory, "Fruits", "apple"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fields map[string]any
-	if err := json.Unmarshal(content, &fields); err != nil {
-		t.Fatal(err)
-	}
-	keys := make([]string, 0, len(fields))
-	for key := range fields {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	if want := []string{"Collection", "Data", "ID", "Updated_at"}; !slices.Equal(keys, want) {
-		t.Errorf("stored keys are %v, want %v", keys, want)
-	}
-	if !strings.Contains(string(content), "\n\t\"ID\": \"apple\"") {
-		t.Errorf("stored document is not indented:\n%s", content)
-	}
-}
-
-func TestTimesFromDiskAreInUTC(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	writeFile(t, `{"ID":"apple","Updated_at":"2024-05-01T12:00:00+02:00","Data":1}`, config.Path, "Fruits", "apple")
-	got := read(t, open(t, config).Collection("Fruits"), "apple").UpdatedAt
-	if want := time.Date(2024, 5, 1, 10, 0, 0, 0, time.UTC); got != want {
-		t.Errorf("UpdatedAt is %v, want %v", got, want)
 	}
 }
 
@@ -176,9 +147,10 @@ func TestWriteRejectsValueWithoutJSON(t *testing.T) {
 func TestLargeEncryptedDocument(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
 	want := strings.Repeat("large ", 1<<19)
-	write(t, open(t, config).Collection("Texts"), "large", want)
+	database := open(t, config)
+	write(t, database.Collection("Texts"), "large", want)
 	var got string
-	if err := read(t, open(t, config).Collection("Texts"), "large").DataTo(&got); err != nil {
+	if err := read(t, openAgain(t, database, config).Collection("Texts"), "large").DataTo(&got); err != nil {
 		t.Fatal(err)
 	}
 	if got != want {
@@ -215,58 +187,8 @@ func TestMissingCollection(t *testing.T) {
 	}
 }
 
-func TestInvalidNames(t *testing.T) {
-	database := open(t, opendivdb.Config{})
-	for _, name := range []string{"", ".", "..", "a/b", `a\b`} {
-		_, idErr := database.Collection("Fruits").Write(name, 1)
-		_, collectionErr := database.Collection(name).Write("apple", 1)
-		_, listErr := database.Collection(name).Documents()
-		for operation, err := range map[string]error{"writing the ID": idErr, "writing to the collection": collectionErr, "listing the collection": listErr} {
-			if !errors.Is(err, opendivdb.ErrInvalidName) {
-				t.Errorf("%s %q returned %v, want ErrInvalidName", operation, name, err)
-			}
-		}
-	}
-}
-
-func TestDocumentsSkipsOtherFiles(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	fruits := open(t, config).Collection("Fruits")
-	for _, id := range []string{"pear", "apple", ".hidden", "report.tmp"} {
-		write(t, fruits, id, 1)
-	}
-	apple, err := os.ReadFile(filepath.Join(config.Path, "Fruits", "apple"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, string(apple), config.Path, "Fruits", "apple.tmp")
-	writeFile(t, "half a docu", config.Path, "Fruits", "pear.tmp")
-	writeFile(t, "\x00\x01", config.Path, "Fruits", ".DS_Store")
-	writeFile(t, "1", config.Path, "Fruits", "folder", "file")
-	documents, err := fruits.Documents()
-	if err != nil {
-		t.Fatalf("Documents: %v", err)
-	}
-	if got, want := ids(documents), []string{".hidden", "apple", "pear", "report.tmp"}; !slices.Equal(got, want) {
-		t.Errorf("Documents returned %v, want %v", got, want)
-	}
-}
-
-func TestDocumentsReportsUnreadableDocument(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	fruits := open(t, config).Collection("Fruits")
-	write(t, fruits, "apple", 1)
-	for name, content := range map[string]string{"text": "not JSON", "number": "5", "another object": `{"a":1}`, "no data": `{"ID":"pear"}`, "nothing": ""} {
-		writeFile(t, content, config.Path, "Fruits", "pear")
-		_, err := fruits.Documents()
-		if !errors.Is(err, opendivdb.ErrUnreadable) || !strings.Contains(fmt.Sprint(err), "Fruits/pear") {
-			t.Errorf("Documents with a file containing %s returned %v, want ErrUnreadable for Fruits/pear", name, err)
-		}
-	}
-}
-
-// similarNames are pairs that some disks store in the same file: they differ in letter case or in how Unicode builds the
-// letters. Other disks store two files. The database must agree with the disk in both cases.
+// similarNames are pairs that some disks take for the same name: they differ in letter case or in how Unicode builds the letters. Other disks
+// tell them apart. The database does the same on every disk.
 var similarNames = [][2]string{
 	{"Apple", "apple"},
 	{"k\u00e9k", "ke\u0301k"},
@@ -281,25 +203,19 @@ var similarNames = [][2]string{
 func TestSimilarIDs(t *testing.T) {
 	for _, names := range similarNames {
 		config := opendivdb.Config{Path: t.TempDir()}
-		fruits := open(t, config).Collection("Fruits")
-		write(t, fruits, names[0], "first")
-		write(t, fruits, names[1], "second")
-		compareWithDisk(t, config, fruits, names)
-		if err := fruits.Delete(names[1]); err != nil {
+		database := open(t, config)
+		first := write(t, database.Collection("Fruits"), names[0], "first")
+		second := write(t, database.Collection("Fruits"), names[1], "second")
+		for range 2 {
+			expectDocument(t, database, first)
+			expectDocument(t, database, second)
+			database = openAgain(t, database, config)
+		}
+		if err := database.Collection("Fruits").Delete(names[1]); err != nil {
 			t.Fatal(err)
 		}
-		compareWithDisk(t, config, fruits, names)
-	}
-}
-
-func compareWithDisk(t *testing.T, config opendivdb.Config, collection *opendivdb.Collection, names [2]string) {
-	t.Helper()
-	for _, name := range names {
-		got, gotErr := collection.Document(name)
-		want, wantErr := open(t, config).Collection("Fruits").Document(name)
-		if !reflect.DeepEqual(got, want) || errors.Is(gotErr, opendivdb.ErrNotFound) != errors.Is(wantErr, opendivdb.ErrNotFound) {
-			t.Errorf("%+q is %s (%v), but %s (%v) on disk", name, got.Data, gotErr, want.Data, wantErr)
-		}
+		expectDocument(t, database, first)
+		expectMissing(t, database, "Fruits", names[1])
 	}
 }
 
@@ -307,60 +223,192 @@ func TestSimilarCollections(t *testing.T) {
 	for _, names := range similarNames {
 		config := opendivdb.Config{Path: t.TempDir()}
 		database := open(t, config)
-		write(t, database.Collection(names[0]), "apple", "first")
-		write(t, database.Collection(names[1]), "apple", "second")
-		got := read(t, database.Collection(names[0]), "apple")
-		want := read(t, open(t, config).Collection(names[0]), "apple")
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("%+q is %+v, but %+v on disk", names[0], got, want)
+		first := write(t, database.Collection(names[0]), "apple", "first")
+		for range 2 {
+			_, err := database.Collection(names[1]).Write("apple", "second")
+			var occupied *opendivdb.OccupiedError
+			if !errors.Is(err, opendivdb.ErrInvalidName) || !errors.As(err, &occupied) || occupied.Collection != names[0] {
+				t.Errorf("Write to %+q next to %+q returned %v, want ErrInvalidName", names[1], names[0], err)
+			}
+			expectMissing(t, database, names[1], "apple")
+			expectDocument(t, database, first)
+			database = openAgain(t, database, config)
 		}
 	}
 }
 
-// If both names are one file, it keeps its first name, while the document gets the ID of the last write.
-func TestDocumentsAfterWriteWithSimilarID(t *testing.T) {
-	for _, names := range similarNames {
-		for _, pattern := range []string{"%s", ".%s", "%s.tmp"} {
-			fruits := open(t, opendivdb.Config{}).Collection("Fruits")
-			last := fmt.Sprintf(pattern, names[1])
-			write(t, fruits, fmt.Sprintf(pattern, names[0]), 1)
-			write(t, fruits, last, 1)
-			documents, err := fruits.Documents()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if found := ids(documents); !slices.Contains(found, last) {
-				t.Errorf("Documents returned %+q, want %+q in it", found, last)
+func TestInvalidNames(t *testing.T) {
+	folder := t.TempDir()
+	database := open(t, opendivdb.Config{Path: folder})
+	expectInvalid := func(collection, id string) {
+		t.Helper()
+		selected := database.Collection(collection)
+		_, readErr := selected.Document(id)
+		_, writeErr := selected.Write(id, 1)
+		for operation, err := range map[string]error{"Document": readErr, "Write": writeErr, "Delete": selected.Delete(id)} {
+			if !errors.Is(err, opendivdb.ErrInvalidName) {
+				t.Errorf("%s of %+q/%+.20q returned %v, want ErrInvalidName", operation, collection, id, err)
 			}
 		}
 	}
+	before := contents(t, folder)
+	for _, id := range []string{"", "a\xffb", strings.Repeat("a", 1025)} {
+		expectInvalid("Fruits", id)
+	}
+	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", "a\xffb"} {
+		expectInvalid(name, "apple")
+		if _, err := database.Collection(name).Documents(); !errors.Is(err, opendivdb.ErrInvalidName) {
+			t.Errorf("Documents of %+q returned %v, want ErrInvalidName", name, err)
+		}
+	}
+	expectUnchanged(t, folder, before)
 }
 
-func TestFileOfAnotherDocument(t *testing.T) {
+// An ID is not the name of a file, so it can be any text.
+func TestUnusualIDs(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	database := open(t, config)
+	want := []string{"\x00", " ", ".", "..", "../apple", ".opendivdb", "a/b", `a\b`, "report.tmp", strings.Repeat("\u00e9", 512), "\U0010ffff"}
+	for _, id := range want {
+		write(t, database.Collection("Fruits"), id, id)
+	}
+	slices.Sort(want)
+	for range 2 {
+		documents, err := database.Collection("Fruits").Documents()
+		if got := ids(documents); err != nil || !slices.Equal(got, want) {
+			t.Errorf("Documents returned %+q, %v, want %+q", got, err, want)
+		}
+		for _, id := range want {
+			var got string
+			if err := read(t, database.Collection("Fruits"), id).DataTo(&got); err != nil || got != id {
+				t.Errorf("document %+q has %+q, %v", id, got, err)
+			}
+		}
+		database = openAgain(t, database, config)
+	}
+}
+
+// JSON has no bytes that are not valid UTF-8, but the encoder takes them over from a value that is JSON already.
+func TestInvalidUTF8InValue(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	database := open(t, config)
+	const want = "\"a\ufffd\ufffdb\""
+	written := write(t, database.Collection("Fruits"), "raw", json.RawMessage("\"a\xff\xfeb\""))
+	write(t, database.Collection("Fruits"), "text", "a\xff\xfeb")
+	if string(written.Data) != want {
+		t.Errorf("Write returned %+q, want %+q", written.Data, want)
+	}
+	expectDocument(t, database, written)
+	expectDocument(t, openAgain(t, database, config), written)
+}
+
+func TestDocumentsReportsUnreadableDocument(t *testing.T) {
 	for name, config := range configurations {
 		t.Run(name, func(t *testing.T) {
 			config.Path = t.TempDir()
-			users := open(t, config).Collection("Users")
-			write(t, users, "guest", "guest")
-			guest, err := os.ReadFile(filepath.Join(config.Path, "Users", "guest"))
-			if err != nil {
-				t.Fatal(err)
+			database := open(t, config)
+			fruits := database.Collection("Fruits")
+			write(t, fruits, "apple", 1)
+			write(t, fruits, "pear", 1)
+			damaged(config, "Fruits").Document(t, "pear")
+			for range 2 {
+				_, err := fruits.Documents()
+				if !errors.Is(err, opendivdb.ErrUnreadable) || !strings.Contains(fmt.Sprint(err), "Fruits/pear") {
+					t.Errorf("Documents returned %v, want ErrUnreadable for Fruits/pear", err)
+				}
+				var damage *opendivdb.DamageError
+				if _, err := fruits.Document("pear"); !errors.As(err, &damage) || damage.Collection != "Fruits" || damage.ID != "pear" {
+					t.Errorf("Document returned %v, want a DamageError for Fruits/pear", err)
+				}
+				read(t, fruits, "apple")
+				database = openAgain(t, database, config)
+				fruits = database.Collection("Fruits")
 			}
-			writeFile(t, string(guest), config.Path, "Users", "admin")
-			if document, err := users.Document("admin"); !errors.Is(err, opendivdb.ErrUnreadable) {
-				t.Errorf("Document returned %+v, %v, want ErrUnreadable", document, err)
-			}
-			if documents, err := users.Documents(); !errors.Is(err, opendivdb.ErrUnreadable) {
-				t.Errorf("Documents returned %v, %v, want ErrUnreadable", ids(documents), err)
+			write(t, fruits, "pear", 2)
+			if documents, err := fruits.Documents(); err != nil || len(documents) != 2 {
+				t.Errorf("after writing again, Documents returned %v, %v", ids(documents), err)
 			}
 		})
+	}
+}
+
+// Nobody knows which documents the damaged file had.
+func TestDamagedFile(t *testing.T) {
+	for name, config := range configurations {
+		t.Run(name, func(t *testing.T) {
+			config.Path = t.TempDir()
+			create(t, config)
+			damaged(config, "Fruits").DataFiles(t)
+			database := open(t, config)
+			fruits := database.Collection("Fruits")
+			write(t, fruits, "pear", 1)
+			for range 2 {
+				read(t, fruits, "pear")
+				var damage *opendivdb.DamageError
+				for _, id := range []string{"apple", "never written"} {
+					_, err := fruits.Document(id)
+					if !errors.As(err, &damage) || !errors.Is(err, opendivdb.ErrUnreadable) || errors.Is(err, opendivdb.ErrNotFound) {
+						t.Fatalf("Document(%s) returned %v, want a DamageError", id, err)
+					}
+					if place := opendivdb.PlaceOf(id); damage.Collection != "Fruits" || damage.ID != "" || damage.First > place.Hash || damage.Last < place.Hash {
+						t.Errorf("the damage is %+v, and the document is not in it", damage)
+					}
+				}
+				if documents, err := fruits.Documents(); !errors.Is(err, opendivdb.ErrUnreadable) {
+					t.Errorf("Documents returned %v, %v, want ErrUnreadable", ids(documents), err)
+				}
+				database = openAgain(t, database, config)
+				fruits = database.Collection("Fruits")
+			}
+			// What is deleted or written after the damage is known again.
+			if err := fruits.Delete("never written"); err != nil {
+				t.Errorf("Delete: %v", err)
+			}
+			expectMissing(t, database, "Fruits", "never written")
+			write(t, fruits, "apple", 2)
+			read(t, fruits, "apple")
+		})
+	}
+}
+
+// useMemory lets a database with a MemoryLimit of 1 forget what it knows about the files of all other collections.
+func useMemory(t testing.TB, database *opendivdb.Database) {
+	t.Helper()
+	others := database.Collection("Others")
+	write(t, others, "other", 1)
+	read(t, others, "other")
+}
+
+func TestDeletedDocumentDoesNotComeBack(t *testing.T) {
+	database := open(t, opendivdb.Config{MemoryLimit: 1})
+	fruits := database.Collection("Fruits")
+	for range 500 {
+		write(t, fruits, "apple", 1)
+		useMemory(t, database) // So the readers have to find the apple in the file.
+		var workers sync.WaitGroup
+		for range 4 {
+			workers.Go(func() {
+				if _, err := fruits.Document("apple"); err != nil && !errors.Is(err, opendivdb.ErrNotFound) {
+					t.Errorf("Document: %v", err)
+				}
+			})
+		}
+		workers.Go(func() {
+			if err := fruits.Delete("apple"); err != nil {
+				t.Errorf("Delete: %v", err)
+			}
+		})
+		workers.Wait()
+		if _, err := fruits.Document("apple"); !errors.Is(err, opendivdb.ErrNotFound) {
+			t.Fatalf("Document after Delete returned %v, want ErrNotFound", err)
+		}
 	}
 }
 
 func TestConcurrentUse(t *testing.T) {
 	for name, config := range configurations {
 		t.Run(name, func(t *testing.T) {
-			config.CacheLimit = 3
+			config.MemoryLimit = 1
 			fruits := open(t, config).Collection("Fruits")
 			var workers sync.WaitGroup
 			for worker := range 8 {
@@ -412,7 +460,8 @@ func TestUpdatedAtNeverGoesBackwards(t *testing.T) {
 }
 
 func TestReadersNeverGoBackwards(t *testing.T) {
-	fruits := open(t, opendivdb.Config{CacheLimit: 1}).Collection("Fruits")
+	database := open(t, opendivdb.Config{MemoryLimit: 1})
+	fruits := database.Collection("Fruits")
 	write(t, fruits, "apple", 0)
 	const last = 500
 	var workers sync.WaitGroup
@@ -435,8 +484,7 @@ func TestReadersNeverGoBackwards(t *testing.T) {
 	}
 	for number := range last {
 		write(t, fruits, "apple", number+1)
-		// Pushes the apple out of the cache, so that the next read uses the disk.
-		write(t, fruits, "pear", number)
+		useMemory(t, database) // So the next reader has to find the apple in the file.
 	}
 	workers.Wait()
 }

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // Message tells a subscriber about the result of a query. It is either a problem, or a complete result, or the

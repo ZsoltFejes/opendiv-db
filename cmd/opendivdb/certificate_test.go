@@ -18,9 +18,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/client"
-	"github.com/ZsoltFejes/opendiv-db/v3/server"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/client"
+	"github.com/ZsoltFejes/opendiv-db/v4/server"
 )
 
 func mustCreate(t testing.TB, folder string, names ...string) (tls.Certificate, string) {
@@ -377,6 +377,11 @@ func TestClientAcceptsSelfSignedCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	offered, err := server.New(database, server.Config{Password: testPassword, Certificate: certificate})
 	if err != nil {
 		t.Fatal(err)

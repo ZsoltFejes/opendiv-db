@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -109,4 +111,34 @@ func withoutPath(err error) error {
 		return linkError.Err
 	}
 	return err
+}
+
+// textWithoutPaths returns the text of an error that can come from the disk, and leaves out only the paths. It is for errors that say what
+// went wrong around the reason too.
+func textWithoutPaths(err error) string {
+	paths := pathsIn(err)
+	slices.SortFunc(paths, func(one, other string) int { return cmp.Compare(len(other), len(one)) }) // One can be the start of another.
+	text := err.Error()
+	for _, path := range paths {
+		text = strings.ReplaceAll(text, " "+path, "")
+	}
+	return text
+}
+
+func pathsIn(err error) []string {
+	switch err := err.(type) {
+	case *fs.PathError:
+		return []string{err.Path}
+	case *os.LinkError:
+		return []string{err.Old, err.New}
+	case interface{ Unwrap() error }:
+		return pathsIn(err.Unwrap())
+	case interface{ Unwrap() []error }:
+		var paths []string
+		for _, one := range err.Unwrap() {
+			paths = append(paths, pathsIn(one)...)
+		}
+		return paths
+	}
+	return nil
 }

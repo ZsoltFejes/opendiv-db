@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/client"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/client"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 func (s *system) write(database *client.Database, collection, id string) {
@@ -24,7 +26,6 @@ func (s *system) write(database *client.Database, collection, id string) {
 }
 
 func TestBackup(t *testing.T) {
-	needSignals(t)
 	t.Parallel()
 	main := newSystem(t, mainSettings)
 	serving := main.serve()
@@ -42,7 +43,8 @@ func TestBackup(t *testing.T) {
 	copying.waitFor("nothing can be copied at the moment", "problem=")
 
 	// The main copy comes back at the same address, and with a damaged document.
-	writeFile(t, testContent, main.data(), "Fruits", "damaged")
+	main.writeDirectly("Fruits", "damaged")
+	testdamage.Collection{Folder: filepath.Join(main.data(), "Fruits"), EncryptionKey: testKey}.Document(t, "damaged")
 	content, err := os.ReadFile(main.file)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +53,7 @@ func TestBackup(t *testing.T) {
 	main.serve()
 	copying.waitFor("up to date again")
 	copying.waitFor("some documents could not be copied", "count=1")
-	copying.waitFor("not copied", "collection=Fruits", "id=damaged")
+	copying.waitFor("not copied", "collection=Fruits", "id=damaged", `reason="document is unreadable"`)
 	if connected := copying.lines("connected to the main copy"); len(connected) != 2 {
 		t.Errorf("the backup reported %d connections, want 2", len(connected))
 	}
@@ -78,9 +80,7 @@ func TestBackupWithWrongSettings(t *testing.T) {
 	copying.expectNone(tooShort)
 
 	// This is the folder of a main copy.
-	if _, err := other.open().Collection("Fruits").Write("apple", testContent); err != nil {
-		t.Fatal(err)
-	}
+	other.writeDirectly("Fruits", "apple")
 	copying = other.start("backup")
 	copying.expectEnd(1)
 	copying.waitFor("opendivdb: ", "database.path", "must be empty", opendivdb.ErrNotReplica.Error())
@@ -88,7 +88,6 @@ func TestBackupWithWrongSettings(t *testing.T) {
 
 // When the backup gives up, somebody has to decide something, so the program must not go on.
 func TestBackupGivesUp(t *testing.T) {
-	needSignals(t)
 	t.Parallel()
 	main := newSystem(t, mainSettings)
 	serving := main.serve()
@@ -102,8 +101,43 @@ func TestBackupGivesUp(t *testing.T) {
 	other.file = writeFile(t, mainSettings+fmt.Sprintf("  main: %q\n", another.address("backups can connect")), other.folder, "another.yml")
 	copying = other.start("backup")
 	copying.expectEnd(1)
-	copying.waitFor("level=ERROR", "stopping", "to protect its documents")
-	copying.waitFor("opendivdb: ", "to protect its documents", "opendivdb promote")
+	copying.expectLastLine("level=ERROR", "stopping", "to protect its documents", "opendivdb promote")
+	copying.expectNone("opendivdb: ")
+}
+
+// A backup that was away for too long must not follow the main copy any more, but its owner can still start it as a database.
+func TestOutdatedBackup(t *testing.T) {
+	t.Parallel()
+	main := newSystem(t, mainSettings)
+	serving := main.serve()
+	main.write(main.connect(serving), "Fruits", "apple")
+	other := followed(t, serving)
+	copying := other.start("backup")
+	copying.waitFor("up to date for the first time")
+	copying.stop()
+	file, err := identity.Load(other.data())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := file.State().LastContact
+	if last.IsZero() {
+		t.Error("the backup has not noted the last contact")
+	}
+	if err := file.Change(func(state *identity.State) { state.LastContact = last.AddDate(0, 0, -40) }); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		copying = other.start("backup")
+		copying.expectEnd(1)
+		copying.expectLastLine("level=ERROR", "stopping", opendivdb.ErrOutdated.Error(), "more than 40 days ago", "main copy is healthy", "move the data of the backup away")
+		copying.expectNone(other.data())
+		copying.expectNone("connected to the main copy")
+	}
+	promoting := other.start("promote")
+	promoting.expectEnd(0)
+	promoting.expectNone("outdated")
+	other.expectApple()
 }
 
 func TestPromoteWrongFolder(t *testing.T) {
@@ -121,20 +155,19 @@ func TestPromoteWrongFolder(t *testing.T) {
 	missing := newSystem(t, mainSettings)
 	promote(missing, "not the folder of a backup")
 	ordinary := newSystem(t, mainSettings)
-	if _, err := ordinary.open().Collection("Fruits").Write("apple", testContent); err != nil {
-		t.Fatal(err)
-	}
+	ordinary.writeDirectly("Fruits", "apple")
 	promote(ordinary, "not the folder of a backup")
 	// serve has used it for backups, so it has a file that says that it is a main copy.
-	if _, err := ordinary.open().Source(); err != nil {
-		t.Fatal(err)
-	}
+	ordinary.use(func(database *opendivdb.Database) {
+		if _, err := database.Source(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	promote(ordinary, "not the folder of a backup")
 }
 
 // The identity file belongs to the folder, so its error must not lead to the key of the backup.
 func TestDamagedIdentityFile(t *testing.T) {
-	needSignals(t)
 	t.Parallel()
 	main := newSystem(t, mainSettings)
 	serving := main.serve()
@@ -172,29 +205,8 @@ func allFiles(t testing.TB, folder string) map[string]string {
 	return found
 }
 
-// promote cannot notice a backup that still runs. But the backup notices it before it stores anything else, and ends.
-func TestPromoteWhileBackupRuns(t *testing.T) {
-	needSignals(t)
-	t.Parallel()
-	main := newSystem(t, mainSettings)
-	serving := main.serve()
-	database := main.connect(serving)
-	main.write(database, "Fruits", "apple")
-	other := followed(t, serving)
-	copying := other.start("backup")
-	copying.waitFor("up to date for the first time")
-	other.start("promote").expectEnd(0)
-	main.write(database, "Fruits", "pear")
-	copying.expectEnd(1)
-	copying.waitFor("opendivdb: ", opendivdb.ErrIdentity.Error())
-	if document, err := other.open().Collection("Fruits").Document("pear"); err == nil {
-		t.Errorf("the backup still stored %s", document.ID)
-	}
-}
-
 // A request that is in progress when the main copy stops can still be confirmed, so the backup must be asked only after it.
 func TestLastRequestReachesTheBackup(t *testing.T) {
-	needSignals(t)
 	t.Parallel()
 	main := newSystem(t, mainSettings)
 	serving := main.serve()
@@ -224,71 +236,36 @@ func TestLastRequestReachesTheBackup(t *testing.T) {
 	serving.waitFor("a connected backup has every change")
 	copying.stop()
 	other.start("promote").expectEnd(0)
-	if _, err := other.open().Collection("Fruits").Document("apple"); err != nil {
-		t.Errorf("the last document is not in the backup: %v", err)
-	}
+	other.expectApple()
 }
 
-// Two documents cannot be copied one after the other within a minute. serve then says that the end of the log of the backup names
-// what is missing, so the second one must be there.
+// Documents of two collections cannot be copied one after the other within a minute. serve then says that the end of the log of the backup
+// names what is missing, so the second one must be there.
 func TestEndOfTheLogNamesWhatIsMissing(t *testing.T) {
-	needSignals(t)
 	t.Parallel()
 	main := newSystem(t, mainSettings)
-	folder := caseSensitiveFolder(t)
-	main.file = writeFile(t, strings.Replace(mainSettings, `path: "data"`, fmt.Sprintf("path: %q", folder), 1), main.folder, "opendivdb.yml")
 	serving := main.serve()
 	database := main.connect(serving)
 	other := followed(t, serving)
-	if isCaseSensitive(t, other.folder) {
-		t.Skip("both disks tell letter case apart")
-	}
 	copying := other.start("backup")
 	copying.waitFor("up to date for the first time")
-	main.write(database, "Fruits", "Apple")
-	main.write(database, "Fruits", "apple")
-	copying.waitFor("not copied", "id=apple")
-	if err := database.Collection("Fruits").Delete(t.Context(), "apple"); err != nil {
-		t.Fatal(err)
+	// The backup cannot create the folders of these collections.
+	for _, name := range []string{"Fruits", "Herbs"} {
+		writeFile(t, "", other.data(), name)
 	}
-	main.write(database, "Fruits", "Pear")
-	main.write(database, "Fruits", "pear")
+	main.write(database, "Fruits", "apple")
+	copying.waitFor("not copied", "collection=Fruits", "id=apple", "the place of the collection is taken")
+	main.write(database, "Herbs", "basil")
 	serving.stop()
 	serving.waitFor("a connected backup has every change that could be copied")
 	copying.stop()
-	copying.waitFor("not copied", "id=pear")
-	copying.waitFor("msg=stopping", "not_copied=1")
+	copying.waitFor("not copied", "collection=Herbs", "id=basil", "the place of the collection is taken")
+	copying.waitFor("msg=stopping", "not_copied=2")
 	// Started again, it cannot know this without the main copy, so it must not say that nothing is missing.
 	again := other.start("backup")
 	again.waitFor("nothing can be copied at the moment")
 	again.stop()
 	again.waitFor("msg=stopping", "not_copied=unknown")
-}
-
-// caseSensitiveFolder returns a folder on a disk that tells letter case apart.
-func caseSensitiveFolder(t *testing.T) string {
-	t.Helper()
-	disk := os.Getenv("OPENDIVDB_TEST_DISK")
-	if disk == "" {
-		t.Skip("OPENDIVDB_TEST_DISK is not set")
-	}
-	folder, err := os.MkdirTemp(disk, "opendivdb-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(folder) })
-	if !isCaseSensitive(t, folder) {
-		t.Skip("the disk of OPENDIVDB_TEST_DISK does not tell letter case apart")
-	}
-	return folder
-}
-
-func isCaseSensitive(t *testing.T, folder string) bool {
-	t.Helper()
-	file := writeFile(t, "", folder, "letter-case")
-	defer os.Remove(file)
-	_, err := os.Stat(filepath.Join(folder, "LETTER-CASE"))
-	return err != nil
 }
 
 // possible has the values that a document can have after everything that a writer did. "" means that there is none.
@@ -324,7 +301,6 @@ func (s *system) writeUntilFailure(database *client.Database, writer int, confir
 
 // Every change that a client got confirmed must be in the promoted backup, although clients write until the last moment.
 func TestSwitchOver(t *testing.T) {
-	needSignals(t)
 	t.Parallel()
 	main := newSystem(t, mainSettings)
 	serving := main.serve()

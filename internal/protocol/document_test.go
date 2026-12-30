@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // A struct of the package in a message would send whatever is added to it later, which older servers refuse.

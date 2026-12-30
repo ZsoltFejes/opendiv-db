@@ -13,8 +13,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // queryRoom is how much larger than a document a query can be, because it can have a document to start after.
@@ -37,8 +37,11 @@ func (s *Server) documentRoutes() map[string]map[string]route {
 	inCollection := []string{protocol.CollectionParameter}
 	ofDocument := []string{protocol.CollectionParameter, protocol.IDParameter}
 	return map[string]map[string]route{
-		protocol.PingPath:        {http.MethodGet: {nil, s.ping}},
-		protocol.CollectionsPath: {http.MethodGet: {nil, s.listCollections}},
+		protocol.PingPath:               {http.MethodGet: {nil, s.ping}},
+		protocol.CollectionsPath:        {http.MethodGet: {nil, s.listCollections}},
+		protocol.DeletedCollectionsPath: {http.MethodGet: {nil, s.listDeletedCollections}},
+		protocol.CollectionPath:         {http.MethodDelete: {inCollection, changeCollection(s.database.DeleteCollection)}},
+		protocol.RestorePath:            {http.MethodPost: {inCollection, changeCollection(s.database.RestoreCollection)}},
 		protocol.DocumentPath: {
 			http.MethodGet:    {ofDocument, s.readDocument},
 			http.MethodPut:    {ofDocument, s.saveDocument},
@@ -113,6 +116,32 @@ func (s *Server) listCollections(exchange *exchange, _ names) error {
 		answer.Collections = append(answer.Collections, protocol.CollectionOf(state))
 	}
 	return exchange.send(answer)
+}
+
+func (s *Server) listDeletedCollections(exchange *exchange, _ names) error {
+	deleted, err := s.database.DeletedCollections()
+	if err != nil {
+		return err
+	}
+	var answer protocol.DeletedCollectionsAnswer
+	for _, collection := range deleted {
+		answer.Collections = append(answer.Collections, protocol.DeletedCollection(collection))
+	}
+	return exchange.send(answer)
+}
+
+// changeCollection is for the routes that change a whole collection.
+func changeCollection(change func(name string) error) func(*exchange, names) error {
+	return func(exchange *exchange, names names) error {
+		if hasCondition(exchange.request.Header) { // Whoever sends one believes that it is checked.
+			return fmt.Errorf("%w: a collection cannot be deleted or restored under a condition", protocol.ErrInvalidMessage)
+		}
+		if err := change(names.collection); err != nil {
+			return err
+		}
+		exchange.sendNothing()
+		return nil
+	}
 }
 
 func (s *Server) readDocument(exchange *exchange, names names) error {

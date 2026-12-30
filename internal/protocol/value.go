@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
 // The types of a Value. The package compares each of them in another way.

@@ -2,11 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
-	opendivdb "github.com/ZsoltFejes/opendiv-db/v3"
-	"github.com/ZsoltFejes/opendiv-db/v3/internal/protocol"
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
 )
 
 // subscribe answers with the result of a query, and then with each change of it, until the client leaves or the server stops.
@@ -71,6 +72,10 @@ func (e *exchange) sendResults(next func(ctx context.Context) ([]opendivdb.Docum
 			_, problem := e.problemOf(err)
 			documents = nil
 			_ = answer.sendNext(protocol.Message{Problem: &problem}) // A problem can always be encoded.
+		}
+		if errors.Is(err, opendivdb.ErrClosed) {
+			<-ctx.Done() // Each later call would return the same at once.
+			panic(http.ErrAbortHandler)
 		}
 		previous = documents
 	}
