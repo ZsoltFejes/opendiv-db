@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 )
@@ -72,10 +73,14 @@ type State struct {
 	Runs []Run
 	// Kept are the collections in which a backup has documents that the main copy lost, in alphabetical order.
 	Kept []string
+	// Missing are the collections that the main copy misses although nobody deleted them there, in alphabetical order.
+	Missing []string
+	// LastContact is when a backup last had an answer of its main copy, by its own clock. It can be up to an hour later than this.
+	LastContact time.Time
 }
 
 func (s State) clone() State {
-	s.Runs, s.Kept = slices.Clone(s.Runs), slices.Clone(s.Kept)
+	s.Runs, s.Kept, s.Missing = slices.Clone(s.Runs), slices.Clone(s.Kept), slices.Clone(s.Missing)
 	return s
 }
 

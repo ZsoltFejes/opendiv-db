@@ -10,8 +10,7 @@ import (
 // A collection is not tried again at once after somebody asked for it. That must not make WaitForBackup say that the backup has everything.
 func TestVolumeArrivesJustAfterSomebodyAsked(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 5)
+		both := newCopiedPair(t, 5)
 		write(t, both.database, "Fruits", "news", 1)
 		place, away := both.moveVolume(t, "Fruits", false)
 		both.start(t)

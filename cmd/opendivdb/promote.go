@@ -31,7 +31,7 @@ func promoteCommand(file string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	err = opendivdb.Promote(folder)
+	_, err = opendivdb.Promote(folder)
 	if errors.Is(err, opendivdb.ErrNotReplica) {
 		return fmt.Errorf("the folder in database.path is not the folder of a backup. If it was one, it is an ordinary database already: %w", opendivdb.ErrNotReplica)
 	}

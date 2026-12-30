@@ -218,20 +218,22 @@ func (f *Folder) removeLeftovers(collections []*collection) {
 }
 
 // listCollections adds all collections to the list that are there and that nobody deleted. Somebody can have copied their folders into the
-// database, or the program ended while it created them. It is called with creating held.
+// database, or the program ended while it created them. In a replica, those that cannot be opened are left out, because nobody knows whether
+// they are copies, and with their IDs in the list, their files could be removed later. It is called with creating held.
 func (f *Folder) listCollections() error {
 	var found []*collection
 	f.mutex.RLock()
 	for name, one := range f.collections {
 		latest := one.latest.Load()
-		if latest.deletion == nil && CheckCollection(name) == nil && (latest.shelf != nil || latest.found >= withoutJournal) {
+		isThere := latest.shelf != nil || !f.isReplica && latest.found >= withoutJournal
+		if latest.deletion == nil && CheckCollection(name) == nil && isThere {
 			found = append(found, one)
 		}
 	}
 	f.mutex.RUnlock()
 	listed := make(map[string]register.Entry, len(found))
 	for _, one := range found {
-		listed[one.name] = register.Entry{State: register.Live, ID: one.id()}
+		listed[one.name] = f.liveEntry(one.name, one.id())
 	}
 	return f.changeList(func(entries map[string]register.Entry) { maps.Copy(entries, listed) })
 }
@@ -241,9 +243,9 @@ func (f *Folder) listCollections() error {
 // must not use the Folder. NotifyArrivals must be called before OpenCollections.
 func (f *Folder) NotifyArrivals(arrived func(collection string)) { f.arrived = arrived }
 
-// NotifyChanges lets the Folder call changed with the name of each collection that became usable, was deleted, or can be created again after its
-// files were removed. The call comes when Collection returns the new state already. It must not wait for anybody who uses the Folder.
-// NotifyChanges must be called before OpenCollections.
+// NotifyChanges lets the Folder call changed with the name of each collection that became usable, was deleted, or can be created again
+// after its files were removed. The call comes when Collection returns the new state already. It must not wait for anybody who uses the
+// Folder. NotifyChanges must be called before OpenCollections.
 func (f *Folder) NotifyChanges(changed func(collection string)) { f.changed = changed }
 
 // NotifyUnsettled lets the Folder call unsettled when a change of the list of the collections did not reach both copies. Until SettleList
@@ -299,7 +301,7 @@ func (f *Folder) checkKeyOfDeleted(collections map[string]*collection) error {
 		}
 		id := one.id()
 		if latest.deletion != nil {
-			id = latest.deletion.id
+			id = latest.deletion.entry.ID
 		}
 		err := withoutPanic(func() error { return shelf.CheckKey(f.disk, filepath.Join(f.path, name), id, one.settings(name).Keys) })
 		switch {

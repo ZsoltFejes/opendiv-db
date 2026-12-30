@@ -179,7 +179,7 @@ func TestPositionIsRecordedBeforeStoring(t *testing.T) {
 			opened.Close()
 			t.Skip("this user can write everywhere")
 		}
-		if err := steps.followChanges(t.Context(), false); err == nil {
+		if _, err := steps.followChanges(t.Context(), false); err == nil {
 			t.Error("the position was not recorded, but there was no error")
 		}
 		if contents := contentsOf(t, both.backup.Database()); len(contents) != 1 {
@@ -251,8 +251,7 @@ func TestMoreThanHalfMissing(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%d of %d, folder %t", test.missing, test.count, test.folderToo), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, test.count)
+				both := newCopiedPair(t, test.count)
 				both.lose(t, test.missing, test.folderToo)
 				write(t, both.database, "Herbs", "basil", 1)
 				both.connection.start(t, both.server)
@@ -279,8 +278,7 @@ func TestMoreThanHalfMissing(t *testing.T) {
 
 func TestNewDocumentsDoNotHideTheLoss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		both.lose(t, 20, false)
 		for number := range 100 {
 			write(t, both.database, "Fruits", fmt.Sprint("new ", number), number)
@@ -298,8 +296,7 @@ func TestNewDocumentsDoNotHideTheLoss(t *testing.T) {
 // The same, but the new documents arrive as changes while the backup still reads its own.
 func TestChangesDoNotHideTheLoss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		both.lose(t, 20, false)
 		both.backup.readTime = -1
 		steps := both.steps(t)
@@ -330,8 +327,7 @@ func TestKeptUntilTheOwnerDecides(t *testing.T) {
 	}{{20, false, 21}, {20, true, 21}, {1, true, 1}} {
 		t.Run(fmt.Sprintf("%d lost, folder %t, %d new", test.count, test.folderToo, test.added), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, test.count)
+				both := newCopiedPair(t, test.count)
 				both.lose(t, test.count, test.folderToo)
 				write(t, both.database, "Herbs", "basil", 1)
 				_, stop := both.start(t)
@@ -370,8 +366,7 @@ func TestKeptUntilTheOwnerDecides(t *testing.T) {
 // While a collection cannot be read, nobody knows whether its documents are back.
 func TestKeptWhileNotAvailable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		both.lose(t, 20, false)
 		write(t, both.database, "Herbs", "basil", 1)
 		both.start(t)
@@ -393,8 +388,7 @@ func TestKeptWhileNotAvailable(t *testing.T) {
 // The documents came back, but nobody can read them.
 func TestKeptWhileDamaged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		both.lose(t, 20, false)
 		write(t, both.database, "Herbs", "basil", 1)
 		stop, _ := both.start(t)
@@ -426,8 +420,7 @@ func TestKeptWhileDamaged(t *testing.T) {
 // Nobody knows what was in a damaged part of the backup, so nobody can say that nothing is missing any more.
 func TestKeptWithDamageInBackup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		both.lose(t, 20, false)
 		write(t, both.database, "Herbs", "basil", 1)
 		_, stop := both.start(t)
@@ -474,8 +467,7 @@ func TestLossWithDamageInBackup(t *testing.T) {
 	for _, isRange := range []bool{true, false} {
 		t.Run(fmt.Sprintf("range %t", isRange), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 20)
+				both := newCopiedPair(t, 20)
 				documents, err := both.database.Collection("Fruits").Documents()
 				if err != nil {
 					t.Fatal(err)
@@ -519,8 +511,7 @@ func TestLostBeforeFetching(t *testing.T) {
 	for _, folderToo := range []bool{false, true} {
 		t.Run(fmt.Sprintf("folder %t", folderToo), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 30)
+				both := newCopiedPair(t, 30)
 				for number := range 30 {
 					write(t, both.database, "Fruits", fmt.Sprintf("%03d", number), "changed while the backup was away")
 				}
@@ -550,8 +541,7 @@ func TestLostBeforeFetching(t *testing.T) {
 // Deletions through the library that are still on their way are no loss.
 func TestDeletionsOnTheirWay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		both.server.limits.answerDocuments = 2
 		steps := both.steps(t)
 		steps.until(t, func() bool { return len(steps.comparison.unlisted) > 0 })
@@ -587,8 +577,7 @@ func TestDeletedInMissingCollection(t *testing.T) {
 func TestFolderLostAfterChanges(t *testing.T) {
 	const count = 20
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, count)
+		both := newCopiedPair(t, count)
 		stop, _ := both.start(t)
 		both.expectEqual(t)
 		both.connection.Interrupt()
@@ -600,7 +589,7 @@ func TestFolderLostAfterChanges(t *testing.T) {
 		for range 2 { // At first through the changes, and then through a comparison.
 			time.Sleep(11 * time.Minute)
 			synctest.Wait()
-			both.expectKept(t, count, "no longer in its place")
+			both.expectKept(t, count, "missing on the main copy")
 		}
 		if err := stop(); err != nil {
 			t.Fatal(err)
@@ -645,8 +634,7 @@ func TestChangesInFolderThatCannotBeListed(t *testing.T) {
 // Deletions that arrive as changes are no loss, even if the comparison is still running.
 func TestDeletedDuringComparison(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		steps := both.steps(t)
 		steps.until(t, func() bool { return len(steps.comparison.unlisted) > 0 })
 		for number := range 20 {
@@ -664,8 +652,7 @@ func TestDeletedDuringComparison(t *testing.T) {
 // The folder disappears after the main copy named its collections and before the backup removes something.
 func TestFolderVanishesDuringComparison(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 5)
+		both := newCopiedPair(t, 5)
 		both.lose(t, 1, false)
 		steps := both.steps(t)
 		steps.until(t, func() bool { return len(steps.comparison.unsettled) > 0 })
@@ -696,8 +683,7 @@ func TestMissingDocumentsComeBack(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 20)
+				both := newCopiedPair(t, 20)
 				both.lose(t, 20, true)
 				write(t, both.database, "Fruits", "new", 1)
 				write(t, both.database, "Herbs", "basil", 1)
@@ -738,8 +724,7 @@ func TestDeletedWhileConnected(t *testing.T) {
 // The owner decided for the new main copy, so the backup starts again with an empty folder.
 func TestStartAgainWithEmptyFolder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 5)
+		both := newCopiedPair(t, 5)
 		if err := os.Remove(filepath.Join(both.mainFolder, ".opendivdb-identity")); err != nil {
 			t.Fatal(err)
 		}
@@ -756,12 +741,11 @@ func TestStartAgainWithEmptyFolder(t *testing.T) {
 // After the main copy is lost, the backup takes its place and has a backup itself.
 func TestTakeOver(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 5)
+		both := newCopiedPair(t, 5)
 		if err := both.backup.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := opendivdb.Promote(both.backupFolder); err != nil {
+		if _, err := opendivdb.Promote(both.backupFolder); err != nil {
 			t.Fatal(err)
 		}
 		next := newPairIn(t, both.backupFolder, t.TempDir())

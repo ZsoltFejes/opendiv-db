@@ -71,7 +71,7 @@ func TestNewVolume(t *testing.T) {
 			t.Errorf("Collections returned %v, %v, want none", collections, err)
 		}
 		closeNow(t, replica)
-		if err := opendivdb.Promote(folder); err != nil {
+		if _, err := opendivdb.Promote(folder); err != nil {
 			t.Errorf("Promote: %v", err)
 		}
 		database := open(t, opendivdb.Config{Path: folder, EncryptionKey: testKey})

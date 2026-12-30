@@ -46,13 +46,24 @@ type listed struct {
 	DeletedAt time.Time     `json:",omitzero"`
 	Passed    time.Duration `json:",omitzero"`  // nanoseconds
 	ID        string        `json:",omitempty"` // hexadecimal
+
+	FinalDeletedAt time.Time `json:",omitzero"`
+	// Documents is missing if nobody counted them.
+	Documents *int `json:",omitempty"`
+	IsAbsent  bool `json:",omitempty"`
 }
 
 func encodeEntries(revision uint64, entries map[string]Entry) ([]byte, error) {
 	all := make([]listed, 0, len(entries))
 	for _, name := range slices.Sorted(maps.Keys(entries)) {
 		entry := entries[name]
-		one := listed{Name: name, State: entry.State, DeletedAt: entry.DeletedAt, Passed: entry.Passed}
+		one := listed{
+			Name: name, State: entry.State, DeletedAt: entry.DeletedAt, Passed: entry.Passed,
+			FinalDeletedAt: entry.FinalDeletedAt, IsAbsent: entry.IsAbsent,
+		}
+		if entry.IsCounted {
+			one.Documents = &entry.Documents
+		}
 		if entry.ID != ([16]byte{}) {
 			one.ID = hex.EncodeToString(entry.ID[:])
 		}
@@ -118,7 +129,13 @@ func decode(encoded []byte) (content, error) {
 		if !slices.Contains([]State{Live, Deleted, Removing, Gone}, one.State) {
 			return content{}, fmt.Errorf("%w: collection %q is %q", ErrNewerVersion, one.Name, one.State)
 		}
-		entry := Entry{State: one.State, DeletedAt: one.DeletedAt, Passed: one.Passed}
+		entry := Entry{
+			State: one.State, DeletedAt: one.DeletedAt, Passed: one.Passed,
+			FinalDeletedAt: one.FinalDeletedAt, IsAbsent: one.IsAbsent,
+		}
+		if one.Documents != nil {
+			entry.Documents, entry.IsCounted = *one.Documents, true
+		}
 		id, err := hex.DecodeString(one.ID)
 		if err != nil || len(id) != 0 && len(id) != len(entry.ID) {
 			return content{}, fmt.Errorf("%w: collection %q has the ID %q", ErrNewerVersion, one.Name, one.ID)

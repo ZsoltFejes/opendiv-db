@@ -282,7 +282,7 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	if !f.isOpened() {
 		return opened, nil
 	}
-	listed, current := f.list.Entry(c.name), register.Entry{State: register.Live, ID: opened.ID()}
+	listed, current := f.list.Entry(c.name), f.liveEntry(c.name, opened.ID())
 	if listed == current {
 		return opened, nil
 	}

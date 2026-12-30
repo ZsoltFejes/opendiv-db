@@ -14,6 +14,7 @@ import (
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/client"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
@@ -102,6 +103,41 @@ func TestBackupGivesUp(t *testing.T) {
 	copying.expectEnd(1)
 	copying.expectLastLine("level=ERROR", "stopping", "to protect its documents", "opendivdb promote")
 	copying.expectNone("opendivdb: ")
+}
+
+// A backup that was away for too long must not follow the main copy any more, but its owner can still start it as a database.
+func TestOutdatedBackup(t *testing.T) {
+	t.Parallel()
+	main := newSystem(t, mainSettings)
+	serving := main.serve()
+	main.write(main.connect(serving), "Fruits", "apple")
+	other := followed(t, serving)
+	copying := other.start("backup")
+	copying.waitFor("up to date for the first time")
+	copying.stop()
+	file, err := identity.Load(other.data())
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := file.State().LastContact
+	if last.IsZero() {
+		t.Error("the backup has not noted the last contact")
+	}
+	if err := file.Change(func(state *identity.State) { state.LastContact = last.AddDate(0, 0, -40) }); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		copying = other.start("backup")
+		copying.expectEnd(1)
+		copying.expectLastLine("level=ERROR", "stopping", opendivdb.ErrOutdated.Error(), "more than 40 days ago", "main copy is healthy", "delete the data of the backup")
+		copying.expectNone(other.data())
+		copying.expectNone("connected to the main copy")
+	}
+	promoting := other.start("promote")
+	promoting.expectEnd(0)
+	promoting.expectNone("outdated")
+	other.expectApple()
 }
 
 func TestPromoteWrongFolder(t *testing.T) {
@@ -203,8 +239,8 @@ func TestLastRequestReachesTheBackup(t *testing.T) {
 	other.expectApple()
 }
 
-// Documents of two collections cannot be copied one after the other within a minute. serve then says that the end of the log of the backup names
-// what is missing, so the second one must be there.
+// Documents of two collections cannot be copied one after the other within a minute. serve then says that the end of the log of the backup
+// names what is missing, so the second one must be there.
 func TestEndOfTheLogNamesWhatIsMissing(t *testing.T) {
 	t.Parallel()
 	main := newSystem(t, mainSettings)

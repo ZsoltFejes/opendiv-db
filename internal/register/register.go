@@ -5,6 +5,7 @@
 package register
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -49,21 +50,71 @@ const (
 // Entry is what the list has about a collection.
 type Entry struct {
 	State State
-	// DeletedAt is when somebody deleted the collection, by the clock of that computer. It is only for people. It has no monotonic time.
+	// DeletedAt is when somebody deleted the collection, by the clock of that computer. It also tells deletions apart: a replica removes files
+	// only if the time is the same as that of a final deletion. Whether it is earlier or later decides nothing, because clocks can be wrong. It
+	// has no monotonic time.
 	DeletedAt time.Time
 	// Passed is how much of the time has passed in which the collection can be restored.
 	Passed time.Duration
 	// ID is that of the collection which had this name when the entry was written, so that nobody takes another one for it. It is zero if it
 	// is not known.
 	ID [16]byte
+
+	// FinalDeletedAt is the DeletedAt of the last deletion with this name that became final, because the time for restoring was over and the
+	// removal of the files began. It is zero if there was none. A new collection with the name keeps it, so whoever took over that deletion can
+	// tell that its files are from the earlier collection.
+	FinalDeletedAt time.Time
+
+	// Documents is how many documents a deleted collection had, if IsCounted is true. Otherwise, nobody knows it.
+	Documents int
+	IsCounted bool
+	// IsAbsent is true if the files of the collection were not there when it was deleted.
+	IsAbsent bool
+}
+
+// isSameMark reports whether both say the same about what happened to a collection. A name that is not in the list is like that of a collection
+// in use that nobody ever deleted.
+func (e Entry) isSameMark(other Entry) bool {
+	e.State, other.State = cmp.Or(e.State, Live), cmp.Or(other.State, Live)
+	return e.State == other.State && e.DeletedAt.Equal(other.DeletedAt) && e.FinalDeletedAt.Equal(other.FinalDeletedAt)
+}
+
+// version is the list at one moment. It is never changed.
+type version struct {
+	entries map[string]Entry
+	// marks is the number of the latest change of what happened to a collection, and changed is closed with the next one.
+	marks   uint64
+	changed chan struct{}
+	// revisions has the number of the latest such change of each name. Those without any since the list was loaded are left out.
+	revisions map[string]uint64
+}
+
+// firstRevision is the revision of everything that was in the list when it was loaded, and of names that are not in it. It is not 0, so that 0
+// can stand for having seen nothing.
+const firstRevision = 1
+
+// next returns the version with other entries.
+func (v *version) next(entries map[string]Entry) *version {
+	revisions := maps.Clone(v.revisions)
+	for _, names := range []map[string]Entry{v.entries, entries} {
+		for name := range names {
+			if !v.entries[name].isSameMark(entries[name]) {
+				revisions[name] = v.marks + 1
+			}
+		}
+	}
+	if maps.Equal(revisions, v.revisions) {
+		return &version{entries: entries, marks: v.marks, changed: v.changed, revisions: v.revisions}
+	}
+	return &version{entries: entries, marks: v.marks + 1, changed: make(chan struct{}), revisions: revisions}
 }
 
 // Register is the list of one database. It is safe for concurrent use. Reading never waits for the drive.
 type Register struct {
 	disk   disk.Disk
 	folder string
-	// entries is never changed, only replaced as a whole with mutex held.
-	entries atomic.Pointer[map[string]Entry]
+	// current is replaced only with mutex held.
+	current atomic.Pointer[version]
 
 	// mutex is held while the list changes.
 	mutex sync.Mutex
@@ -78,11 +129,35 @@ type Register struct {
 // error if that fails. It returns ErrUnreadable or ErrNewerVersion if it cannot use the list, and changes nothing then.
 func Load(d disk.Disk, folder string) (*Register, error) {
 	r := &Register{disk: d, folder: folder}
-	var contents [2]content
-	latest, isThere := -1, false
+	contents, latest, isThere, err := r.read()
+	if err != nil {
+		return nil, err
+	}
+	r.revision = contents[latest].revision
+	r.current.Store(&version{
+		entries: contents[latest].entries, marks: firstRevision, changed: make(chan struct{}), revisions: make(map[string]uint64),
+	})
+	if isThere && contents[0].revision != contents[1].revision {
+		r.repair(1 - latest)
+	}
+	return r, nil
+}
+
+// Read returns the list in a folder and never changes anything. Its errors are those of Load.
+func Read(d disk.Disk, folder string) (map[string]Entry, error) {
+	contents, latest, _, err := (&Register{disk: d, folder: folder}).read()
+	if err != nil {
+		return nil, err
+	}
+	return contents[latest].entries, nil
+}
+
+// read returns both copies and which of them counts. If there is none, isThere is false, and an empty one counts.
+func (r *Register) read() (contents [2]content, latest int, isThere bool, err error) {
+	latest = -1
 	for number := range contents {
 		var err error
-		contents[number], err = readCopy(d, r.path(number))
+		contents[number], err = readCopy(r.disk, r.path(number))
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			continue
@@ -91,7 +166,7 @@ func Load(d disk.Disk, folder string) (*Register, error) {
 			continue
 		case err != nil:
 			// It can be the later one, so the other must not count.
-			return nil, fmt.Errorf("reading the list of the collections: %w", err)
+			return contents, 0, false, fmt.Errorf("reading the list of the collections: %w", err)
 		}
 		isThere = true
 		if latest < 0 || contents[number].revision > contents[latest].revision {
@@ -100,21 +175,16 @@ func Load(d disk.Disk, folder string) (*Register, error) {
 	}
 	switch {
 	case latest >= 0:
-		r.revision = contents[latest].revision
 	case isThere:
-		return nil, fmt.Errorf("%w: neither %s nor %s in %s can be read. This loses no document: remove both files. "+
+		return contents, 0, false, fmt.Errorf("%w: neither %s nor %s in %s can be read. This loses no document: remove both files. "+
 			"Then every collection whose folder is there is in use again, also those that were deleted, and nobody notices those that are missing. "+
 			"An earlier copy of the files can call a collection deleted that is in use now, and its files would be removed when the time is over. "+
 			"So if you put one back, check DeletedCollections at once",
-			ErrUnreadable, FileNames[0], FileNames[1], folder)
+			ErrUnreadable, FileNames[0], FileNames[1], r.folder)
 	default:
 		contents[0].entries, latest = map[string]Entry{}, 0
 	}
-	r.entries.Store(&contents[latest].entries)
-	if isThere && contents[0].revision != contents[1].revision {
-		r.repair(1 - latest)
-	}
-	return r, nil
+	return contents, latest, isThere, nil
 }
 
 // Remove removes the list in a folder that nobody has loaded. It is no error if there is none.
@@ -134,7 +204,7 @@ func (r *Register) path(number int) string { return filepath.Join(r.folder, File
 
 // repair writes one copy again. The other one has everything, so it is no problem if that fails.
 func (r *Register) repair(number int) {
-	encoded, err := encodeEntries(r.revision, *r.entries.Load())
+	encoded, err := encodeEntries(r.revision, r.current.Load().entries)
 	if err == nil {
 		err = r.writeNew(number, encoded)
 	}
@@ -148,10 +218,31 @@ func (r *Register) repair(number int) {
 }
 
 // Entry returns what the list has about a collection. It is empty if there is nothing.
-func (r *Register) Entry(name string) Entry { return (*r.entries.Load())[name] }
+func (r *Register) Entry(name string) Entry { return r.current.Load().entries[name] }
 
 // Entries returns a copy of the whole list.
-func (r *Register) Entries() map[string]Entry { return maps.Clone(*r.entries.Load()) }
+func (r *Register) Entries() map[string]Entry { return maps.Clone(r.current.Load().entries) }
+
+// Marks returns a copy of the whole list with the revision that it had at that moment, see Revision.
+func (r *Register) Marks() (entries map[string]Entry, revision uint64) {
+	current := r.current.Load()
+	return maps.Clone(current.entries), current.marks
+}
+
+// Mark returns what the list has about a collection, and the revision of the latest change of what happened to it. For a name that is not
+// in the list, that is the first revision, unless it was there before.
+func (r *Register) Mark(name string) (entry Entry, revision uint64) {
+	current := r.current.Load()
+	return current.entries[name], cmp.Or(current.revisions[name], firstRevision)
+}
+
+// Revision returns the number of the latest change of what happened to a collection: that it was deleted, restored or removed. Changes of
+// anything else do not count, and neither do new names. The number begins with 1 each time the list is loaded. changed is closed with the next
+// change that counts.
+func (r *Register) Revision() (revision uint64, changed <-chan struct{}) {
+	current := r.current.Load()
+	return current.marks, current.changed
+}
 
 // Change replaces the list by what change makes of its entries. It is on the drive when Change returns nil, and only then others see it.
 //
@@ -165,7 +256,7 @@ func (r *Register) Change(change func(entries map[string]Entry)) error {
 	}
 	changed := r.Entries()
 	change(changed)
-	before := *r.entries.Load()
+	before := r.current.Load().entries
 	if r.unsettled == nil && maps.Equal(changed, before) {
 		return nil
 	}
@@ -193,7 +284,7 @@ func (r *Register) Settle() error {
 	case r.isClosed:
 		return ErrClosed
 	}
-	err := r.write(*r.entries.Load())
+	err := r.write(r.current.Load().entries)
 	if err == nil {
 		err = r.unsettled // The second copy can still be missing.
 	}
@@ -222,7 +313,12 @@ func (r *Register) write(entries map[string]Entry) error {
 		return fmt.Errorf("writing the list of the collections: %w", err)
 	}
 	// From here on, the change counts. The second copy is only needed if the first one gets damaged.
-	r.entries.Store(&entries)
+	before := r.current.Load()
+	after := before.next(entries)
+	r.current.Store(after)
+	if after.marks != before.marks {
+		close(before.changed)
+	}
 	if r.unsettled = r.putInPlace(1); r.unsettled != nil {
 		r.removeNew()
 	}
@@ -273,5 +369,5 @@ func (r *Register) Close() error {
 	if r.unsettled == nil {
 		return nil
 	}
-	return r.write(*r.entries.Load())
+	return r.write(r.current.Load().entries)
 }

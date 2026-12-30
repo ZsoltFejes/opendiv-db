@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math/rand/v2"
 	"net"
@@ -46,6 +47,17 @@ type copies struct {
 	latest map[string]string
 	// copied has the documents that the backup had in this version at some time, unless they were deleted since or the test took them away.
 	copied map[string]bool
+	// deleted are the collections that the main copy deleted. What the backup had of them must still be there after a restoration.
+	deleted map[string]bool
+	// deletions has every deletion of the main copy by its time. The backup can hear late that a collection was restored.
+	deletions map[deletionTime]bool
+	// missed are the collections that were removed for ever without the backup having heard of the deletion. It must keep what it has.
+	missed map[string]bool
+}
+
+type deletionTime struct {
+	collection string
+	at         time.Time
 }
 
 func (c copies) written(name, value string) { c.latest[name] = value }
@@ -68,11 +80,63 @@ func (c copies) forAll(collection string, do func(name string)) {
 	}
 }
 
-// check expects everything in the backup that it had before.
-func (c copies) check(t testing.TB, when string, backup *Backup) {
+// noteRemovals looks which of the deleted collections the main copy has begun to remove, because only then the backup may do that too. If the
+// list of the main copy was lost, a deleted collection can be in use again.
+func (c copies) noteRemovals(t testing.TB, database *opendivdb.Database) {
 	t.Helper()
-	contents := contentsOf(t, backup.Database())
+	deleted := deletedIn(t, database)
+	collections, err := database.Collections()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for collection := range c.deleted {
+		if _, isDeleted := deleted[collection]; isDeleted {
+			continue
+		}
+		delete(c.deleted, collection)
+		if slices.ContainsFunc(collections, func(state opendivdb.CollectionState) bool { return state.Name == collection }) {
+			delete(c.missed, collection)
+			continue
+		}
+		c.forAll(collection, func(name string) {
+			delete(c.latest, name)
+			if !c.missed[collection] {
+				c.forget(name)
+			}
+		})
+	}
+}
+
+// noteMissed is called when the backup hears nothing until the time for restoring is over.
+func (c copies) noteMissed(t testing.TB, database *opendivdb.Database, backup *Backup) {
+	t.Helper()
+	known := deletedIn(t, backup.Database())
+	for collection, deletion := range deletedIn(t, database) {
+		if own, isKnown := known[collection]; !isKnown || !own.DeletedAt.Equal(deletion.DeletedAt) {
+			c.missed[collection] = true
+		}
+	}
+}
+
+// noteNewCollection is called before a write. If it creates another collection with the name, a comparison decides about the earlier documents,
+// and removes them if they are few.
+func (c copies) noteNewCollection(collection string) {
+	if c.missed[collection] && !c.deleted[collection] {
+		c.forAll(collection, c.forget)
+		delete(c.missed, collection)
+	}
+}
+
+// check expects everything in the backup that it had before.
+func (c copies) check(t testing.TB, when string, database *opendivdb.Database, backup *Backup) {
+	t.Helper()
+	c.noteRemovals(t, database)
+	contents, deleted := contentsOf(t, backup.Database()), deletedIn(t, backup.Database())
 	for name := range c.copied {
+		collection, _, _ := strings.Cut(name, "/")
+		if deletion, isDeleted := deleted[collection]; isDeleted && c.deletions[deletionTime{collection, deletion.DeletedAt}] && !deletion.IsMissing {
+			continue
+		}
 		if content, found := contents[name]; !found || content == "unreadable" {
 			t.Errorf("%s, the backup does not have %s any more, although nobody deleted it", when, name)
 			c.lost(name) // Once is enough.
@@ -103,7 +167,8 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	hidden := "" // the collection whose folder cannot be read at the moment
 	show := func() {
 		if hidden != "" {
-			if err := os.Chmod(folderOf(hidden), 0o755); err != nil {
+			// Hiding does not keep root from removing the files, so a deleted collection can be gone by now.
+			if err := os.Chmod(folderOf(hidden), 0o755); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				t.Fatal(err)
 			}
 			hidden = ""
@@ -114,20 +179,31 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	away, arrive := "", func() {}
 	// isInPlace says whether the test can change the collection.
 	isInPlace := func(collection string) bool { return collection != hidden && collection != away }
-	expected := copies{latest: make(map[string]string), copied: make(map[string]bool)}
+	expected := copies{
+		latest: make(map[string]string), copied: make(map[string]bool), deleted: make(map[string]bool), deletions: make(map[deletionTime]bool),
+		missed: make(map[string]bool),
+	}
 	// change writes, or deletes if there is no value. A collection refuses that until it is opened again if its folder was hidden before the
 	// last write was flushed. Nobody knows then whether the change counts later.
 	change := func(collection, id, value string) {
+		expected.noteRemovals(t, both.database) // This can create another collection with the name.
 		var err error
 		if value == "" {
-			expected.forget(collection + "/" + id)
 			err = both.database.Collection(collection).Delete(id)
 		} else {
-			expected.written(collection+"/"+id, strconv.Quote(value))
 			_, err = both.database.Collection(collection).Write(id, value)
 		}
-		if err != nil && !errors.Is(err, opendivdb.ErrUnavailable) {
+		switch {
+		case errors.Is(err, opendivdb.ErrCollectionDeleted):
+			return // It changed nothing.
+		case err != nil && !errors.Is(err, opendivdb.ErrUnavailable):
 			t.Fatal(err)
+		}
+		if value == "" {
+			expected.forget(collection + "/" + id)
+		} else {
+			expected.noteNewCollection(collection)
+			expected.written(collection+"/"+id, strconv.Quote(value))
 		}
 	}
 	// reopenMain closes the main copy, sometimes under its server, and calls whileClosed before it opens it again.
@@ -165,7 +241,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 
 	for step := range 100 {
 		collection, id := collections[random.IntN(3)], []string{"document ", "Document "}[random.IntN(5)/4]+fmt.Sprint(random.IntN(9))
-		switch action := random.IntN(27); {
+		switch action := random.IntN(32); {
 		case action < 9:
 			if isInPlace(collection) {
 				change(collection, id, fmt.Sprint("step ", step))
@@ -243,7 +319,8 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 						t.Fatal(err)
 					}
 				}
-				// Often, the volume arrives while the backup compares. The main copy looks for it once a second, so each step takes longer here.
+				// Often, the volume arrives while the backup compares. The main copy looks for it once a second, so each step takes longer
+				// here.
 				if random.IntN(3) > 0 {
 					both.connection.ChangeConnections(slowly(300 + random.IntN(300)))
 					both.connection.Interrupt()
@@ -255,12 +332,50 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 					away = ""
 				}
 			}
+		case action < 29:
+			if random.IntN(2) == 0 && isInPlace(collection) {
+				change(collection, id, fmt.Sprint("before deletion ", step))
+			}
+			// It can also be missing or hidden. Then its files cannot always be closed, but it is deleted nevertheless.
+			err := both.database.DeleteCollection(collection)
+			if err != nil && !errors.Is(err, opendivdb.ErrCollectionDeleted) && !errors.Is(err, opendivdb.ErrNotFound) {
+				t.Fatal(err)
+			}
+			if deletion, isDeleted := deletedIn(t, both.database)[collection]; isDeleted {
+				expected.deleted[collection] = true
+				expected.deletions[deletionTime{collection, deletion.DeletedAt}] = true
+			}
+		case action < 31:
+			for deleted := range deletedIn(t, both.database) {
+				collection = deleted
+			}
+			if err := both.database.RestoreCollection(collection); err != nil && !errors.Is(err, opendivdb.ErrNotFound) {
+				t.Fatal(err)
+			}
+			if random.IntN(2) == 0 && isInPlace(collection) {
+				change(collection, id, fmt.Sprint("after restoration ", step))
+			}
+		case action < 32 && random.IntN(2) == 0:
+			isAlone := random.IntN(4) > 0 // A day with a backup takes long, because it compares every few minutes.
+			if isAlone {
+				if err := stopServer(); err != nil {
+					t.Fatal(err)
+				}
+				expected.noteMissed(t, both.database, both.backup)
+			}
+			time.Sleep(gracePeriod + time.Minute) // The end for everything that is deleted.
+			if isAlone {
+				stopServer = both.connection.start(t, both.server)
+			}
+			if isInPlace(collection) {
+				change(collection, id, fmt.Sprint("maybe in a new collection ", step))
+			}
 		default:
 			time.Sleep(time.Duration(random.IntN(20*60)) * time.Second)
 		}
 		if random.IntN(3) == 0 {
 			synctest.Wait()
-			expected.check(t, fmt.Sprint("after step ", step), both.backup)
+			expected.check(t, fmt.Sprint("after step ", step), both.database, both.backup)
 		}
 	}
 
@@ -273,10 +388,14 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	reopenMain(func() {})
 	time.Sleep(25 * time.Minute)
 	synctest.Wait()
-	expected.check(t, "before the main copy is repaired", both.backup)
-	damaged, unopened := damagedCollections(t, both.database)
-	for _, collection := range append(damaged, unopened...) {
-		repairCollection(t, both, collection, reopenMain)
+	expected.check(t, "before the main copy is repaired", both.database, both.backup)
+	// A repair makes the main copy forget its list, and then a deleted collection is in use again, also a damaged one.
+	for {
+		damaged, unopened := damagedCollections(t, both.database)
+		if len(damaged)+len(unopened) == 0 {
+			break
+		}
+		repairCollection(t, both, append(damaged, unopened...)[0], reopenMain)
 	}
 	if _, unopened := damagedCollections(t, both.backup.Database()); len(unopened) > 0 {
 		reopenBackup(func() {
@@ -302,7 +421,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 			t.Errorf("the backup still has %s", name)
 		}
 	}
-	damaged, _ = damagedCollections(t, both.backup.Database())
+	damaged, _ := damagedCollections(t, both.backup.Database())
 	for _, collection := range damaged {
 		if !slices.Contains(kept, collection) {
 			t.Errorf("the backup did not repair %s", collection)
@@ -315,8 +434,13 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 	})
 	synctest.Wait()
 	both.expectEqual(t)
-	if kept := both.backup.replica.Kept(); len(kept) != 0 {
-		t.Errorf("%q are still kept", kept)
+	both.expectSameMarks(t)
+	deleted := deletedIn(t, both.database)
+	for _, collection := range both.backup.replica.Kept() {
+		// The record about a deleted collection ends only with its files, because the collection can be restored until then.
+		if _, isDeleted := deleted[collection]; !isDeleted {
+			t.Errorf("%s is still kept", collection)
+		}
 	}
 }
 

@@ -42,7 +42,7 @@ func openReplicaAgain(t testing.TB, replica *opendivdb.Replica, config opendivdb
 func promote(t testing.TB, replica *opendivdb.Replica, folder string) {
 	t.Helper()
 	closeNow(t, replica)
-	if err := opendivdb.Promote(folder); err != nil {
+	if _, err := opendivdb.Promote(folder); err != nil {
 		t.Fatalf("Promote: %v", err)
 	}
 }
@@ -231,7 +231,7 @@ func TestPromote(t *testing.T) {
 	}
 	ordinary := t.TempDir()
 	for name, folder := range map[string]string{"a main copy": config.Path, "an ordinary folder": ordinary, "nothing": filepath.Join(ordinary, "nothing")} {
-		if err := opendivdb.Promote(folder); !errors.Is(err, opendivdb.ErrNotReplica) {
+		if _, err := opendivdb.Promote(folder); !errors.Is(err, opendivdb.ErrNotReplica) {
 			t.Errorf("Promote of %s returned %v, want ErrNotReplica", name, err)
 		}
 	}
@@ -245,7 +245,7 @@ func TestPromoteLocksFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := contents(t, config.Path)
-	if err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrInUse) {
+	if _, err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrInUse) {
 		t.Errorf("Promote of an open replica returned %v, want ErrInUse", err)
 	}
 	expectUnchanged(t, config.Path, before)
@@ -264,7 +264,7 @@ func TestDamagedIdentityFile(t *testing.T) {
 	if _, err := opendivdb.OpenReplica(config); !errors.Is(err, opendivdb.ErrIdentity) {
 		t.Errorf("OpenReplica returned %v, want ErrIdentity", err)
 	}
-	if err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrIdentity) {
+	if _, err := opendivdb.Promote(config.Path); !errors.Is(err, opendivdb.ErrIdentity) {
 		t.Errorf("Promote returned %v, want ErrIdentity", err)
 	}
 }
@@ -302,7 +302,7 @@ func TestPromotedCopiesHaveDifferentIDs(t *testing.T) {
 	}
 	var sources []string
 	for _, folder := range []string{first, second} {
-		if err := opendivdb.Promote(folder); err != nil {
+		if _, err := opendivdb.Promote(folder); err != nil {
 			t.Fatalf("Promote: %v", err)
 		}
 		sources = append(sources, openSource(t, open(t, opendivdb.Config{Path: folder})).ID())

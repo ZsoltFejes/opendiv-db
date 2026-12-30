@@ -5,15 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -23,8 +26,10 @@ type Replica struct {
 	database *Database
 	identity *identity.File
 
-	// mutex is held while the list of kept collections changes.
+	// mutex is held while the lists of kept and missing collections change, and guards the fields below.
 	mutex sync.Mutex
+	// lastContact is when the main copy answered last, and savedContact is what the identity file has.
+	lastContact, savedContact time.Time
 }
 
 // OpenReplica returns the replica described by config. The folder must be one that OpenReplica created before, or have
@@ -51,7 +56,8 @@ func openReplica(d disk.Disk, config Config) (*Replica, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening replica: %w", errors.Join(err, database.close()))
 	}
-	return &Replica{database: database, identity: file}, nil
+	contact := file.State().LastContact
+	return &Replica{database: database, identity: file, lastContact: contact, savedContact: contact}, nil
 }
 
 // mayBeReplica returns an error if a folder is not a replica and must not become one.
@@ -96,7 +102,7 @@ func (r *Replica) Database() *Database {
 	return r.database
 }
 
-// Close does the same as Database.Close. Position and Kept still return what they did before.
+// Close does the same as Database.Close. Position, Kept and MissingOnMain still return what they did before.
 func (r *Replica) Close() error {
 	return r.database.close()
 }
@@ -161,6 +167,33 @@ func (r *Replica) Release(collection string) error {
 		return nil
 	}
 	return r.setKept(slices.Delete(kept, place, place+1))
+}
+
+// NoteMissing records whether the main copy misses a collection although nobody deleted it there, so that Promote can tell.
+func (r *Replica) NoteMissing(collection string, isMissing bool) error {
+	end, err := r.database.repository.beginInPlace()
+	if err != nil {
+		return err
+	}
+	defer end()
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	missing := r.MissingOnMain()
+	place, found := slices.BinarySearch(missing, collection)
+	switch {
+	case found == isMissing:
+		return nil
+	case isMissing:
+		missing = slices.Insert(missing, place, collection)
+	default:
+		missing = slices.Delete(missing, place, place+1)
+	}
+	return identityError(r.identity.Change(func(state *identity.State) { state.Missing = missing }))
+}
+
+// MissingOnMain returns the collections that NoteMissing recorded, in alphabetical order.
+func (r *Replica) MissingOnMain() []string {
+	return r.identity.State().Missing
 }
 
 // Kept returns the collections that Keep recorded, in alphabetical order.
@@ -259,18 +292,74 @@ func (r *Replica) Settle(damage *DamageError) error {
 }
 
 // Promote turns the folder of a replica into an ordinary database, which programs can open with Open and write to. It returns ErrInUse if the
-// replica is open, and ErrNotReplica for every other folder.
-func Promote(path string) error {
-	if err := promote(path); err != nil {
-		return fmt.Errorf("promoting replica: %w", err)
+// replica is open, and ErrNotReplica for every other folder. How old the replica is does not matter.
+//
+// If something goes wrong after the folder has become an ordinary database, Promote returns the Promotion together with the error. With
+// every other error, the Promotion is empty, and nothing was changed.
+func Promote(path string) (Promotion, error) {
+	promotion, err := promote(path)
+	if err != nil {
+		return promotion, fmt.Errorf("promoting replica: %w", err)
 	}
-	return nil
+	return promotion, nil
 }
 
-func promote(path string) error {
-	path, err := filepath.Abs(path)
+// Promotion is what somebody must know who goes on with a replica instead of its main copy. The lists are in alphabetical order.
+type Promotion struct {
+	// Deleted are the collections that were deleted on the main copy, and that RestoreCollection can bring back.
+	Deleted []PromotedDeletion
+	// Missing are the collections that the main copy missed although nobody had deleted them. The database has what was copied before.
+	Missing []string
+	// Kept are the collections with documents that the main copy did not have any more, although the replica never heard that somebody deleted
+	// them. The database has them.
+	Kept []string
+	// Blocked are the deleted collections whose time was over and whose files could not be removed, for example because the volume was away.
+	// Nobody can restore them or use the name. The database goes on trying when it is open, and Collection.Check says what is in the way.
+	Blocked []string
+}
+
+// PromotedDeletion is a deleted collection in a Promotion.
+type PromotedDeletion struct {
+	Name string
+	// DeletedAt is when it was deleted, by the clock of the main copy.
+	DeletedAt time.Time
+	// Passed is how much of the time has passed in which it can be restored, as far as the replica has heard. The rest depends on the setting
+	// Config.KeepDeleted with which the database is opened, and counts while that is open.
+	Passed time.Duration
+	// Documents is how many documents the replica had when it heard of the deletion, or -1 if nobody knows it. If the replica was behind,
+	// the main copy had more: what was written shortly before the deletion may never have been copied.
+	Documents int
+	// IsMissing is true if the replica did not have the collection. After RestoreCollection, it is missing.
+	IsMissing bool
+}
+
+// newPromotion describes a replica by its two lists.
+func newPromotion(entries map[string]register.Entry, state identity.State) (promotion Promotion) {
+	for _, name := range slices.Sorted(maps.Keys(entries)) {
+		entry := entries[name]
+		switch entry.State {
+		case register.Removing:
+			promotion.Blocked = append(promotion.Blocked, name)
+		case register.Deleted:
+			promotion.Deleted = append(promotion.Deleted, PromotedDeletion{
+				Name: name, DeletedAt: entry.DeletedAt, Passed: entry.Passed,
+				Documents: documentsOf(entry.Documents, entry.IsCounted), IsMissing: entry.IsAbsent,
+			})
+		}
+	}
+	// What somebody deleted on purpose needs no attention any more.
+	isDeleted := func(name string) bool {
+		return !slices.Contains([]register.State{"", register.Live}, entries[name].State)
+	}
+	promotion.Missing = slices.DeleteFunc(state.Missing, isDeleted)
+	promotion.Kept = slices.DeleteFunc(state.Kept, isDeleted)
+	return promotion
+}
+
+func promote(path string) (promotion Promotion, err error) {
+	path, err = filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("finding database folder: %w", err)
+		return promotion, fmt.Errorf("finding database folder: %w", err)
 	}
 	var file *identity.File
 	locked, err := lockFolder(disk.System{}, path, func(path string) (err error) {
@@ -280,11 +369,19 @@ func promote(path string) error {
 		return err
 	})
 	if err != nil {
-		return err
+		return promotion, err
 	}
+	entries, err := locked.Listed()
+	if err != nil {
+		return promotion, errors.Join(err, locked.Close())
+	}
+	before := file.State()
 	// The new ID keeps other replicas of the old main copy from following this one by mistake.
 	err = file.Change(func(state *identity.State) { *state = identity.State{ID: rand.Text(), Role: identity.Main} })
-	return errors.Join(identityError(err), locked.Close())
+	if file.State().Role == identity.Main {
+		promotion = newPromotion(entries, before)
+	}
+	return promotion, errors.Join(identityError(err), locked.Close())
 }
 
 // loadReplicaIdentity returns identity.ErrMissing for a folder without the file, and ErrNotReplica for that of a main copy.

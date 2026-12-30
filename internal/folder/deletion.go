@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
@@ -32,38 +31,40 @@ type Deletion struct {
 	Passed time.Duration
 	// IsRemoving is true if the time is over in which the collection can be restored, and some of its files can be there.
 	IsRemoving bool
+	// Documents is how many documents the collection had when it was deleted, if IsCounted is true. Otherwise, nobody knows it.
+	Documents int
+	IsCounted bool
+	// IsAbsent is true if the files of the collection were not there when it was deleted.
+	IsAbsent bool
 }
+
+// longestCount is how long a deletion may take to find out how many documents there are.
+const longestCount = 5 * time.Second
 
 // deletion is what a collection keeps in memory while it is deleted. It is never changed.
 type deletion struct {
-	deletedAt  time.Time
-	isRemoving bool
-	// id is that of the files that were there when the collection was deleted. It is zero if nobody knows it.
-	id record.CollectionID
-	// passed is the time that had passed at the moment since. Because neither changes, no time counts twice, however often it is noted.
-	passed   time.Duration
+	// entry is what the list had at the moment since. Because neither changes, no time counts twice, however often it is noted.
+	entry    register.Entry
 	since    time.Time
 	isPaused bool
 }
 
+func (d *deletion) isRemoving() bool { return d.entry.State == register.Removing }
+
 func (d *deletion) passedNow() time.Duration {
 	if d.isPaused {
-		return d.passed
+		return d.entry.Passed
 	}
-	return d.passed + time.Since(d.since)
+	return d.entry.Passed + time.Since(d.since)
 }
 
 func (f *Folder) newDeletion(entry register.Entry) *deletion {
-	isRemoving := entry.State == register.Removing
-	return &deletion{
-		deletedAt: entry.DeletedAt, isRemoving: isRemoving, id: entry.ID,
-		passed: entry.Passed, since: time.Now(), isPaused: f.isReplica || isRemoving,
-	}
+	return &deletion{entry: entry, since: time.Now(), isPaused: f.isReplica || entry.State == register.Removing}
 }
 
 // deletedErrorOf returns the error for whoever uses a deleted collection.
 func deletedErrorOf(name string, deleted *deletion) error {
-	if deleted.isRemoving {
+	if deleted.isRemoving() {
 		return deletedError(name, nil)
 	}
 	return fmt.Errorf("collection %q: %w", name, errRestorable)
@@ -132,9 +133,10 @@ func (f *Folder) Restore(name string) error {
 // Remove removes the files of a deleted collection for ever, if isOver says that its time is over, and does nothing otherwise. After
 // an error, some files can be there, nobody can restore the collection any more, and another call goes on without asking isOver.
 //
-// It only removes files that this library made for this collection, and the folder only if nothing else is in it. It removes nothing and returns
-// an error if there can be files of another collection, if another name leads to the same folder whose collection is in use or can be restored,
-// and if the folder is empty, because the volume of the collection can be away. It ends early when shelf.Settings.Stopped is closed.
+// It only removes files that this library made for this collection, and the folder only if nothing else is in it. It removes nothing and
+// returns an error if there can be files of another collection, if another name leads to the same folder whose collection is in use or can
+// be restored, and if the folder is empty, because the volume of the collection can be away. It ends early when shelf.Settings.Stopped is
+// closed.
 func (f *Folder) Remove(name string, isOver func(deleted Deletion) bool) error {
 	known, err := f.find(name)
 	if err != nil {
@@ -158,7 +160,10 @@ func (f *Folder) Deletions() []Deletion {
 }
 
 func (d *deletion) named(name string) Deletion {
-	return Deletion{Name: name, DeletedAt: d.deletedAt, Passed: d.passedNow(), IsRemoving: d.isRemoving}
+	return Deletion{
+		Name: name, DeletedAt: d.entry.DeletedAt, Passed: d.passedNow(), IsRemoving: d.isRemoving(),
+		Documents: d.entry.Documents, IsCounted: d.entry.IsCounted, IsAbsent: d.entry.IsAbsent,
+	}
 }
 
 // NoteTime writes down for how long each collection has been deleted, because only that counts after the program has ended. Close does it
@@ -224,7 +229,7 @@ func (f *Folder) notifyChange(name string) {
 }
 
 func (c *collection) delete() error {
-	if deleted := c.latest.Load().deletion; deleted != nil && deleted.isRemoving { // The lock would wait until the files are removed.
+	if deleted := c.latest.Load().deletion; deleted != nil && deleted.isRemoving() { // The lock would wait until the files are removed.
 		return nil
 	}
 	_, _ = c.get() // The volume of the collection can have arrived.
@@ -239,24 +244,63 @@ func (c *collection) delete() error {
 	case errors.Is(before.err, shelf.ErrNotFound), c.belongsToOthers():
 		return missingError(c.name)
 	}
-	entry := register.Entry{State: register.Deleted, DeletedAt: time.Now().Round(0).UTC(), ID: c.id()}
-	if err := f.setEntry(c.name, entry); err != nil {
+	entry := register.Entry{State: register.Deleted, DeletedAt: time.Now().Round(0).UTC(), FinalDeletedAt: f.list.Entry(c.name).FinalDeletedAt}
+	c.describe(&entry)
+	if err := c.beginDeletion(entry); err != nil {
 		return fmt.Errorf("deleting collection %q: %w", c.name, err)
 	}
-	deleted := f.newDeletion(entry)
-	c.latest.Store(&attempt{err: deletedErrorOf(c.name, deleted), found: before.found, deletion: deleted})
-	f.notifyChange(c.name)
-	if before.shelf == nil {
-		return nil
-	}
-	if err := withoutPanic(before.shelf.Close); err != nil {
+	if err := before.close(); err != nil {
 		return fmt.Errorf("%w, but closing its files failed: %w", deletedError(c.name, nil), err)
 	}
 	return nil
 }
 
+// describe adds to an entry what somebody should know about the files of a collection that is deleted now. It is called with opening held.
+func (c *collection) describe(entry *register.Entry) {
+	entry.ID = c.id()
+	latest := c.latest.Load()
+	switch {
+	case latest.shelf == nil:
+		entry.IsAbsent = errors.Is(latest.err, shelf.ErrNotFound) || errors.Is(latest.err, ErrMissing)
+	case errors.Is(latest.shelf.CheckFolder(), shelf.ErrMoved):
+		entry.IsAbsent = true
+	default:
+		started := time.Now()
+		count, err := latest.shelf.Count(func() error {
+			if time.Since(started) > longestCount {
+				return errors.New("counting takes too long")
+			}
+			return nil
+		})
+		if err == nil {
+			entry.Documents, entry.IsCounted = count, true
+		}
+	}
+}
+
+// beginDeletion lets nobody use the collection any more, as soon as the list says so. The files are still open for whoever has them. It is
+// called with opening held.
+func (c *collection) beginDeletion(entry register.Entry) error {
+	f := c.folder
+	if err := f.setEntry(c.name, entry); err != nil {
+		return err
+	}
+	deleted := f.newDeletion(entry)
+	c.latest.Store(&attempt{err: deletedErrorOf(c.name, deleted), found: c.latest.Load().found, deletion: deleted})
+	f.notifyChange(c.name)
+	return nil
+}
+
+// close closes the files of a collection that nobody can use any more.
+func (a *attempt) close() error {
+	if a.shelf == nil {
+		return nil
+	}
+	return withoutPanic(a.shelf.Close)
+}
+
 func (c *collection) restore() error {
-	if deleted := c.latest.Load().deletion; deleted != nil && deleted.isRemoving { // The lock would wait until the files are removed.
+	if deleted := c.latest.Load().deletion; deleted != nil && deleted.isRemoving() { // The lock would wait until the files are removed.
 		return missingError(c.name)
 	}
 	_, _ = c.get()
@@ -270,14 +314,23 @@ func (c *collection) restore() error {
 		return missingError(c.name)
 	case before.deletion == nil:
 		return nil
-	case before.deletion.isRemoving:
+	case before.deletion.isRemoving():
 		return missingError(c.name)
 	}
-	if err := f.setEntry(c.name, register.Entry{State: register.Live, ID: before.deletion.id}); err != nil {
+	if err := c.endDeletion(before.deletion.entry); err != nil {
 		return fmt.Errorf("restoring collection %q: %w", c.name, err)
 	}
-	if restored := c.open(unfinished); restored.shelf == nil {
-		f.notifyChange(c.name) // Its error is another one now.
+	return nil
+}
+
+// endDeletion brings a collection back that has this entry. It is called with opening held.
+func (c *collection) endDeletion(deleted register.Entry) error {
+	restored := register.Entry{State: register.Live, ID: deleted.ID, FinalDeletedAt: deleted.FinalDeletedAt}
+	if err := c.folder.setEntry(c.name, restored); err != nil {
+		return err
+	}
+	if c.open(unfinished).shelf == nil {
+		c.folder.notifyChange(c.name) // Its error is another one now.
 	}
 	return nil
 }
@@ -291,22 +344,20 @@ func (c *collection) remove(isOver func(deleted Deletion) bool) error {
 		return closedError(c.name)
 	case deleted == nil: // Somebody restored it just now.
 		return nil
-	case !deleted.isRemoving && !isOver(deleted.named(c.name)):
+	case !deleted.isRemoving() && !isOver(deleted.named(c.name)):
 		return nil
 	}
 	if err := c.removeFiles(deleted); err != nil {
 		return fmt.Errorf("removing the files of the deleted collection %q: %w", c.name, err)
 	}
-	c.latest.Store(&attempt{err: missingError(c.name), endedAt: time.Now()})
-	f.notifyChange(c.name)
 	return nil
 }
 
-// removeFiles is called with opening held. Until it is done, the collection stays deleted for everybody, so nobody creates another one in
-// the same folder.
+// removeFiles removes the files of a deleted collection, which makes its deletion final. It is called with opening held. Until it is done, the
+// collection stays deleted for everybody, so nobody creates another one in the same folder.
 func (c *collection) removeFiles(deleted *deletion) error {
-	f := c.folder
-	entry := register.Entry{State: register.Removing, DeletedAt: deleted.deletedAt, Passed: deleted.passedNow(), ID: deleted.id}
+	f, entry := c.folder, deleted.entry
+	entry.State, entry.Passed, entry.FinalDeletedAt = register.Removing, deleted.passedNow(), entry.DeletedAt
 	if err := f.setEntry(c.name, entry); err != nil {
 		return err
 	}
@@ -315,14 +366,14 @@ func (c *collection) removeFiles(deleted *deletion) error {
 	}
 	setRemoving(nil)
 	setGone := func() error {
-		return f.setEntry(c.name, register.Entry{State: register.Gone, DeletedAt: deleted.deletedAt})
-	}
-	if f.isGone(c.name) { // Its path can lead to a collection with a similar name.
-		return setGone()
+		return f.setEntry(c.name, register.Entry{State: register.Gone, DeletedAt: entry.DeletedAt, FinalDeletedAt: entry.DeletedAt})
 	}
 	err := withoutPanic(func() error {
+		if f.isGone(c.name) { // Its path can lead to a collection with a similar name.
+			return setGone()
+		}
 		return shelf.Remove(f.disk, filepath.Join(f.path, c.name), shelf.Removal{
-			ID:          deleted.id,
+			ID:          entry.ID,
 			Check:       c.checkRemoval,
 			CheckLocked: func(held disk.Lock) error { return f.checkShared(c.name, held) },
 			Removed:     setGone,
@@ -331,8 +382,11 @@ func (c *collection) removeFiles(deleted *deletion) error {
 	if err != nil {
 		err = withAdvice(err)
 		setRemoving(err)
+		return err
 	}
-	return err
+	c.latest.Store(&attempt{err: missingError(c.name), endedAt: time.Now()})
+	f.notifyChange(c.name)
+	return nil
 }
 
 // checkRemoval returns an error if the removal must end here.

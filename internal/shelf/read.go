@@ -149,6 +149,37 @@ func (s *Shelf) Scan(ended func() error, visit func(document Document) error) er
 	}
 }
 
+// Count returns how many documents there are, also those that are unreadable. It returns an error if a data file is damaged, because nobody
+// knows then how many it had. It calls ended before each file, and ends with its error.
+func (s *Shelf) Count(ended func() error) (count int, err error) {
+	for first := uint64(0); ; {
+		source, err := s.members.Load().find(first)
+		if err == nil {
+			err = ended()
+		}
+		if err == nil && len(source.damaged) > 0 {
+			err = source.rangeDamage(nil)
+		}
+		if err != nil {
+			return 0, err
+		}
+		ids, err := source.file.IDs()
+		s.settings.Budget.update(s, source.file)
+		if err != nil && !s.isCurrent(source) {
+			continue // Other files have its documents now, or the collection was closed.
+		}
+		if err != nil {
+			return 0, s.explain(source, "", err)
+		}
+		count += len(ids)
+		_, last := source.part.Range()
+		if last == math.MaxUint64 {
+			return count, nil
+		}
+		first = last + 1
+	}
+}
+
 // place is the position of a document in the order of After.
 type place struct {
 	hash uint64

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/names"
 )
 
 // follower is one call of Backup.Run. It does one thing at a time in the goroutine of that call.
@@ -27,6 +28,9 @@ type follower struct {
 	compared       bool
 	// behind says that the main copy had more changes than it sent last time, or that nobody has asked since connecting.
 	behind bool
+	// isRestored says that the backup needs the whole content of a collection again because of a mark, and has not compared since. After
+	// the main copy has restored a collection, it answers that the number is not known. Then this comparison need not wait.
+	isRestored bool
 	// pause is the time before the next attempt if there is a problem now.
 	pause time.Duration
 }
@@ -35,6 +39,9 @@ type follower struct {
 func (f *follower) follow(ctx context.Context) error {
 	// Without this, nobody would notice as long as the main copy cannot be reached.
 	if err := f.replica.Check(); err != nil {
+		return err
+	}
+	if err := f.replica.CheckContact(); err != nil {
 		return err
 	}
 	source, position := f.replica.Position()
@@ -55,22 +62,34 @@ func (f *follower) follow(ctx context.Context) error {
 	// that no comparison is running, so one must never wait during a comparison.
 	wait := false
 	for {
-		if f.comparison == nil && !time.Now().Before(f.nextComparison) {
-			f.comparison = newComparison(f)
-		}
-		if f.comparison != nil {
-			if err := f.compare(ctx); err != nil {
-				return err
-			}
-			wait = false
-		}
-		if err := f.followChanges(ctx, wait); err != nil {
+		if wait, err = f.turn(ctx, wait); err != nil {
 			return err
 		}
-		wait = true
-		f.pause = shortestPause
-		f.board.setProblem(nil)
 	}
+}
+
+// turn does the next step of a comparison, if there is one, and copies what has changed. wait says whether the main copy may wait for a
+// change, and mayWait is that for the next turn.
+func (f *follower) turn(ctx context.Context, wait bool) (mayWait bool, err error) {
+	if f.comparison == nil && !time.Now().Before(f.nextComparison) {
+		f.comparison = newComparison(f)
+	}
+	if f.comparison != nil {
+		wait, err = false, f.compare(ctx)
+		if errors.Is(err, errNewMarks) {
+			err = f.takeMarks(ctx) // The same step is done again in the next turn. The changes do not wait for that.
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	mayWait, err = f.followChanges(ctx, wait)
+	if err != nil {
+		return false, err
+	}
+	f.pause = shortestPause
+	f.board.setProblem(nil)
+	return mayWait, nil
 }
 
 // checkMainCopy returns ErrSafetyStop if the main copy is not the one that the backup followed before, or not in a later state.
@@ -99,42 +118,59 @@ func (f *follower) startOver(number uint64, nextComparison time.Time) {
 func (f *follower) compare(ctx context.Context) error {
 	started := time.Now()
 	if err := f.comparison.next(ctx); err != nil {
+		if !f.comparison.hasBegun {
+			// It can have left collections already that are in use again at the next attempt.
+			f.comparison = nil
+		}
 		return err
 	}
 	f.comparison.worked += time.Since(started)
 	if f.comparison.next == nil {
 		f.nextComparison = time.Now().Add(max(shortestInterval, intervalFactor*f.comparison.worked))
-		f.comparison, f.compared = nil, true
+		f.comparison, f.compared, f.isRestored = nil, true, false
 	}
 	return nil
 }
 
-// followChanges copies what changed on the main copy since the last time.
-func (f *follower) followChanges(ctx context.Context, wait bool) error {
+// followChanges copies what changed on the main copy since the last time, and then takes over new marks. mayWait is false if there is more to
+// ask for.
+func (f *follower) followChanges(ctx context.Context, wait bool) (mayWait bool, err error) {
+	hadMarks := f.client.marks != 0
 	answer, err := f.client.changes(ctx, f.number, wait)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Without this, the backup would claim to be up to date although its folder is gone.
 	if err := f.replica.Check(); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := f.skipRefusing(); err != nil {
-		return err
+		return false, err
 	}
-	if !answer.Known {
+	if answer.Known {
+		if err := f.apply(ctx, answer.Items, answer.Position); err != nil {
+			return false, err
+		}
+		f.number, f.behind = answer.Last, answer.More
+	} else {
 		// There are more changes than the main copy remembers, or a collection arrived there. The pause lets it do its work first.
-		f.startOver(answer.Last, time.Now().Add(time.Minute))
-		return nil
+		nextComparison := time.Now().Add(time.Minute)
+		if f.isRestored {
+			nextComparison = time.Now()
+		}
+		f.startOver(answer.Last, nextComparison)
 	}
-	if err := f.apply(ctx, answer.Items, answer.Position); err != nil {
-		return err
+	if hadMarks && f.client.marks == 0 {
+		// A document could not be stored. This request tells the main copy that the backup is not complete, and the answer is to ask for marks.
+		return f.followChanges(ctx, false)
 	}
-	f.number, f.behind = answer.Last, answer.More
+	if answer.NeedsMarks {
+		return false, f.takeMarks(ctx)
+	}
 	if f.compared && !answer.More {
 		f.board.setUpToDate()
 	}
-	return nil
+	return true, nil
 }
 
 // apply makes the backup equal to items that the main copy sent at position.
@@ -167,15 +203,19 @@ func (f *follower) applyItem(item item) error {
 		// it, because nobody did that there.
 		return f.remove(name)
 	case unreadable:
-		f.reportDamage(name, item.Problem)
+		return f.reportDamage(name, item.Problem)
+	case inDeletedCollection:
 		return nil
 	}
 	return fmt.Errorf("%w: a document has the unknown state %d", ErrIncompatible, item.State)
 }
 
 // reportDamage reports that the main copy cannot read a document. If a whole part of the collection is damaged, that is reported instead,
-// so that there is one entry in the status for all of its documents.
-func (f *follower) reportDamage(name opendivdb.DocumentName, found problem) {
+// so that there is one entry in the status for all of its documents. The same is true if the collection is missing.
+func (f *follower) reportDamage(name opendivdb.DocumentName, found problem) error {
+	if found.IsMissing {
+		return f.reportMissing(name.Collection)
+	}
 	reason := found.inCollection(name.Collection)
 	about := aboutDocument(name)
 	damage, isDamage := errors.AsType[*opendivdb.DamageError](reason)
@@ -190,6 +230,13 @@ func (f *follower) reportDamage(name opendivdb.DocumentName, found problem) {
 		}
 	}
 	f.board.reportNotCopied(about, reason)
+	return nil
+}
+
+// reportMissing says that the main copy misses a collection. The backup leaves its copy as it is, and remembers this for whoever promotes it.
+func (f *follower) reportMissing(collection string) error {
+	f.skip(collection, ErrCollectionMissing)
+	return f.replica.NoteMissing(collection, true)
 }
 
 // reportOwnDamage reports that the backup cannot read a part of a collection.
@@ -259,6 +306,12 @@ func (f *follower) reportUnchanged(name opendivdb.DocumentName, err error) error
 	if errors.Is(err, opendivdb.ErrIdentity) || errors.Is(err, opendivdb.ErrClosed) {
 		return err
 	}
+	if errors.Is(err, opendivdb.ErrCollectionDeleted) {
+		// The files of an earlier collection could not be removed, which is reported for the whole collection. Or the main copy has lost its
+		// list, and with it the mark that the backup has. Only all marks together show which of both it is.
+		f.client.marks = 0
+		return nil
+	}
 	refusing, refusalErr := f.skipRefusing()
 	if refusalErr != nil {
 		return refusalErr
@@ -292,4 +345,80 @@ func (f *follower) skip(collection string, reason error) {
 		return
 	}
 	f.board.reportNotCopied(aboutCollection(collection), reason)
+}
+
+// takeMarks asks the main copy which collections were deleted, restored and removed for ever, and brings the backup in line with that.
+func (f *follower) takeMarks(ctx context.Context) error {
+	answer, err := f.client.askMarks(ctx, false)
+	if err != nil {
+		return err
+	}
+	if f.replica.HasNewMarks(answer.Marks) {
+		// From here on, the backup has something that the main copy did not have in an earlier state.
+		if answer, err = f.client.askMarks(ctx, true); err != nil {
+			return err
+		}
+		if err := f.replica.Follow(f.source, answer.Position); err != nil {
+			return err
+		}
+	}
+	taken, err := f.replica.TakeOver(answer.Marks)
+	// What was done counts also after an error, because it is not done again.
+	if err := errors.Join(err, f.followTakeover(answer.Marks, taken)); err != nil {
+		return err
+	}
+	f.client.marks = answer.Revision
+	if f.replica.HasNewMarks(answer.Marks) {
+		// Files could be removed that were in the way before. Without a revision, the main copy soon says that there are marks to ask for.
+		f.client.marks = 0
+	}
+	return nil
+}
+
+// errMissedDeletion reports a collection that the main copy removed for ever, and of which the backup keeps its copy.
+var errMissedDeletion = errors.New("the main copy has deleted the collection for ever, but the backup did not hear of the deletion while it could " +
+	"still be taken back, or has a newer collection with the name, so it keeps its copy. If that is not needed, delete the data of the backup and start it again, so that it gets a fresh copy")
+
+// followTakeover ends the reports about collections that are not in use any more, and the comparison of them. It starts another comparison if a
+// collection is in use that the backup did not follow until now.
+func (f *follower) followTakeover(marks []opendivdb.CollectionMark, taken opendivdb.Takeover) error {
+	isLive := make(map[string]bool) // By names.Key, because only one of several similar names may be possible on the drive of the backup.
+	for _, mark := range marks {
+		if mark.State == opendivdb.MarkLive {
+			isLive[names.Key(mark.Collection)] = true
+			continue
+		}
+		err := f.Database().Collection(mark.Collection).Check()
+		if errors.Is(err, opendivdb.ErrCollectionDeleted) || errors.Is(err, opendivdb.ErrNotFound) {
+			f.leave(mark.Collection)
+		}
+	}
+	// What is reported about a new collection stays until the comparison ends. Its documents were not stored as long as the files of the
+	// earlier one could not be removed.
+	if len(taken.Restored) > 0 || slices.ContainsFunc(taken.Removed, func(collection string) bool { return isLive[names.Key(collection)] }) {
+		f.compared, f.isRestored = false, true
+		if f.comparison == nil || f.comparison.hasBegun {
+			f.startOver(f.number, time.Now())
+		}
+	}
+	for _, blocked := range taken.Blocked {
+		f.leave(blocked.Name)
+		f.board.reportNotCopied(aboutCollection(blocked.Name), fmt.Errorf("in the backup: %w", blocked.Err))
+	}
+	for _, missed := range taken.Missed {
+		f.skip(missed, errMissedDeletion)
+		// If there is another collection with the name later, its documents must not take the place of these without the owner.
+		if err := f.replica.Keep(missed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// leave forgets everything about a collection that is not in use any more.
+func (f *follower) leave(collection string) {
+	f.board.forget(collection)
+	if f.comparison != nil {
+		f.comparison.leave(collection)
+	}
 }

@@ -106,13 +106,16 @@ var errNotServing = errors.New("the server does not run")
 // WaitForBackup waits until a connected backup has stored every change made so far. Call it before the main copy stops for
 // good, while ListenAndServe or Serve still runs, so that the backup can take its place without losing anything.
 //
-// A change was made so far if the Write or Delete had returned before WaitForBackup was called. Others can go on writing: if a
-// document is written again meanwhile, the backup has this version or a later one, or none if it was deleted in between. Other
-// later changes are not waited for.
+// A change was made so far if the Write or Delete had returned before WaitForBackup was called. That collections were deleted, restored or
+// removed for ever is a change too. Others can go on writing: if a document is written again meanwhile, the backup has this version or a later
+// one, or none if it was deleted in between. Other later changes are not waited for.
+//
+// Documents of a deleted collection are not waited for. If the backup was behind, what was written shortly before the deletion may never have
+// been copied, and is missing if somebody restores the collection after Promote.
 //
 // A backup counts only after it has compared all documents once since the server started, and once more if it was too slow for
-// all changes or if a collection can be used that could not before, because only then nothing from before is missing. It counts until its connection is closed. If the network is
-// cut without a sign, the server closes it only after up to two minutes.
+// all changes or if a collection can be used that could not before, because only then nothing from before is missing. It counts
+// until its connection is closed. If the network is cut without a sign, the server closes it only after up to two minutes.
 //
 // One backup that has everything is enough, and WaitForBackup does not say which one it is. If there are several, stop all
 // except the one that takes over before. Its Status reports documents that cannot be copied. They do not keep WaitForBackup

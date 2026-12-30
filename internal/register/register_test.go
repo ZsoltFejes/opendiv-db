@@ -89,7 +89,11 @@ func TestEntriesAreThereAgain(t *testing.T) {
 		"Fruits":                         {State: register.Live, ID: [16]byte{0, 1, 0xab, 15: 0xff}},
 		"Pêar <&> \u2028 \"\\ 果":         {State: register.Deleted, DeletedAt: deletedAt, Passed: 25*time.Hour + 1},
 		strings.Repeat("a long name", 9): {State: register.Removing, DeletedAt: deletedAt, Passed: 90 * 24 * time.Hour, ID: [16]byte{1}},
-		"Old":                            {State: register.Gone, DeletedAt: deletedAt},
+		"Old":                            {State: register.Gone, DeletedAt: deletedAt, FinalDeletedAt: deletedAt},
+		"New with an old name":           {State: register.Live, FinalDeletedAt: deletedAt},
+		"Empty":                          {State: register.Deleted, DeletedAt: deletedAt, IsCounted: true, FinalDeletedAt: deletedAt.Add(-time.Hour)},
+		"Counted":                        {State: register.Deleted, DeletedAt: deletedAt, Documents: 7, IsCounted: true},
+		"Away":                           {State: register.Deleted, DeletedAt: deletedAt, IsAbsent: true},
 	}
 	for name, entry := range want {
 		set(t, list, name, entry)

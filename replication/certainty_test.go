@@ -84,7 +84,7 @@ func TestClosedDatabaseIsNoDeletion(t *testing.T) {
 	if err := database.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if current, err := session.currentItem(opendivdb.DocumentName{Collection: "Fruits", ID: "apple"}); !errors.Is(err, opendivdb.ErrClosed) {
+	if current, _, err := session.currentItem(opendivdb.DocumentName{Collection: "Fruits", ID: "apple"}, everyMark); !errors.Is(err, opendivdb.ErrClosed) {
 		t.Errorf("the document is %+v, %v, want ErrClosed", current, err)
 	}
 	if answer, err := session.listAfter(t.Context(), "Fruits", opendivdb.Place{}); !errors.Is(err, opendivdb.ErrClosed) {
@@ -182,13 +182,12 @@ func (p *pair) moveVolume(t testing.TB, collection string, isKnown bool) (place,
 
 func TestMissingCollectionIsNoDeletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 1)
+		both := newCopiedPair(t, 1)
 		arrive := both.takeVolumeAway(t, "Fruits", false)
 		session := &session{Server: both.server}
 		expectCurrent(t, session, "000", "Fruits/000 without collection")
 		arrive()
-		if current, err := session.currentItem(opendivdb.DocumentName{Collection: "Fruits", ID: "000"}); err != nil || current.State != exists {
+		if current, _, err := session.currentItem(opendivdb.DocumentName{Collection: "Fruits", ID: "000"}, everyMark); err != nil || current.State != exists {
 			t.Errorf("with the volume, the document is %+v, %v", current, err)
 		}
 	})
@@ -200,8 +199,7 @@ func TestCollectionIsMissingOnMain(t *testing.T) {
 	for _, hasFolder := range []bool{true, false} {
 		t.Run(fmt.Sprintf("empty folder %t", hasFolder), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 5) // So few that the backup would believe that they were deleted.
+				both := newCopiedPair(t, 5) // So few that the backup would believe that they were deleted.
 				place, away := both.moveVolume(t, "Fruits", true)
 				if !hasFolder {
 					both.whileClosed(t, func() { removeFolder(t, both.mainFolder, "Fruits") })
@@ -242,8 +240,7 @@ func TestVolumeArrivesDuringComparison(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 5) // So few that the backup would believe that they were deleted.
+				both := newCopiedPair(t, 5) // So few that the backup would believe that they were deleted.
 				arrive := both.takeVolumeAway(t, "Fruits", false)
 				steps := both.steps(t)
 				steps.until(t, func() bool { return reached(steps.comparison) })
@@ -270,8 +267,7 @@ func TestVolumeArrivesDuringComparison(t *testing.T) {
 // The main copy answers the question for many documents in parts.
 func TestVolumeArrivesBetweenAnswers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 30)
+		both := newCopiedPair(t, 30)
 		write(t, both.database, "Herbs", "basil", 1)
 		arrive := both.takeVolumeAway(t, "Fruits", false)
 		both.server.limits.answerDocuments = 5
@@ -298,8 +294,7 @@ func TestArrivedCollectionIsCompared(t *testing.T) {
 	const news = "Fruits/news"
 	check := func(t *testing.T, change func(t *testing.T, both *pair) (arrive func()), isComparing bool) {
 		synctest.Test(t, func(t *testing.T) {
-			both := newPair(t)
-			both.copied(t, 5)
+			both := newCopiedPair(t, 5)
 			write(t, both.database, "Fruits", "news", 1)
 			arrive := change(t, both)
 			rounds := func() int {
@@ -372,8 +367,7 @@ func TestArrivedCollectionIsCompared(t *testing.T) {
 // document can be one that somebody deleted there long ago, or that nobody has read yet.
 func TestVolumeArrivesBeforeReading(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 1)
+		both := newCopiedPair(t, 1)
 		arrive := both.takeVolumeAway(t, "Fruits", false)
 		fruits := both.database.Collection("Fruits")
 		read := func(id string) (opendivdb.Document, error) {
@@ -394,8 +388,7 @@ func TestClosedMainCopyDeletesNothing(t *testing.T) {
 	for _, isComparing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("comparing %t", isComparing), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 5) // So few that the backup would believe that they were deleted.
+				both := newCopiedPair(t, 5) // So few that the backup would believe that they were deleted.
 				both.server.limits.listNames = 1
 				both.backup.readTime = -1
 				if isComparing {
@@ -439,8 +432,7 @@ func TestClosedMainCopyDeletesNothing(t *testing.T) {
 // The backup reads its documents in parts, and each part must get behind the damaged ones.
 func TestDamagedDocumentsInBackup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 6)
+		both := newCopiedPair(t, 6)
 		for _, id := range []string{"000", "002", "003", "005"} {
 			damage(t, both.backupFolder, "Fruits", id)
 		}
@@ -453,8 +445,7 @@ func TestDamagedDocumentsInBackup(t *testing.T) {
 // Both sides can have a damage in the same place.
 func TestDamageOnBothSides(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.whileClosed(t, func() { testdamage.Collection{Folder: filepath.Join(both.mainFolder, "Fruits")}.DataFiles(t) })
 		both.whileBackupIsClosed(t, func() { testdamage.Collection{Folder: filepath.Join(both.backupFolder, "Fruits")}.DataFiles(t) })
 		write(t, both.database, "Fruits", "new", 1)
@@ -477,7 +468,7 @@ func TestDamageOnBothSides(t *testing.T) {
 func TestReasonsThatStopEverything(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
-		both.copied(t, 1)
+		both.copied(t, 1) // The backup has used the files already.
 		follower := &follower{Backup: both.backup}
 		name := opendivdb.DocumentName{Collection: "Fruits", ID: "apple"}
 		for number, test := range []struct {

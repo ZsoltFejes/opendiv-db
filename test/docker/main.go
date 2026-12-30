@@ -69,7 +69,8 @@ func run(ctx context.Context, arguments []string) error {
 	case "backup":
 		return follow(ctx, folder, option)
 	case "promote":
-		return opendivdb.Promote(folder)
+		_, err := opendivdb.Promote(folder)
+		return err
 	case "compare":
 		return compare(folder, option)
 	}

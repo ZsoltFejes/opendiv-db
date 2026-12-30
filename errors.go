@@ -31,6 +31,9 @@ var (
 	// ErrCollectionDeleted reports that somebody deleted the collection. It can be used again after Database.RestoreCollection. When the time
 	// for that is over and its files were removed, it is like one that never existed.
 	ErrCollectionDeleted = folder.ErrDeleted
+	// ErrCollectionMissing reports that a collection was there earlier, that nobody deleted it, and that it is not there now, for example
+	// because its volume is not mounted. The error is also ErrUnavailable.
+	ErrCollectionMissing = folder.ErrMissing
 	// ErrReadOnly reports an attempt to change a document of a replica, or to delete or restore one of its collections.
 	ErrReadOnly = errors.New("database is read-only")
 	// ErrUnavailable reports a collection that cannot be used, for example because its folder is a link that leads nowhere, or that cannot
@@ -44,6 +47,9 @@ var (
 	// ErrIdentity reports that the identity file of a folder is missing, damaged or from another database. It says which
 	// database the folder belongs to, for example after a volume was disconnected.
 	ErrIdentity = errors.New("folder cannot be identified")
+	// ErrOutdated reports that a replica had no contact with its main copy for more than 30 days, so that it cannot follow it any more. Promote
+	// turns it into an ordinary database nevertheless.
+	ErrOutdated = errors.New("the backup is outdated and cannot follow the main copy any more")
 	// ErrSubscriptionClosed reports that Subscription.Unsubscribe or Changes.Stop was called. In the package client, it
 	// reports every end of a subscription, together with the reason.
 	ErrSubscriptionClosed = errors.New("subscription is closed")

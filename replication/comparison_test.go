@@ -31,10 +31,17 @@ func newPair(t testing.TB) *pair {
 	return newPairIn(t, t.TempDir(), t.TempDir())
 }
 
+// gracePeriod is how long the main copy of a pair keeps deleted collections.
+const gracePeriod = 24 * time.Hour
+
+func (p *pair) mainConfig() opendivdb.Config {
+	return opendivdb.Config{Path: p.mainFolder, KeepDeleted: gracePeriod}
+}
+
 func newPairIn(t testing.TB, mainFolder, backupFolder string) *pair {
 	t.Helper()
 	p := &pair{mainFolder: mainFolder, backupFolder: backupFolder, connection: &network{}}
-	p.database = openDatabase(t, opendivdb.Config{Path: mainFolder})
+	p.database = openDatabase(t, p.mainConfig())
 	p.server = newServer(t, p.database)
 	p.backup = p.connection.backup(t, opendivdb.Config{Path: backupFolder}, testKey)
 	return p
@@ -48,7 +55,7 @@ func (p *pair) whileClosed(t testing.TB, change func()) {
 	}
 	change()
 	limits := p.server.limits
-	p.database = openDatabase(t, opendivdb.Config{Path: p.mainFolder})
+	p.database = openDatabase(t, p.mainConfig())
 	p.server = newServer(t, p.database)
 	p.server.limits = limits
 }
@@ -418,6 +425,9 @@ func (p *pair) steps(t testing.TB) steps {
 	}
 	follower.source, follower.session, follower.number = answer.Source, answer.Session, answer.Last
 	follower.comparison = newComparison(follower)
+	if err := follower.compare(t.Context()); err != nil { // It takes over the marks first, without which there are no answers.
+		t.Fatal(err)
+	}
 	return steps{follower}
 }
 
@@ -425,7 +435,14 @@ func (p *pair) steps(t testing.TB) steps {
 func (s steps) until(t testing.TB, reached func() bool) {
 	t.Helper()
 	for !reached() && s.comparison.next != nil {
-		if err := s.comparison.next(t.Context()); err != nil {
+		err := s.comparison.next(t.Context())
+		if errors.Is(err, errNewMarks) {
+			err = s.takeMarks(t.Context())
+			if s.comparison == nil {
+				s.comparison = newComparison(s.follower)
+			}
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -436,7 +453,7 @@ func never() bool { return false }
 func (s steps) followChangesNow(t testing.TB) {
 	t.Helper()
 	synctest.Wait()
-	if err := s.followChanges(t.Context(), false); err != nil {
+	if _, err := s.followChanges(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -479,6 +496,7 @@ func TestCreatedAgainDuringRemoval(t *testing.T) {
 		both := newPair(t)
 		store(t, both.backup, write(t, both.database, "Fruits", "apple", 1))
 		remove(t, both.database, "Fruits", "apple")
+		steps := both.steps(t)
 		advance, asked := both.server.advance, false
 		both.server.advance = func() (opendivdb.Position, error) {
 			if !asked { // The answer that the document is deleted is on its way.
@@ -487,7 +505,6 @@ func TestCreatedAgainDuringRemoval(t *testing.T) {
 			}
 			return advance()
 		}
-		steps := both.steps(t)
 		steps.until(t, never)
 		if !asked || len(contentsOf(t, both.backup.Database())) != 0 {
 			t.Error("the document was not removed")
@@ -548,8 +565,7 @@ func expectOneReport(t testing.TB, backup *Backup, collection, text string) {
 // A collection that the backup cannot read must not look like one without documents, and not stop the others.
 func TestOwnCollectionNotAvailable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		available := makeUnavailable(t, both.backupFolder, "Fruits")
 		both.start(t)
 		write(t, both.database, "Herbs", "basil", 1)
@@ -596,8 +612,7 @@ func TestOwnCollectionCannotBeCreated(t *testing.T) {
 // The drive refused to flush, so the collection cannot be changed until it is opened again.
 func TestOwnCollectionRefusesChanges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 5)
+		both := newCopiedPair(t, 5)
 		_, stop := both.start(t)
 		available := makeUnavailable(t, both.backupFolder, "Fruits")
 		write(t, both.database, "Fruits", "during", 1)
@@ -627,8 +642,7 @@ func TestOwnCollectionRefusesChanges(t *testing.T) {
 // The last write was copied, but it may never reach the drive. Without another one, nothing returns an error.
 func TestOwnCollectionRefusesChangesUnnoticed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 5)
+		both := newCopiedPair(t, 5)
 		both.start(t)
 		available := makeUnavailable(t, both.backupFolder, "Fruits")
 		write(t, both.database, "Fruits", "last", 1)
@@ -649,8 +663,7 @@ func TestOwnCollectionRefusesChangesUnnoticed(t *testing.T) {
 // The main copy can still read everything, so the backup needs it more than ever.
 func TestMainCopyRefusesChanges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 5)
+		both := newCopiedPair(t, 5)
 		both.start(t)
 		available := makeUnavailable(t, both.mainFolder, "Fruits")
 		write(t, both.database, "Fruits", "last", 1)
@@ -684,8 +697,7 @@ func TestOwnCollectionFailsDuringComparison(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 8)
+				both := newCopiedPair(t, 8)
 				both.lose(t, 3, false)
 				write(t, both.database, "Fruits", "new", 1)
 				both.backup.readTime, both.server.limits.listNames = -1, 2
@@ -804,8 +816,7 @@ func TestDamagedOnMainCopy(t *testing.T) {
 // The backup keeps what may have been in a damaged data file, but not what was deleted later.
 func TestDamagedPartOfMainCopy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 30)
+		both := newCopiedPair(t, 30)
 		both.whileClosed(t, func() {
 			testdamage.Collection{Folder: filepath.Join(both.mainFolder, "Fruits")}.DataFiles(t)
 		})

@@ -141,8 +141,7 @@ func TestBackupKeepsDamageWhileMainIsDamagedToo(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 10)
+				both := newCopiedPair(t, 10)
 				damageMain(t, both)
 				both.damageBackup(t)
 				both.start(t)
@@ -181,8 +180,7 @@ func TestDamageDuringComparisonIsNotSettled(t *testing.T) {
 		for _, isDamagedBefore := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, damaged before %t", name, isDamagedBefore), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					both := newPair(t)
-					both.copied(t, 30)
+					both := newCopiedPair(t, 30)
 					if isDamagedBefore {
 						both.damageBackup(t)
 						documents, err := both.database.Collection("Fruits").Documents()
@@ -236,8 +234,7 @@ func (p *pair) expectOnly(t testing.TB, collection string) {
 // A change can arrive before the comparison reads the part in which it is, and be lost before that.
 func TestChangeIsLostBeforeReading(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.forgetful(t)
 		steps := both.steps(t)
 		steps.until(t, func() bool { return len(steps.comparison.unread) > 0 })
@@ -255,8 +252,7 @@ func TestChangeIsLostBeforeReading(t *testing.T) {
 // What the main copy deleted is gone in the backup too, whether it heard of the deletion or not.
 func TestDeletedInDamagedPart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.damageBackup(t)
 		remove(t, both.database, "Fruits", "000") // The backup is not connected.
 		steps := both.steps(t)
@@ -305,8 +301,7 @@ func TestDoubtsAboutRepair(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 10)
+				both := newCopiedPair(t, 10)
 				both.damageBackup(t)
 				steps := both.steps(t)
 				steps.until(t, func() bool { return steps.comparison.listedAll("Fruits") })
@@ -325,8 +320,7 @@ func TestDoubtsAboutRepair(t *testing.T) {
 // A document was in the list of the main copy and is gone when the backup asks for it. Perhaps its deletion is among the next changes.
 func TestDocumentDisappearsBeforeFetching(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.damageBackup(t)
 		steps := both.steps(t)
 		steps.until(t, func() bool { return len(steps.comparison.wanted) > 0 })
@@ -341,8 +335,7 @@ func TestDocumentDisappearsBeforeFetching(t *testing.T) {
 // A collection that is gone on the main copy can be lost there, or its volume is away. The backup may know no document of it that is missing.
 func TestDamageStaysWithoutCollectionOnMain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.damageBackup(t)
 		arrive := both.takeVolumeAway(t, "Fruits", false)
 		stop := run(t, both.backup)
@@ -391,8 +384,7 @@ const whatToDoAboutDamage = "stop the backup, move the folder of the collection 
 // damaged part still has the only copies of the others.
 func TestLostCollectionIsNotRepaired(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.damageBackup(t)
 		both.lose(t, 10, true)
 		both.start(t)
@@ -416,8 +408,7 @@ func TestLossOfSkippedCollectionIsRemembered(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 10)
+				both := newCopiedPair(t, 10)
 				both.damageBackup(t)
 				both.lose(t, 0, true)
 				steps := both.steps(t)
@@ -454,8 +445,7 @@ func TestWhatIsKeptWithDamage(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 10)
+				both := newCopiedPair(t, 10)
 				both.damageBackup(t)
 				steps := both.steps(t)
 				steps.until(t, func() bool { return steps.comparison.listedAll("Fruits") })
@@ -498,8 +488,7 @@ func TestNextWanted(t *testing.T) {
 // A collection can disappear after the main copy named it.
 func TestCollectionDisappearsBeforeListing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.damageBackup(t)
 		both.lose(t, 10, true)
 		steps := both.steps(t)
@@ -516,8 +505,7 @@ func TestCollectionDisappearsBeforeListing(t *testing.T) {
 // The files of the backup can be damaged after the comparison read them. A copy of the folder would bring that to the main copy.
 func TestAdviceAfterLaterDamage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 20)
+		both := newCopiedPair(t, 20)
 		both.lose(t, 15, false)
 		both.forgetful(t)
 		both.backup.readTime = -1
@@ -534,8 +522,7 @@ func TestDeletionsBeforeFetching(t *testing.T) {
 	for name, count := range map[string]int{"one": 1, "all": 10} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 10)
+				both := newCopiedPair(t, 10)
 				both.damageBackup(t)
 				steps := both.steps(t)
 				steps.until(t, func() bool { return len(steps.comparison.wanted) == 10 })
@@ -556,8 +543,7 @@ func TestDeletionsBeforeFetching(t *testing.T) {
 // Changes that wait on the main copy can say that something else is wrong.
 func TestRepairWaitsForChanges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.damageBackup(t)
 		steps := both.steps(t)
 		steps.until(t, func() bool { return steps.comparison.listedAll("Fruits") && len(steps.comparison.wanted) == 0 })
@@ -585,8 +571,7 @@ func TestRepairFails(t *testing.T) {
 		t.Skip("root can write without permission")
 	}
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 10)
+		both := newCopiedPair(t, 10)
 		both.damageBackup(t)
 		steps := both.steps(t)
 		steps.until(t, func() bool { return steps.comparison.listedAll("Fruits") && len(steps.comparison.wanted) == 0 })
@@ -638,8 +623,7 @@ func TestFailedRepairReplacesNothing(t *testing.T) {
 	for name, isFirst := range map[string]bool{"before the other reason": true, "after it": false} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 10)
+				both := newCopiedPair(t, 10)
 				both.damageBackup(t)
 				steps := both.steps(t)
 				steps.until(t, func() bool { return steps.comparison.listedAll("Fruits") && len(steps.comparison.wanted) == 0 })
@@ -687,8 +671,7 @@ func TestRepairStopsWithoutBackup(t *testing.T) {
 	} {
 		t.Run(wanted.Error(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 10)
+				both := newCopiedPair(t, 10)
 				both.damageBackup(t)
 				steps := both.steps(t)
 				steps.until(t, func() bool { return steps.comparison.listedAll("Fruits") && len(steps.comparison.wanted) == 0 })
@@ -706,8 +689,7 @@ func TestKeptCollectionIsNotRepaired(t *testing.T) {
 	for name, isMissing := range map[string]bool{"missing again": true, "nothing is known to be missing": false} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				both := newPair(t)
-				both.copied(t, 20)
+				both := newCopiedPair(t, 20)
 				write(t, both.database, "Herbs", "basil", 1)
 				kept := make([]opendivdb.Document, 0, 20)
 				for document, err := range both.database.Collection("Fruits").All() {

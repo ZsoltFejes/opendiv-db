@@ -10,15 +10,16 @@ import (
 )
 
 const (
-	// KeepForever as Config.KeepDeleted means that the files of deleted collections are never removed, except if their removal has begun already.
+	// KeepForever as Config.KeepDeleted means that the files of deleted collections are never removed, except if their removal has begun
+	// already.
 	KeepForever time.Duration = math.MaxInt64
 
 	defaultKeepDeleted  = 90 * 24 * time.Hour
 	shortestKeepDeleted = 24 * time.Hour
 	// timeNoteInterval is how often the time of deleted collections is written down. A crash can lose as much of it.
 	timeNoteInterval = time.Hour
-	// deletedCollections stands for all deleted collections, and for the list of the collections, in the requests to the maintainer. No collection
-	// can have this name.
+	// deletedCollections stands for all deleted collections, and for the list of the collections, in the requests to the maintainer. No
+	// collection can have this name.
 	deletedCollections = ""
 )
 
@@ -30,6 +31,19 @@ type DeletedCollection struct {
 	// TimeLeft is for how long the collection can still be restored, counted only while the database is open. It is KeepForever if there is no
 	// end, and 0 if its files can be removed at any moment.
 	TimeLeft time.Duration
+	// Documents is how many documents the collection had when it was deleted, or -1 if nobody knows it.
+	Documents int
+	// IsMissing is true if the files of the collection were not there when it was deleted. RestoreCollection brings nothing back then,
+	// unless the files come back, so the collection is missing afterwards.
+	IsMissing bool
+}
+
+// documentsOf returns -1 if nobody knows the number.
+func documentsOf(count int, isCounted bool) int {
+	if !isCounted {
+		return -1
+	}
+	return count
 }
 
 // DeleteCollection deletes a collection with all its documents. From then on, everybody who uses it gets ErrCollectionDeleted, and also
@@ -63,6 +77,7 @@ func (d *Database) DeletedCollections() ([]DeletedCollection, error) {
 		if !deleted.IsRemoving {
 			collections = append(collections, DeletedCollection{
 				Name: deleted.Name, DeletedAt: deleted.DeletedAt, TimeLeft: max(0, d.repository.timeLeft(deleted)),
+				Documents: documentsOf(deleted.Documents, deleted.IsCounted), IsMissing: deleted.IsAbsent,
 			})
 		}
 	}

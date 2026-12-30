@@ -638,13 +638,13 @@ func TestPromotedFolder(t *testing.T) {
 		synctest.Wait()
 		write(t, database, "Fruits", "apple", 1)
 		synctest.Wait()
-		if err := opendivdb.Promote(folder); !errors.Is(err, opendivdb.ErrInUse) {
+		if _, err := opendivdb.Promote(folder); !errors.Is(err, opendivdb.ErrInUse) {
 			t.Errorf("while the backup is open, Promote returned %v, want ErrInUse", err)
 		}
 		if err := backup.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err := opendivdb.Promote(folder); err != nil {
+		if _, err := opendivdb.Promote(folder); err != nil {
 			t.Fatal(err)
 		}
 		write(t, database, "Fruits", "pear", 1)
@@ -700,8 +700,7 @@ func TestDocumentsWithSimilarNames(t *testing.T) {
 // No disk can be relied on to tell such collections apart, so the backup cannot have both.
 func TestRenamedCollection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		both := newPair(t)
-		both.copied(t, 3)
+		both := newCopiedPair(t, 3)
 		both.whileClosed(t, func() {
 			if err := os.Rename(filepath.Join(both.mainFolder, "Fruits"), filepath.Join(both.mainFolder, "fruits")); err != nil {
 				t.Fatal(err)

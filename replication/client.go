@@ -34,6 +34,11 @@ type client struct {
 	http    *http.Client
 	// session is the ID of the session that connect started.
 	session string
+	// marks is the revision of the marks that the backup has stored in this session, or 0 if it needs all of them.
+	marks uint64
+	// noteContact is called for each complete answer in a session, before anybody uses it. After an error, nobody does. The answer to
+	// connect does not count, because it can be from another database, and the next one follows at once.
+	noteContact func() error
 }
 
 type dialFunc func(ctx context.Context, network, address string) (net.Conn, error)
@@ -52,13 +57,16 @@ func newClient(ctx context.Context, address string, config *tls.Config, dial dia
 	}
 	// The main copy never redirects. Following would send the request to somebody else, and maybe without encryption.
 	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &client{address: address, http: &http.Client{Transport: transport, CheckRedirect: stay}}
+	return &client{
+		address: address, http: &http.Client{Transport: transport, CheckRedirect: stay},
+		noteContact: func() error { return nil },
+	}
 }
 
 func (c *client) connect(ctx context.Context, position opendivdb.Position) (connectAnswer, error) {
 	answer, err := ask[connectAnswer](ctx, c, connectPath, connectRequest{Position: position}, longestConnectAnswer)
-	if err == nil {
-		c.session = answer.Session
+	if err == nil && answer.Session != c.session {
+		c.session, c.marks = answer.Session, 0
 	}
 	return answer, err
 }
@@ -66,17 +74,39 @@ func (c *client) connect(ctx context.Context, position opendivdb.Position) (conn
 // errWrongAnswer reports an answer that does not fit its request, so nothing in it can be used.
 var errWrongAnswer = errors.New("the main copy sent an answer that does not fit the question")
 
+// errNewMarks reports that the main copy has newer marks than those that the backup has stored. The same request can succeed when it has them.
+var errNewMarks = errors.New("collections of the main copy were deleted, restored or removed")
+
+// askMarks does not change what the client says about the marks, because the backup has not stored them yet.
+func (c *client) askMarks(ctx context.Context, isNew bool) (marksAnswer, error) {
+	answer, err := askInSession[marksAnswer](ctx, c, marksPath, marksRequest{Session: c.session, IsNew: isNew}, longestNames)
+	if err == nil && answer.Revision == 0 {
+		return marksAnswer{}, errWrongAnswer
+	}
+	return answer, err
+}
+
 func (c *client) changes(ctx context.Context, after uint64, wait bool) (changesAnswer, error) {
-	return ask[changesAnswer](ctx, c, changesPath, changesRequest{Session: c.session, After: after, Wait: wait}, longestItems)
+	request := changesRequest{Session: c.session, Marks: c.marks, After: after, Wait: wait}
+	return askInSession[changesAnswer](ctx, c, changesPath, request, longestItems)
 }
 
 func (c *client) collections(ctx context.Context) (collectionsAnswer, error) {
-	return ask[collectionsAnswer](ctx, c, collectionsPath, collectionsRequest{Session: c.session}, longestNames)
+	request := collectionsRequest{Session: c.session, Marks: c.marks}
+	answer, err := askInSession[collectionsAnswer](ctx, c, collectionsPath, request, longestNames)
+	if err == nil && answer.NeedsMarks {
+		return collectionsAnswer{}, errNewMarks
+	}
+	return answer, err
 }
 
 // list asks for the documents behind a place. The answer has a problem, or the end of the list, or gets closer to it.
 func (c *client) list(ctx context.Context, collection string, after opendivdb.Place) (listAnswer, error) {
-	answer, err := ask[listAnswer](ctx, c, listPath, listRequest{Session: c.session, Collection: collection, After: after}, longestList)
+	request := listRequest{Session: c.session, Marks: c.marks, Collection: collection, After: after}
+	answer, err := askInSession[listAnswer](ctx, c, listPath, request, longestList)
+	if err == nil && answer.NeedsMarks {
+		err = errNewMarks
+	}
 	if err != nil {
 		return listAnswer{}, err
 	}
@@ -91,7 +121,10 @@ func (c *client) list(ctx context.Context, collection string, after opendivdb.Pl
 
 // fetch asks for documents. The answer has an item for the first ones, in the same order, and for at least one of them.
 func (c *client) fetch(ctx context.Context, wanted []wantedDocument) (fetchAnswer, error) {
-	answer, err := ask[fetchAnswer](ctx, c, fetchPath, fetchRequest{Session: c.session, Wanted: wanted}, longestItems)
+	answer, err := askInSession[fetchAnswer](ctx, c, fetchPath, fetchRequest{Session: c.session, Marks: c.marks, Wanted: wanted}, longestItems)
+	if err == nil && answer.NeedsMarks {
+		err = errNewMarks
+	}
 	if err != nil {
 		return fetchAnswer{}, err
 	}
@@ -121,6 +154,15 @@ func (r *limitedReader) Read(buffer []byte) (int, error) {
 	count, err := r.Reader.Read(buffer[:min(int64(len(buffer)), r.left)])
 	r.left -= int64(count)
 	return count, err
+}
+
+// askInSession is ask for all requests after connect.
+func askInSession[Answer any](ctx context.Context, client *client, path string, request any, longest int64) (Answer, error) {
+	answer, err := ask[Answer](ctx, client, path, request, longest)
+	if err == nil {
+		err = client.noteContact()
+	}
+	return answer, err
 }
 
 // ask sends a message and returns the answer, which can have less than longest bytes.

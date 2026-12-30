@@ -54,6 +54,8 @@ func describeItems(items []item) []string {
 			text += " deleted"
 		case withoutCollection:
 			text += " without collection"
+		case inDeletedCollection:
+			text += " in deleted collection"
 		case unreadable:
 			text += " unreadable"
 			if item.Problem.Text == "" {
@@ -146,9 +148,7 @@ func TestServeEnds(t *testing.T) {
 		server := newServer(t, openDatabase(t, opendivdb.Config{}))
 		stop := connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		waiting := make(chan error)
 		go func() {
 			_, err := client.changes(t.Context(), 0, true)
@@ -520,9 +520,9 @@ func TestFetchChecksCollectionsAfterReading(t *testing.T) {
 
 func expectCurrent(t testing.TB, session *session, id, want string) {
 	t.Helper()
-	current, err := session.currentItem(opendivdb.DocumentName{Collection: "Fruits", ID: id})
-	if err != nil {
-		t.Fatal(err)
+	current, isNewer, err := session.currentItem(opendivdb.DocumentName{Collection: "Fruits", ID: id}, everyMark)
+	if err != nil || isNewer {
+		t.Fatalf("the mark is newer: %t, %v", isNewer, err)
 	}
 	expectItems(t, []item{current}, want)
 }
@@ -835,9 +835,7 @@ func TestSilentStrangers(t *testing.T) {
 		server.limits.strangers = 3
 		connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		var strangers []net.Conn
 		connect := func(count int) {
 			for range count {
@@ -1147,9 +1145,7 @@ func TestWaitWithoutBackup(t *testing.T) {
 		write(t, database, "Fruits", "apple", 1)
 
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		askAfter(t, client, 1, false, true)
 		expectError("with a backup that compares", "no connected backup is known to have compared all documents", time.Minute, server.WaitForBackup)
 		askAfter(t, client, 0, true, true)
@@ -1191,9 +1187,7 @@ func TestNumbersThatDoNotCount(t *testing.T) {
 		server, connection := newServer(t, database), &network{}
 		stop := connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		write(t, database, "Fruits", "apple", 1)
 		synctest.Wait()
 		askAfter(t, client, 1, true, true)
@@ -1209,9 +1203,7 @@ func TestNumbersThatDoNotCount(t *testing.T) {
 			t.Errorf("a number of the earlier session returned %v, want errUnknownSession", err)
 		}
 		expectStillWaiting(t, ended, "after a number of an earlier session")
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		askAfter(t, client, 0, true, true)
 		askAfter(t, client, 2, true, false)
 		expectStillWaiting(t, ended, "after a number that does not exist yet")
@@ -1227,9 +1219,7 @@ func TestWaitForBackupThatMissedChanges(t *testing.T) {
 		server.limits.rememberedChanges = 2
 		connection, first := connected(t, server)
 		other := connection.client(t, testKey)
-		if _, err := other.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, other)
 		askAfter(t, first, 0, true, true)
 		for number := range 4 {
 			write(t, database, "Fruits", fmt.Sprint(number), number)
@@ -1241,9 +1231,7 @@ func TestWaitForBackupThatMissedChanges(t *testing.T) {
 		askAfter(t, first, 4, true, true)
 		expectStillWaiting(t, ended, "before the backup compared")
 		again := connection.client(t, testKey)
-		if _, err := again.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, again)
 		askAfter(t, again, 4, false, true)
 		askAfter(t, again, 4, true, true)
 		expectStillWaiting(t, ended, "before the backup compared, after connecting again")
@@ -1438,9 +1426,7 @@ func TestWaitForBackupThatIsSilent(t *testing.T) {
 		})
 		connection.start(t, server)
 		client := connection.client(t, testKey)
-		if _, err := client.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, client)
 		askAfter(t, client, 0, true, true)
 		silent.Silence()
 		time.Sleep(longestSilence + time.Second)
@@ -1457,9 +1443,7 @@ func TestTwoIncompleteBackupsAreNotEnough(t *testing.T) {
 		askAfter(t, behind, 0, true, true)
 		write(t, database, "Fruits", "apple", 1)
 		comparing := connection.client(t, testKey)
-		if _, err := comparing.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, comparing)
 		ended := waitForBackup(t.Context(), server)
 		synctest.Wait()
 		askAfter(t, comparing, 1, false, true)
@@ -1474,9 +1458,7 @@ func TestOneOfSeveralBackupsIsEnough(t *testing.T) {
 		both := newPair(t)
 		both.start(t)
 		behind := both.connection.client(t, testKey)
-		if _, err := behind.connect(t.Context(), opendivdb.Position{}); err != nil {
-			t.Fatal(err)
-		}
+		connectClient(t, behind)
 		askAfter(t, behind, 0, true, true)
 		write(t, both.database, "Fruits", "apple", 1)
 		ended := waitForBackup(t.Context(), both.server)
