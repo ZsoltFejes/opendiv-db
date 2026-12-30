@@ -19,6 +19,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 // It would look like an empty database otherwise, and new documents would be written between the old ones.
@@ -246,6 +247,7 @@ func TestUnfinishedCollectionWaitsForTheKey(t *testing.T) {
 				if takeJournal {
 					d.SetContent("db/Fruits/0000000001.data", []byte{}) // The program ended before it wrote the header.
 				}
+				testdamage.List(t, d, "db", "Fruits", testdamage.Begun)
 				held, err := d.Lock("db/Orders/" + shelf.LockName)
 				check(t, err)
 				before := contentsOf(t, d, "db/Fruits")
@@ -282,6 +284,7 @@ func TestUnfinishedCollectionNextToOtherFolders(t *testing.T) {
 	writeFile(t, "ref: refs/heads/main", path, ".git", "HEAD")
 	check(t, os.Symlink("nobody@nowhere", filepath.Join(path, ".#notes.txt")))
 	check(t, os.Mkdir(filepath.Join(path, "Empty"), 0o755))
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 	expectStates(t, open(t, disk.System{}, path, plain), "Fruits")
 }
 
@@ -298,6 +301,7 @@ func TestWrongKeyWithTwoUnfinishedCollections(t *testing.T) {
 	}
 	check(t, d.CreateFolder("db/Pears"))
 	d.SetContent("db/Pears/"+shelf.LockName, []byte{})
+	testdamage.List(t, d, "db", "Pears", testdamage.Begun)
 	if err := lock(t, d, "db").OpenCollections(withKeys(newKeys(t, "b"))); !errors.Is(err, record.ErrWrongKey) {
 		t.Errorf("OpenCollections returned %v, want ErrWrongKey", err)
 	}
@@ -311,12 +315,15 @@ func TestUnfinishedCollectionsDoNotWaitForEachOther(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := t.TempDir()
 		link := filepath.Join(path, "Link")
-		check(t, errors.Join(os.Symlink(filepath.Join(path, "nowhere"), link), register.Create(disk.System{}, path, nil)))
+		check(t, os.Symlink(filepath.Join(path, "nowhere"), link))
 		for _, name := range []string{"Data 1", "Data 2"} {
 			writeFile(t, "", path, name, "0000000001.data")
 		}
 		for _, name := range []string{"Lock 1", "Lock 2"} {
 			writeFile(t, "", path, name, shelf.LockName)
+		}
+		for _, name := range []string{"Data 1", "Data 2", "Link", "Lock 1", "Lock 2"} {
+			testdamage.List(t, disk.System{}, path, name, testdamage.Begun)
 		}
 		opened := open(t, disk.System{}, path, plain)
 		expectStates(t, opened, "!Data 1", "!Data 2", "!Link", "!Lock 1", "!Lock 2")
@@ -335,8 +342,8 @@ func TestUnfinishedCollectionArrives(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		top := t.TempDir()
 		path := filepath.Join(top, "db")
-		newDatabase(t, path)
-		check(t, os.Symlink(filepath.Join(top, "volume"), filepath.Join(path, "Fruits")))
+		check(t, errors.Join(os.Mkdir(path, 0o755), os.Symlink(filepath.Join(top, "volume"), filepath.Join(path, "Fruits"))))
+		testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 		opened := open(t, disk.System{}, path, plain)
 		expectStates(t, opened, "!Fruits")
 		writeFile(t, "", top, "volume", shelf.LockName)
@@ -570,15 +577,22 @@ func TestReadingInReplacedFolderOfTheDatabase(t *testing.T) {
 
 // Neither a list of another folder nor a list that cannot be read says that a collection is gone.
 func TestNobodyKnowsWhetherAFolderIsGone(t *testing.T) {
+	isExchanged := false
 	for name, interrupt := range map[string]func(path string) error{
-		"another folder": func(path string) error { return errors.Join(os.Rename(path, path+" moved"), os.Mkdir(path, 0o755)) },
-		"no list":        func(string) error { return errors.New("only for this test") },
+		"another folder": func(path string) error {
+			if isExchanged {
+				return nil
+			}
+			isExchanged = true
+			return errors.Join(os.Rename(path, path+" moved"), os.Mkdir(path, 0o755))
+		},
+		"no list": func(string) error { return errors.New("only for this test") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "db")
-				newDatabase(t, path)
-				check(t, os.Symlink(path+" nowhere", filepath.Join(path, "Fruits")))
+				check(t, errors.Join(os.Mkdir(path, 0o755), os.Symlink(path+" nowhere", filepath.Join(path, "Fruits"))))
+				testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 				isOpen := false
 				opened := open(t, hookedDisk{disk.System{}, func(operation, listed string) error {
 					if isOpen && operation == "list" && listed == path {
@@ -602,6 +616,7 @@ func TestFolderIsReplacedWhileReading(t *testing.T) {
 		top := t.TempDir()
 		path := filepath.Join(top, "db")
 		check(t, os.MkdirAll(filepath.Join(path, "Fruits"), 0o755))
+		testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 		isReplaced := false
 		opened := open(t, hookedDisk{disk.System{}, func(operation, changed string) error {
 			if operation == "lock" && changed == filepath.Join(path, "Fruits", shelf.LockName) && !isReplaced {
@@ -784,6 +799,8 @@ func TestUnfinishedCollectionNextToUnusableFolders(t *testing.T) {
 		check(t, d.CreateFolder("db/"+name))
 		d.SetContent("db/"+name+"/"+file, []byte{})
 	}
+	testdamage.List(t, d, "db", "Fruits", testdamage.Begun)
+	testdamage.List(t, d, "db", "Old", testdamage.Begun)
 	opened := open(t, d, "db", plain)
 	create(t, opened, "Fruits")
 	expectStates(t, opened, "Fruits", "!Old", "!caf\xe9")

@@ -21,6 +21,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 func always(folder.Deletion) bool { return true }
@@ -378,6 +379,7 @@ func TestUnfinishedCollectionNextToDeleted(t *testing.T) {
 	check(t, f.Close())
 	check(t, d.CreateFolder("db/Herbs"))
 	d.SetContent("db/Herbs/"+shelf.LockName, []byte{})
+	testdamage.List(t, d, "db", "Herbs", testdamage.Begun)
 	expectStates(t, open(t, d, "db", plain), "Herbs")
 }
 
@@ -390,6 +392,7 @@ func TestRemoveSimilarName(t *testing.T) {
 			check(t, f.Delete("Fruits"))
 			check(t, f.Close())
 			check(t, os.Rename(filepath.Join(path, "Fruits"), filepath.Join(path, "fruits")))
+			testdamage.List(t, disk.System{}, path, "fruits", testdamage.InUse)
 			f = open(t, disk.System{}, path, plain)
 			check(t, f.Remove("Fruits", always))
 			expectMissing(t, f, "Fruits")

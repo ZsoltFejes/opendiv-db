@@ -14,6 +14,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 	"github.com/ZsoltFejes/opendiv-db/v4/replication"
 )
 
@@ -157,6 +159,9 @@ func TestUnusableCollectionsAreNamedAtTheStart(t *testing.T) {
 		}
 		s.makeFolder("Old")
 		writeFile(t, "{}", s.data(), "Old", "apple")
+		for _, name := range []string{"Lost", "Old"} {
+			testdamage.List(t, disk.System{}, s.data(), name, testdamage.Begun)
+		}
 	}
 	for started, ready := range map[*program]string{main.start("serve"): "can connect", other.start("backup"): "nothing can be copied at the moment"} {
 		started.waitFor(ready)

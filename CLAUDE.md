@@ -137,5 +137,5 @@ The only part that prints, exits, or knows about settings, signals and environme
 - The tests of `cmd/opendivdb` build the program and run it, and search everything that it writes for secrets.
 - `TestCrashes`, `TestCrashesWithManyWriters` and `TestDamage` in `internal/shelf` run random operations on the simulated disk. A failure prints its seed: `go test ./internal/shelf -run 'TestDamage$' -seed N`. After a change in `internal/shelf` or below, run each with `-duration 10m -timeout 60m`.
 - A new operation of `internal/shelf` belongs into this simulation, and has to be stopped after each single operation of the disk once.
-- `internal/testdamage` damages files of a real database for the tests above the storage.
+- `internal/testdamage` changes a real database without opening it: it damages files, and `List` changes the list of the collections. A test that puts the folder of a collection into a database lists it, unless the test is about folders that are not in the list.
 - In `replication`, changes that are noticed together have no order, so a test that needs one waits after each write.

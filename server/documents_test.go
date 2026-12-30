@@ -83,13 +83,14 @@ func TestCollectionsRequest(t *testing.T) {
 		}
 		running.write(t, "Größen", "a", 1)
 		running.write(t, "Fruits", "a", 1)
+		running.write(t, "Lost", "a", 1)
 		want := []string{"Fruits", "Größen", "Lost unavailable"}
-		if err := os.Symlink(filepath.Join(running.folder, "nowhere"), filepath.Join(running.folder, "Lost")); err != nil {
+		// Nobody can say where a link to itself leads. While the collection is deleted, its files are closed, so its folder can be exchanged.
+		lost := filepath.Join(running.folder, "Lost")
+		deleteErr := running.database.DeleteCollection("Lost")
+		moveErr := errors.Join(os.Rename(lost, filepath.Join(t.TempDir(), "away")), os.Symlink(lost, lost))
+		if err := errors.Join(deleteErr, moveErr, running.database.RestoreCollection("Lost")); err != nil {
 			t.Fatal(err)
-		}
-		// Somebody has to ask for a folder that was created since the database was opened.
-		if _, err := running.database.Collection("Lost").Write("a", 1); !errors.Is(err, opendivdb.ErrUnavailable) {
-			t.Errorf("writing through a link that leads nowhere returned %v", err)
 		}
 		if listed := list(); !slices.Equal(listed, want) {
 			t.Errorf("the list is %q, want %q", listed, want)

@@ -16,7 +16,9 @@ import (
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/client"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/protocol"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 // commandSettings writes a settings file that has the port of a running program, but no host, and returns it.
@@ -45,6 +47,7 @@ func TestCollectionCommands(t *testing.T) {
 	main := newSystem(t, withoutBackup)
 	main.makeFolder("Old")
 	writeFile(t, "{}", main.data(), "Old", "apple")
+	testdamage.List(t, disk.System{}, main.data(), "Old", testdamage.Begun)
 	serving := main.serve()
 	database, file := main.connect(serving), main.commandSettings(serving)
 	command := func(code int, wanted string, arguments ...string) {

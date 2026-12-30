@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -151,14 +152,15 @@ func writeUntilKilled(t *testing.T, folder string, flushes bool) {
 			for round := int64(0); ; round++ {
 				id, isDeletion := operationOf(writer, round)
 				number := started + round
+				var err error
 				if isDeletion {
 					err = database.Collection("Numbers").Delete(id)
 				} else {
 					_, err = database.Collection("Numbers").Write(id, writtenNumber{Number: number, Text: strings.Repeat("x", 1000)})
 				}
-				if err != nil {
-					t.Errorf("writing: %v", err)
-					return
+				if err != nil { // The other goroutines would go on until the program is killed, and nobody would hear of it.
+					fmt.Printf("writing: %v\n", err)
+					os.Exit(1)
 				}
 				fmt.Printf("confirmed %d %d %d\n", writer, round, number)
 			}
@@ -199,34 +201,37 @@ func TestKilledWriter(t *testing.T) {
 		}
 		lines := bufio.NewReader(output)
 		var next [killedWriters]int64 // the round of each goroutine that may have been done without being printed
-		// It is killed after a random time since the first write.
+		// It is killed a random time after each goroutine has done a random number of operations, so one that hangs before that is noticed. A
+		// quick computer does thousands in this time, so journals and data files are replaced too. A busy one may do none.
+		isKilledSoon, enough := false, 1+rand.Int64N(20)
 		killing := time.AfterFunc(time.Minute, func() { _ = writer.Process.Kill() })
-		for isStarted := false; ; {
+		for {
 			line, err := lines.ReadString('\n')
 			if err != nil { // The last line can be cut.
 				break
 			}
 			var number int64
-			var writer int
+			var goroutine int
 			var done int64
-			if _, err := fmt.Sscanf(line, "confirmed %d %d %d", &writer, &done, &number); err != nil {
+			if _, err := fmt.Sscanf(line, "confirmed %d %d %d", &goroutine, &done, &number); err != nil {
 				t.Errorf("the writer printed %q", line)
 				continue
 			}
-			id, isDeletion := operationOf(writer, done)
-			last[id], next[writer] = state{number: number, isDeleted: isDeletion}, done+1
+			id, isDeletion := operationOf(goroutine, done)
+			last[id], next[goroutine] = state{number: number, isDeleted: isDeletion}, done+1
 			count++
 			if isDeletion {
 				deletions++
 			}
-			if !isStarted {
-				isStarted = true
+			if !isKilledSoon && slices.Min(next[:]) >= enough {
+				isKilledSoon = true
 				killing.Reset(time.Duration(rand.IntN(100)) * time.Millisecond)
 			}
 		}
 		killing.Stop()
-		if err := writer.Wait(); err == nil {
-			t.Fatal("the writer ended without being killed")
+		err = writer.Wait()
+		if status, isKnown := writer.ProcessState.Sys().(syscall.WaitStatus); !isKnown || status.Signal() != syscall.SIGKILL || !isKilledSoon {
+			t.Fatalf("round %d: the writer ended with %v after %v operations of its goroutines, want that it is killed after %d of each", round, err, next, enough)
 		}
 
 		isDeletionOpen := map[string]bool{} // what the operations do that may have been done, by the ID of their document

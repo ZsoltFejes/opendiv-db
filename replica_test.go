@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 const identityFile = ".opendivdb-identity"
@@ -51,12 +53,19 @@ func promote(t testing.TB, replica *opendivdb.Replica, folder string) {
 	}
 }
 
-// copyFruits copies the collection Fruits from the folder of one database to that of another one. Both must be closed.
+// copyFruits copies the folder of the collection Fruits from one database to another one. Both must be closed.
 func copyFruits(t testing.TB, from, to string) {
 	t.Helper()
 	if err := os.CopyFS(filepath.Join(to, "Fruits"), os.DirFS(filepath.Join(from, "Fruits"))); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// addFruits copies the collection Fruits to a database that does not have it, and adds it to the list there. Both must be closed.
+func addFruits(t testing.TB, from, to string) {
+	t.Helper()
+	copyFruits(t, from, to)
+	testdamage.List(t, disk.System{}, to, "Fruits", testdamage.InUse)
 }
 
 // contents returns the content and time of every file and folder in folder.
@@ -151,7 +160,7 @@ func TestOpenReplicaChecksConfig(t *testing.T) {
 	create(t, encrypted)
 	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
 	closeNow(t, openReplica(t, config))
-	copyFruits(t, encrypted.Path, config.Path)
+	addFruits(t, encrypted.Path, config.Path)
 	replica := openReplica(t, config)
 	read(t, replica.Database().Collection("Fruits"), "apple")
 	closeNow(t, replica)
@@ -166,7 +175,7 @@ func TestReplicaIsReadOnly(t *testing.T) {
 	closeNow(t, openReplica(t, opendivdb.Config{Path: folder}))
 	database := t.TempDir()
 	create(t, opendivdb.Config{Path: database})
-	copyFruits(t, database, folder)
+	addFruits(t, database, folder)
 	fruits := openReplica(t, opendivdb.Config{Path: folder}).Database().Collection("Fruits")
 	before := contents(t, folder)
 	if _, err := fruits.Write("apple", 2); !errors.Is(err, opendivdb.ErrReadOnly) {

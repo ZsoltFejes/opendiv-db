@@ -1,16 +1,41 @@
-// Package testdamage damages the files of a database on the drive, like a bad sector would. Only tests use it.
+// Package testdamage changes a database on the drive without opening it: it damages files, like a bad sector would, and changes the list of the
+// collections. Only tests use it.
 package testdamage
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/encryption"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 )
+
+var (
+	// InUse is what the list has of a collection that must be there. It has no ID, as if nobody had found that out.
+	InUse = register.Entry{State: register.Live}
+	// Begun is what the list has of a collection while it is created. Without files, there is no such collection yet, but files that arrive in
+	// its folder are used.
+	Begun = register.Entry{State: register.Live, IsNew: true}
+)
+
+// List changes what the list of the collections has about one of them, and writes a list if there is none. Nobody may use the database.
+func List(t testing.TB, d disk.Disk, folder, collection string, entry register.Entry) {
+	t.Helper()
+	list, err := register.Load(d, folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = list.Change(func(entries map[string]register.Entry) { entries[collection] = entry })
+	if err := errors.Join(err, list.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Collection is the folder of a collection, and what its files are encrypted with.
 type Collection struct {

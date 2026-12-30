@@ -16,8 +16,8 @@ import (
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 func TestCollectionsAreThereAgain(t *testing.T) {
@@ -156,10 +156,10 @@ func TestLinkedCollectionIsInUse(t *testing.T) {
 	for _, name := range []string{"first", "second"} {
 		check(t, os.Mkdir(filepath.Join(top, name), 0o755))
 		check(t, os.Symlink(shared, filepath.Join(top, name, "Fruits")))
-		check(t, register.Create(disk.System{}, filepath.Join(top, name), nil))
 	}
 	databases = append(databases, open(t, disk.System{}, filepath.Join(top, "first"), plain))
 	create(t, databases[0], "Fruits")
+	testdamage.List(t, disk.System{}, filepath.Join(top, "second"), "Fruits", testdamage.InUse)
 	databases = append(databases, open(t, disk.System{}, filepath.Join(top, "second"), plain))
 	create(t, databases[1], "Orders")
 	expectError(t, databases[1], "Fruits", shelf.ErrUnavailable, disk.ErrInUse)
@@ -176,6 +176,7 @@ func TestLinkedEmptyFolderIsInUse(t *testing.T) {
 	for _, name := range []string{"first", "second"} {
 		check(t, os.Mkdir(filepath.Join(top, name), 0o755))
 		check(t, os.Symlink(shared, filepath.Join(top, name, "Fruits")))
+		testdamage.List(t, disk.System{}, filepath.Join(top, name), "Fruits", testdamage.Begun)
 		databases = append(databases, open(t, disk.System{}, filepath.Join(top, name), plain))
 	}
 	create(t, databases[0], "Fruits")
@@ -259,6 +260,7 @@ func TestTwoSimilarCollections(t *testing.T) {
 	for _, file := range files {
 		d.SetContent("db/apple/"+file.Name, d.Content("other/apple/"+file.Name))
 	}
+	testdamage.List(t, d, "db", "apple", testdamage.InUse)
 	opened = open(t, d, "db", plain)
 	expectStates(t, opened, "Apple", "apple")
 	expectCollection(t, opened, "Apple")
@@ -367,6 +369,7 @@ func TestVolumeArrives(t *testing.T) {
 		create(t, used, "Fruits")
 		check(t, used.Close())
 		check(t, os.MkdirAll(filepath.Join(path, "Fruits"), 0o755))
+		testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 		opened := open(t, disk.System{}, path, plain)
 		expectMissing(t, opened, "Fruits")
 		check(t, os.Remove(filepath.Join(path, "Fruits")))
@@ -387,6 +390,7 @@ func TestLookAgain(t *testing.T) {
 		check(t, used.Close())
 		for _, name := range []string{"Fruits", "Empty"} {
 			check(t, os.MkdirAll(filepath.Join(path, name), 0o755))
+			testdamage.List(t, disk.System{}, path, name, testdamage.Begun)
 		}
 		opened := open(t, disk.System{}, path, plain)
 		time.Sleep(time.Second)
@@ -411,9 +415,10 @@ func TestLookNow(t *testing.T) {
 		create(t, used, "Empty")
 		create(t, used, "Link")
 		check(t, used.Close())
-		newDatabase(t, path)
-		check(t, os.Mkdir(filepath.Join(path, "Empty"), 0o755))
+		check(t, os.MkdirAll(filepath.Join(path, "Empty"), 0o755))
 		check(t, os.Symlink("nowhere", filepath.Join(path, "Link")))
+		testdamage.List(t, disk.System{}, path, "Empty", testdamage.Begun)
+		testdamage.List(t, disk.System{}, path, "Link", testdamage.Begun)
 		opened := open(t, disk.System{}, path, plain)
 		// No time passes, so both were just tried.
 		for _, name := range []string{"Empty", "Link"} {
@@ -443,7 +448,10 @@ func TestArrivalsAreAnnounced(t *testing.T) {
 			create(t, used, name)
 		}
 		check(t, used.Close())
-		check(t, errors.Join(os.Mkdir(path, 0o755), register.Create(disk.System{}, path, nil)))
+		check(t, os.Mkdir(path, 0o755))
+		for _, name := range names {
+			testdamage.List(t, disk.System{}, path, name, testdamage.Begun)
+		}
 		arrive := func(name string) {
 			check(t, errors.Join(os.RemoveAll(filepath.Join(path, name)), os.Rename(filepath.Join(original, name), filepath.Join(path, name))))
 			time.Sleep(time.Second)
@@ -510,6 +518,7 @@ func TestVolumeArrivesBeforeAWrite(t *testing.T) {
 	create(t, used, "Fruits")
 	check(t, used.Close())
 	check(t, os.MkdirAll(filepath.Join(path, "Fruits"), 0o755))
+	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 	opened := open(t, disk.System{}, path, plain)
 	check(t, os.Remove(filepath.Join(path, "Fruits")))
 	check(t, os.Rename(filepath.Join(original, "Fruits"), filepath.Join(path, "Fruits")))
@@ -522,9 +531,9 @@ func TestVolumeArrivesBeforeAWrite(t *testing.T) {
 func TestUnusedFolderIsRemoved(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := t.TempDir()
-		newDatabase(t, path)
 		check(t, os.Mkdir(filepath.Join(path, "Empty"), 0o755))
 		check(t, os.Symlink(filepath.Join(path, "nowhere"), filepath.Join(path, "Link")))
+		testdamage.List(t, disk.System{}, path, "Link", testdamage.Begun)
 		opened := open(t, disk.System{}, path, plain)
 		expectStates(t, opened, "!Link")
 		check(t, os.Remove(filepath.Join(path, "Empty")))
@@ -548,8 +557,8 @@ func TestLinkThatLeadsNowhereIsTriedAgain(t *testing.T) {
 		used := open(t, disk.System{}, filepath.Join(top, "original"), plain)
 		create(t, used, "Fruits")
 		check(t, used.Close())
-		newDatabase(t, path)
-		check(t, os.Symlink(away, filepath.Join(path, "Fruits")))
+		check(t, errors.Join(os.Mkdir(path, 0o755), os.Symlink(away, filepath.Join(path, "Fruits"))))
+		testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
 		opened := open(t, disk.System{}, path, plain)
 		expectError(t, opened, "Fruits", shelf.ErrUnavailable, fs.ErrNotExist)
 		expectStates(t, opened, "!Fruits")

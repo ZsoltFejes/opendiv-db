@@ -19,6 +19,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testnetwork"
 )
@@ -343,7 +344,12 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 		case action < 21:
 			switch cause := random.IntN(5); {
 			case cause == 0 && collection != away:
-				reopenMain(func() { loseCollection(t, both.mainFolder, collection) })
+				reopenMain(func() {
+					loseCollection(t, both.mainFolder, collection)
+					if away != "" { // The new list does not have the collection that is away, because its folder is empty.
+						testdamage.List(t, disk.System{}, both.mainFolder, away, testdamage.Begun)
+					}
+				})
 				expected.forAll(collection, expected.forget) // The backup removes them if they are few.
 			case cause == 1 && collection != away:
 				reopenMain(func() { damageDataFiles(folderOf(collection)) })
@@ -363,6 +369,7 @@ func interruptAtRandom(t *testing.T, random *rand.Rand) {
 					}
 					if random.IntN(2) == 0 {
 						forgetCollections(t, both.mainFolder)
+						testdamage.List(t, disk.System{}, both.mainFolder, collection, testdamage.Begun)
 					}
 				})
 				away, arrive = collection, func() {

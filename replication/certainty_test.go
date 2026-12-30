@@ -14,6 +14,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
@@ -146,7 +147,7 @@ func TestEndedListIsNotComplete(t *testing.T) {
 }
 
 // takeVolumeAway puts an empty folder in the place of a collection, as if it was a mount point, while the main copy is closed. arrive brings
-// the volume back. If the main copy does not know the collection, it seems not to exist until then.
+// the volume back. If isKnown is false, the collection seems not to exist until then.
 func (p *pair) takeVolumeAway(t testing.TB, collection string, isKnown bool) (arrive func()) {
 	t.Helper()
 	place, away := p.moveVolume(t, collection, isKnown)
@@ -165,7 +166,7 @@ func (p *pair) bringVolumeBack(t testing.TB, place, away string) {
 }
 
 // moveVolume leaves an empty folder in the place of a collection, and returns where the collection is. If isKnown is false, the main copy also
-// forgets that there was a collection.
+// forgets that there was a collection, and only knows that somebody began to create one.
 func (p *pair) moveVolume(t testing.TB, collection string, isKnown bool) (place, away string) {
 	t.Helper()
 	place, away = filepath.Join(p.mainFolder, collection), filepath.Join(t.TempDir(), "volume")
@@ -175,6 +176,7 @@ func (p *pair) moveVolume(t testing.TB, collection string, isKnown bool) (place,
 		}
 		if !isKnown {
 			forgetCollections(t, p.mainFolder)
+			testdamage.List(t, disk.System{}, p.mainFolder, collection, testdamage.Begun)
 		}
 	})
 	return place, away

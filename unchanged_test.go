@@ -14,6 +14,8 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 func writeIfUnchanged(t testing.TB, collection *opendivdb.Collection, id string, previous opendivdb.Document, value any) opendivdb.Document {
@@ -311,6 +313,7 @@ func TestWriteIfUnchangedInLinkedCollection(t *testing.T) {
 	bob := write(t, database.Collection("Users"), "bob", "old")
 	closeNow(t, database)
 	link(t, "Users", filepath.Join(config.Path, "People"))
+	testdamage.List(t, disk.System{}, config.Path, "People", testdamage.InUse)
 	database = open(t, config)
 	refusals := 0
 	for _, name := range []string{"Users", "People"} {
@@ -363,6 +366,7 @@ func TestWriteIfUnchangedInCollectionThatLeadsNowhere(t *testing.T) {
 	folder := t.TempDir()
 	closeNow(t, open(t, opendivdb.Config{Path: folder}))
 	link(t, "nowhere", filepath.Join(folder, "Users"))
+	testdamage.List(t, disk.System{}, folder, "Users", testdamage.Begun)
 	users := open(t, opendivdb.Config{Path: folder}).Collection("Users")
 	expectRefused(t, folder, users, "bob", opendivdb.Document{}, opendivdb.ErrUnavailable)
 }

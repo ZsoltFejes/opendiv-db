@@ -18,6 +18,7 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 // absences has all ways in which a collection can be missing. The functions return what brings it back.
@@ -260,6 +261,14 @@ func TestMissingList(t *testing.T) {
 	}
 }
 
+// No collection can have a name that is not UTF-8, so the files in such a folder do not say that a list was lost.
+func TestMissingListNextToInvalidName(t *testing.T) {
+	d := newDisk(1)
+	check(t, errors.Join(d.CreateFolder("db"), d.CreateFolder("db/caf\xe9")))
+	d.SetContent("db/caf\xe9/0000000001"+journal.Suffix, []byte{})
+	create(t, open(t, d, "db", plain), "Fruits")
+}
+
 // A database without a list could not be opened any more as soon as it has a collection.
 func TestFirstListCannotBeWritten(t *testing.T) {
 	path := t.TempDir()
@@ -309,6 +318,7 @@ func TestMissingCollectionWithSimilarFolder(t *testing.T) {
 			create(t, f, "Fruits")
 			check(t, f.Close())
 			check(t, os.Rename(filepath.Join(path, "Fruits"), filepath.Join(path, "fruits")))
+			testdamage.List(t, disk.System{}, path, "fruits", testdamage.InUse)
 			expectAbsent(t, path, "Fruits")
 			f = open(t, disk.System{}, path, plain)
 			f.LookNow()
@@ -340,10 +350,7 @@ func TestMissingInReplica(t *testing.T) {
 				_ = takeAway(t, filepath.Join(path, name))
 				check(t, os.RemoveAll(filepath.Join(path, name+".away")))
 			}
-			list, err := register.Load(disk.System{}, path)
-			check(t, err)
-			check(t, list.Change(func(entries map[string]register.Entry) { entries[folder.LostAndFound] = live })) // No collection has this name.
-			check(t, list.Close())
+			testdamage.List(t, disk.System{}, path, folder.LostAndFound, live) // No collection has this name.
 			before := everythingIn(t, path)
 			expectAbsent(t, path, "Fruits", "Nuts")
 			expectUnchanged(t, path, before)
