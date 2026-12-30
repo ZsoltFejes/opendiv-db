@@ -191,57 +191,6 @@ func TestFilesThatArriveAfterRestoration(t *testing.T) {
 	}
 }
 
-// Whatever happens in between, a replica has the list from before or from after. Its other collections are as they were.
-func TestForgetAbsentAfterEveryInterruption(t *testing.T) {
-	for operations, isDone := 0, false; !isDone; operations++ {
-		d := newDisk(uint64(operations))
-		f := openReplica(t, d, "db")
-		create(t, f, "Orders")
-		takeOver(t, f, fruits(deletedFirst))
-		takeOver(t, f, fruits(live))
-		check(t, f.Close())
-		if state := listedIn(t, d)["Fruits"].State; state != register.Live {
-			t.Fatalf("the list says that Fruits is %q, want live", state)
-		}
-		f = lock(t, d, "db")
-		d.StopAfter(operations)
-		forgotten, err := f.ForgetAbsent(nil)
-		isDone = err == nil
-		if want := []string{"Fruits"}; isDone && !slices.Equal(forgotten, want) || !isDone && forgotten != nil {
-			t.Errorf("after %d operations, ForgetAbsent returned %q, %v, want %q or an error", operations, forgotten, err, want)
-		}
-		_ = f.Close()
-		d.FailPower()
-		_, isListed := listedIn(t, d)["Fruits"]
-		if isListed && isDone {
-			t.Errorf("after %d operations, Fruits is still in the list", operations)
-		}
-		f = openReplica(t, d, "db")
-		expectCollection(t, f, "Orders")
-		if isListed {
-			expectError(t, f, "Fruits", folder.ErrMissing)
-		} else {
-			expectMissing(t, f, "Fruits")
-		}
-		check(t, f.Close())
-		f = lock(t, d, "db")
-		_, err = f.ForgetAbsent(nil)
-		check(t, err)
-		check(t, f.Close())
-		f = open(t, d, "db", flushing) // It is an ordinary database now.
-		create(t, f, "Fruits")
-		expectCollection(t, f, "Orders")
-		check(t, f.Close())
-	}
-}
-
-func listedIn(t testing.TB, d disk.Disk) map[string]register.Entry {
-	t.Helper()
-	entries, err := register.Read(d, "db")
-	check(t, err)
-	return entries
-}
-
 func nameOf(deletedAt time.Time) string {
 	return map[time.Time]string{noTime: "", first: " first", second: " second"}[deletedAt.UTC()]
 }

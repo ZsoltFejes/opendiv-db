@@ -115,6 +115,11 @@ func (d databaseFolder) withoutPath(err error) error {
 	return reason
 }
 
+// reasonText is the text of an error of the storage for the log. It leaves out only the paths, so it still says what to do about the error.
+func (d databaseFolder) reasonText(err error) string {
+	return d.withoutPath(errors.New(textWithoutPaths(err))).Error()
+}
+
 // logUnusable names the collections that cannot be used. Otherwise, only clients that ask for them would find out.
 func (d databaseFolder) logUnusable(database *opendivdb.Database, log *slog.Logger) error {
 	collections, err := database.Collections()
@@ -123,7 +128,8 @@ func (d databaseFolder) logUnusable(database *opendivdb.Database, log *slog.Logg
 	}
 	for _, collection := range collections {
 		if collection.Err != nil {
-			log.Warn("a collection cannot be used", "collection", collection.Name, "reason", d.withoutPath(collection.Err))
+			log.Log(context.Background(), levelFor(collection.Err), "a collection cannot be used",
+				"collection", collection.Name, "reason", d.reasonText(collection.Err))
 		}
 	}
 	return nil

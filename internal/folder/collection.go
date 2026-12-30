@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/names"
@@ -242,14 +241,11 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 		return nil, err
 	}
 	before := result.found
-	if f.expects(c.name) {
-		isAbsent := errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
-		if isAbsent {
+	if f.expects(c.name) && isAbsent(found, err) {
+		if found == unknown {
 			return nil, fmt.Errorf("%w (%w)", ErrMissing, err)
 		}
-		if found != unknown && found < withoutJournal {
-			return nil, errors.Join(ErrMissing, err)
-		}
+		return nil, errors.Join(ErrMissing, err)
 	}
 	if c.isRemoved() && least > nothing && found != unknown && found < withoutJournal {
 		return nil, shelf.ErrNotFound // Files of others were left, or the file that is locked.

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -65,7 +67,10 @@ type notCopiedReport struct {
 	named []namedDocument
 }
 
-type namedDocument struct{ collection, id, reason string }
+type namedDocument struct {
+	collection, id, reason string
+	level                  slog.Level
+}
 
 func newStatusLog(log *slog.Logger, started time.Time) *statusLog {
 	return &statusLog{log: log, upToDate: started}
@@ -155,7 +160,9 @@ func (l *statusLog) addNotCopied(status replication.Status, now time.Time) {
 	l.hasCompared, l.notCopied = !status.UpToDate.IsZero(), status.NotCopiedCount
 	report := notCopiedReport{count: status.NotCopiedCount}
 	for _, document := range status.NotCopied {
-		report.named = append(report.named, namedDocument{document.Collection, document.ID, reasonFor(document)})
+		report.named = append(report.named, namedDocument{
+			collection: document.Collection, id: document.ID, reason: reasonFor(document), level: levelFor(document.Reason),
+		})
 	}
 	isSame := report.count == l.loggedNotCopied.count && slices.Equal(report.named, l.loggedNotCopied.named)
 	if isSame && (!l.ending || report.count == 0) || l.mustWait(l.notCopiedReported, now) {
@@ -180,8 +187,17 @@ func (l *statusLog) addNotCopied(status replication.Status, now time.Time) {
 		if document.id != "" { // Otherwise it is the whole collection or a damaged part of it.
 			attributes = append(attributes, "id", document.id)
 		}
-		l.log.Warn("not copied", append(attributes, "reason", document.reason)...)
+		l.log.Log(context.Background(), document.level, "not copied", append(attributes, "reason", document.reason)...)
 	}
+}
+
+// levelFor returns the level of a line that names what cannot be used or copied because of err. A missing collection is an error, on whichever
+// side it is missing, because all of its files are gone although nobody deleted it, so its documents can be lost.
+func levelFor(err error) slog.Level {
+	if errors.Is(err, opendivdb.ErrCollectionMissing) || errors.Is(err, replication.ErrCollectionMissing) {
+		return slog.LevelError
+	}
+	return slog.LevelWarn
 }
 
 const (

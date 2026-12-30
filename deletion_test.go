@@ -333,8 +333,8 @@ func expectMissingCollection(t testing.TB, database *opendivdb.Database, name st
 	_, writeErr := database.Collection(name).Write("apple", 1)
 	for source, err := range map[string]error{"Collections": states[index].Err, "Check": database.Collection(name).Check(), "Write": writeErr} {
 		text := fmt.Sprint(err)
-		if !errors.Is(err, opendivdb.ErrUnavailable) || !strings.Contains(text, "missing") || !strings.Contains(text, "delete the collection") {
-			t.Errorf("%s returned %v, want ErrUnavailable with what the owner can do", source, err)
+		if !errors.Is(err, opendivdb.ErrCollectionMissing) || !errors.Is(err, opendivdb.ErrUnavailable) || !strings.Contains(text, "delete the collection") {
+			t.Errorf("%s returned %v, want ErrCollectionMissing and ErrUnavailable with what the owner can do", source, err)
 		}
 	}
 }

@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -167,5 +169,48 @@ func TestUnusableCollectionsAreNamedAtTheStart(t *testing.T) {
 		started.expectNone("cannot be used", "collection=Fruits")
 		started.expectNone("cannot be used", main.folder)
 		started.expectNone("cannot be used", other.folder)
+	}
+}
+
+// Both programs name what is missing on their own side, and the backup also what is missing on the main copy.
+func TestMissingCollectionsAreErrors(t *testing.T) {
+	t.Parallel()
+	main := newSystem(t, mainSettings)
+	for _, name := range []string{"Damaged", "Lost here", "Lost there"} {
+		main.writeDirectly(name, "apple")
+	}
+	serving := main.serve()
+	other := followed(t, serving)
+	copying := other.start("backup")
+	copying.waitFor("up to date for the first time", "not_copied=0")
+	serving.stop()
+	copying.stop()
+	if err := errors.Join(os.RemoveAll(filepath.Join(main.data(), "Lost here")), os.RemoveAll(filepath.Join(other.data(), "Lost there"))); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*system{main, other} {
+		journals, err := filepath.Glob(filepath.Join(s.data(), "Damaged", "*.journal"))
+		if err != nil || len(journals) == 0 {
+			t.Fatalf("the journals are %q, %v", journals, err)
+		}
+		for _, journal := range journals {
+			writeFile(t, "damaged", journal)
+		}
+	}
+	serving = main.serve()
+	serving.waitFor("level=ERROR", "a collection cannot be used", `collection="Lost here"`, "the collection is missing", "Bring its folder back")
+	serving.waitFor("level=WARN", "a collection cannot be used", "collection=Damaged")
+	other.file = writeFile(t, mainSettings+fmt.Sprintf("  main: %q\n", serving.address("backups can connect")), other.folder, "again.yml")
+	copying = other.start("backup")
+	copying.waitFor("level=ERROR", "a collection cannot be used", `collection="Lost there"`, "the collection is missing", "Bring its folder back")
+	copying.waitFor("level=WARN", "a collection cannot be used", "collection=Damaged")
+	copying.waitFor("level=ERROR", "not copied", `collection="Lost here"`, "missing on the main copy")
+	copying.waitFor("level=ERROR", "not copied", `collection="Lost there"`, "in the backup")
+	copying.waitFor("level=WARN", "not copied", "collection=Damaged")
+	copying.stop()
+	for _, started := range []*program{serving, copying} {
+		if found := started.lines("level=ERROR"); slices.ContainsFunc(found, func(line string) bool { return !strings.Contains(line, `collection="Lost `) }) {
+			t.Errorf("there are other errors in the log: %q", found)
+		}
 	}
 }

@@ -385,7 +385,7 @@ Lines of `serve`:
 | `other users of this computer can read the password, …` | Use `chmod 600` for the file that the line names, unless it is on purpose, for example in Kubernetes. The same line exists for the other secrets and the key of the certificate |
 | `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](#certificates) |
 | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
-| `a collection cannot be used` | The `reason` says why, for example because its volume is not connected. All others work |
+| `a collection cannot be used` | The `reason` says why, for example because its files are damaged. All others work. With `level=ERROR`, the collection is missing: its folder is gone or empty, although nobody deleted the collection. Bring the folder back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
 | `backups can connect` | The port for backups is open |
 | `clients can connect` | Everything is ready |
 | `a collection was deleted`, `a deleted collection was restored`, `a deleted collection was removed for ever` | With the `collection`. After the last one, nothing can bring it back |
@@ -409,12 +409,12 @@ Lines of `backup`:
 
 | `msg` | Meaning |
 |---|---|
-| `starting the backup` | With the `version` and the address of the main copy. Warnings about the secrets can follow, as above |
+| `starting the backup` | With the `version` and the address of the main copy. Warnings about the secrets can follow, as above, and lines `a collection cannot be used`. If a collection is missing here, [When something went wrong](#when-something-went-wrong) says what to do |
 | `connected to the main copy` | The main copy answers. This does not say that everything is copied |
 | `up to date for the first time since the start` | Both copies were compared, and the backup had every change at that moment. `not_copied` is the number of documents that it could not copy |
 | `nothing can be copied at the moment` | `problem` says why. The backup keeps trying |
 | `up to date again` | The end of such an interruption |
-| `some documents could not be copied`, with `, more than are named here` if there are more | One line `not copied` follows for each of the first 10, with `collection`, `id` and `reason`. Without an `id`, it is about a whole collection or a damaged part of it. If the `reason` starts with `in the backup:`, the problem is on this side |
+| `some documents could not be copied`, with `, more than are named here` if there are more | One line `not copied` follows for each of the first 10, with `collection`, `id` and `reason`. Without an `id`, it is about a whole collection or a damaged part of it. With `level=ERROR`, the collection is missing on the main copy or in the backup. If the `reason` starts with `in the backup:`, the problem is on this side |
 | `there are no documents any more that could not be copied` | That is solved |
 | `not up to date for more than an hour` | Repeated every hour. **Raise an alarm** |
 | `stopping` | The last line of the log, unless the program was killed. `not_copied` is a number, or `unknown` if both copies were not compared since the start, or if copying did not end in time |
@@ -560,7 +560,7 @@ After Ctrl+C, the reason is `received a signal: interrupt`.
 ./opendivdb promote --config opendivdb.yml
 ```
 
-It must answer `The backup is an ordinary database now.` **Read the rest of the answer before you go on**, because it is shown only once. If collections were deleted, it names them, how much of their time has passed, and of which there are no documents here. In step 7, `serve` removes those whose time is over by `database.keep_deleted` in the file on this system. If you may still need one of them, choose a longer time first. It also names collections of which there is nothing here. If you moved the folder of one away before, put it back now.
+It must answer `The backup is an ordinary database now.` **Read the rest of the answer before you go on**, because it is shown only once. If collections were deleted, it names them, how much of their time has passed, and of which there are no documents here. In step 7, `serve` removes those whose time is over by `database.keep_deleted` in the file on this system. If you may still need one of them, choose a longer time first. It also names collections of which there is nothing here. They stay missing, so nobody can read or write them. If you have the folder of one, put it back now. If it is lost, delete the collection after step 7 with `opendivdb delete-collection`. Its name can be used again when the time in `database.keep_deleted` is over and nothing is left in the place of the folder.
 
 **7. Start the database** on this system, and wait for `clients can connect`:
 
@@ -604,7 +604,7 @@ And **never delete a folder of a database** before you have looked for the docum
 | The main copy had no power or its system crashed, and it can start again | [After a power failure](#after-a-power-failure) |
 | `document is unreadable` | [Damaged documents](#damaged-documents). After a power failure, go to [that section](#after-a-power-failure) first, because documents can be missing too |
 | Documents or a whole collection are missing on the main copy, for example after a line `not copied` without `id` | [Documents that only the copy has](#documents-that-only-the-copy-has) |
-| A collection is missing `in the backup`, after a line `not copied` | Bring its folder back, for example by connecting its volume. If it went away while `backup` was running, start `backup` again. If it is lost, make sure that the main copy has the collection, stop `backup`, move the whole folder of the backup away, and start `backup` again, so that it gets a fresh copy. Keep the old folder until you have checked the documents of all collections, also of deleted ones, because it can have the only copy of some |
+| A collection is missing `in the backup`, after a line `not copied`, or after `a collection cannot be used` with `level=ERROR` in the log of `backup` | Bring its folder back, for example by connecting its volume. If it went away while `backup` was running, start `backup` again. If it is lost, make sure that the main copy has the collection, stop `backup`, move the whole folder of the backup away, and start `backup` again, so that it gets a fresh copy. Keep the old folder until you have checked the documents of all collections, also of deleted ones, because it can have the only copy of some |
 | Somebody deleted a collection by mistake | [Restore it](#deleting-and-restoring-collections) |
 | Somebody deleted or overwrote documents by mistake | The backup did the same, so only an older copy of its folder has them. For deleted ones, go to [Documents that only the copy has](#documents-that-only-the-copy-has) with that copy. For overwritten ones, read them from it with a program like the one there, and save them again |
 | `the backup is outdated and cannot follow the main copy any more` | [Live backup](#live-backup) says what to do. If the main copy is gone, `promote` still works, with old documents |
@@ -1038,7 +1038,7 @@ Compare with `errors.Is` and not with the text.
 | `opendivdb.ErrInvalidFilter` | The text names the document that has another type in the field, or what is wrong with the query |
 | `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](#damaged-documents). The whole collection cannot be queried until then, but its other documents can be read one by one |
 | `opendivdb.ErrCollectionDeleted` | Somebody deleted the collection. [Restore it](#deleting-and-restoring-collections), or correct the program |
-| `opendivdb.ErrCollectionMissing` | The folder of the collection is gone on the server, although nobody deleted the collection. Bring it back, for example by connecting its volume |
+| `opendivdb.ErrCollectionMissing` | The folder of the collection is gone on the server, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
 | `opendivdb.ErrUnavailable` | The collection cannot be used on the server at the moment. The text says why, for example because its folder cannot be read or its drive had an error. After an error of the drive, `serve` has to be started again |
 | `permission denied` | The user who runs the server may not read or write the folder or the file that the text names |
 | `client.ErrTooLarge` | Make the document smaller, or raise `max_document_size` |
