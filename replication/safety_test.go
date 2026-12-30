@@ -261,7 +261,7 @@ func TestMoreThanHalfMissing(t *testing.T) {
 					if test.kept {
 						both.expectKept(t, test.count, fmt.Sprint(test.missing), fmt.Sprint(test.count),
 							// Whoever does what the text says must not lose anything, whichever side is right.
-							"stop both programs", "put a copy of the folder from the backup in its place", "same encryption key", "stop the backup and move the folder")
+							"stop both programs", "put a copy of the folder from the backup in its place", "same encryption key", howToRebuild)
 					} else {
 						both.expectEqual(t)
 					}
@@ -351,7 +351,7 @@ func TestKeptUntilTheOwnerDecides(t *testing.T) {
 				if err := stop(); err != nil {
 					t.Fatal(err)
 				}
-				both.whileBackupIsClosed(t, func() { removeFolder(t, both.backupFolder, "Fruits") })
+				both.rebuildBackup(t)
 				run(t, both.backup)
 				synctest.Wait()
 				both.expectEqual(t)
@@ -361,6 +361,38 @@ func TestKeptUntilTheOwnerDecides(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The numbers look harmless again, and the backup starts once without the volume of the collection. It must not forget meanwhile that it has
+// the only copy of some documents.
+func TestKeptDocumentsSurviveStartWithoutVolume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newCopiedPair(t, 20)
+		both.lose(t, 15, false)
+		write(t, both.database, "Herbs", "basil", 1)
+		_, stop := both.start(t)
+		both.expectKept(t, 20, "15 of 20")
+		for number := range 12 {
+			write(t, both.database, "Fruits", fmt.Sprint("new ", number), number)
+		}
+		synctest.Wait()
+		var place, away string
+		for _, change := range []func(){
+			func() { place, away = both.moveFromBackup(t) },
+			func() { both.bringVolumeBack(t, place, away) },
+		} {
+			if err := stop(); err != nil {
+				t.Fatal(err)
+			}
+			both.whileBackupIsClosed(t, change)
+			stop = run(t, both.backup)
+			both.nextComparison()
+			if kept := both.backup.replica.Kept(); !slices.Equal(kept, []string{"Fruits"}) {
+				t.Errorf("%q are kept, want Fruits", kept)
+			}
+		}
+		both.expectKept(t, 32, "15 of 32")
+	})
 }
 
 // While a collection cannot be read, nobody knows whether its documents are back.
@@ -677,9 +709,7 @@ func TestMissingDocumentsComeBack(t *testing.T) {
 				})
 			})
 		},
-		"accepted": func(t *testing.T, both *pair) {
-			both.whileBackupIsClosed(t, func() { removeFolder(t, both.backupFolder, "Fruits") })
-		},
+		"accepted": func(t *testing.T, both *pair) { both.rebuildBackup(t) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

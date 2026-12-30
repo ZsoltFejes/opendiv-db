@@ -278,19 +278,26 @@ It still copies new and changed documents of this collection, and follows all ot
 
 - **The whole collection was lost:** Stop both programs. If there still is a folder of the collection on the main copy, move it away. Then copy the one of the backup there, and start both again. This works if both use the same `EncryptionKey` and `Salt`.
 - **Only some documents were lost:** Write them on the main copy again. [Documents that only the copy has](docs/server.md#documents-that-only-the-copy-has) has a program for that.
-- **They were deleted on purpose:** Stop the backup, move the folder of the collection out of it, and start it again. Delete the moved folder when you are sure. If the whole collection is missing and nobody needs it any more, delete it on the main copy with `DeleteCollection` instead.
+- **They were deleted on purpose:** Stop the backup, move its whole folder away, and start it with an empty one, so that it gets a fresh copy. Keep the old folder until you have checked the documents of all collections. If the whole collection is missing and nobody needs it any more, delete it on the main copy with `DeleteCollection` instead. Then the backup needs no fresh copy.
 
 **Smaller losses are followed like any deletion.** So if the main copy may have lost something, for example in a power failure, stop the backup and copy its folder before the main copy runs again. [After a power failure](docs/server.md#after-a-power-failure) describes how to go on.
 
 If documents are damaged on the main copy, the backup reports it and keeps its good versions. If the error names single documents, read them from `backup.Database()` and write them on the main copy again, which repairs them. If it names a part of a collection, that is not enough: replace the folder of the collection by that of the backup, as described in [Damaged documents](docs/server.md#damaged-documents). Never delete a damaged file.
+
+### When a collection is missing in the backup
+
+If the folder of a collection is gone or empty in the backup, although nobody deleted the collection, the same rule applies as on the main copy: it is missing, and using it returns `ErrCollectionMissing`. The backup reports that in `Status`, does not copy the collection again, and follows all others.
+
+- **The folder is only away**, for example with its volume: Bring it back. The backup then copies what changed meanwhile. If the folder went away while the backup was running, start the backup again.
+- **The folder is lost:** Make sure that the main copy has the collection. Then stop the backup, move its whole folder away, and start it with an empty one, so that it gets a fresh copy. Keep the old folder until you have checked the documents of all collections, also of deleted ones, because it can have the only copy of some. Never empty the folder of a single collection.
 
 ### When a collection is deleted
 
 The backup follows `DeleteCollection` and `RestoreCollection`. It removes the files when the main copy has removed its own.
 
 - If the backup missed the whole deletion, it keeps its files and reports that in `Status`. If you do not need them, move the folder of the backup away and start it with an empty one.
-- A backup that starts after a deletion does not get the documents of the deleted collection. Only the main copy can restore it.
-- What was written shortly before a deletion may never arrive in the backup, if that was behind, and neither `Status` nor `WaitForBackup` says so. If you may need the collection after changing over, restore it on the main copy before that.
+- A backup that starts after a deletion does not get the documents of the deleted collection. Only the main copy can restore it. Then the backup reports the collection as [missing](#when-a-collection-is-missing-in-the-backup), and needs a fresh copy to get it. The same happens if the backup never got a document of the collection, because it was empty.
+- What was written shortly before a deletion may never arrive in the backup, if that was behind, and neither `Status` nor `WaitForBackup` says so. If you may need the collection after changing over, restore it on the main copy before that, and look at `Status` afterwards.
 
 ### When the backup was away for too long
 

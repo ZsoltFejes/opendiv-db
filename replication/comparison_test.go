@@ -72,6 +72,12 @@ func (p *pair) whileBackupIsClosed(t testing.TB, change func()) {
 	p.backup.readTime = readTime
 }
 
+// rebuildBackup starts with an empty folder, which is how the owner accepts what the main copy has. The backup must not run.
+func (p *pair) rebuildBackup(t testing.TB) {
+	t.Helper()
+	p.whileBackupIsClosed(t, func() { p.backupFolder = t.TempDir() })
+}
+
 // damage makes a document unreadable in all files of a database without a key.
 func damage(t testing.TB, folder, collection, id string) {
 	t.Helper()

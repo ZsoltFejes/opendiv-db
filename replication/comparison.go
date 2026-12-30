@@ -123,7 +123,7 @@ func (c *comparison) findOwnCollections(context.Context) error {
 	c.unread = nil
 	for _, collection := range collections {
 		if collection.Err != nil {
-			c.skip(collection.Name, fmt.Errorf("in the backup: %w", collection.Err))
+			c.skip(collection.Name, inBackup(collection.Err))
 			continue
 		}
 		c.unread = append(c.unread, collection.Name)
@@ -146,7 +146,7 @@ func (c *comparison) readOwnDocuments(context.Context) error {
 				return err
 			}
 			if err != nil && !isDamage {
-				c.skip(collection, fmt.Errorf("in the backup: %w", err))
+				c.skip(collection, inBackup(err))
 				break
 			}
 			c.damaged[collection] = c.damaged[collection] || isDamage
@@ -447,7 +447,7 @@ func (c *comparison) reportLoss(context.Context) error {
 		case isDamage:
 			document.ID = damage.ID
 		case err != nil:
-			c.skip(collection, fmt.Errorf("in the backup: %w", err))
+			c.skip(collection, inBackup(err))
 			continue
 		}
 		if started.IsZero() {
@@ -493,16 +493,18 @@ func (c *comparison) findLoss(ctx context.Context, collection string) (string, e
 }
 
 const (
+	// rebuildText tells the owner how the backup gets a fresh copy. What it kept in any collection is only in the old folder then.
+	rebuildText = "stop the backup, move its whole folder away, and start it with an empty one. Keep the old folder until you have checked the " +
+		"documents of all collections, because it can have the only copy of some"
 	// keptText tells the owner what to do about documents that the backup keeps.
 	keptText = "If they were lost, stop both programs, move the folder of the collection out of the main " +
 		"copy if it is still there, and put a copy of the folder from the backup in its place. Both need the same encryption key for " +
-		"that. If they were deleted on purpose, stop the backup and move the folder of the collection out of it"
+		"that. If they were deleted on purpose, " + rebuildText
 	// keptDamageText does the same if a part of the collection is damaged in the backup. A copy of its folder would bring the damage to
 	// the main copy.
 	keptDamageText = "The backup does not repair its damaged part of the collection, because that can have the only copy of something that " +
 		"the main copy lost. If documents were lost, write them to the main copy again, for example those that the backup can still read. " +
-		"When the main copy has everything that you need, stop the backup, move the folder of the collection out of it, and start it again. " +
-		"It then copies what the main copy has of the collection"
+		"When the main copy has everything that you need, " + rebuildText
 )
 
 // repair ends the damage of all parts of the backup that are complete again. While it keeps documents of a collection, a damaged part can have
@@ -540,8 +542,8 @@ func (c *comparison) repair() error {
 	return nil
 }
 
-// finish repairs what is damaged in the backup, and forgets that documents were kept in collections where nothing is missing any more: either
-// the main copy has them again, or the owner removed them here. Collections that could not be compared completely stay as they are.
+// finish repairs what is damaged in the backup, and forgets that documents were kept in collections where nothing is missing any more, because
+// the main copy has them again. Collections that could not be compared completely stay as they are.
 func (c *comparison) finish() error {
 	if len(c.repairs.parts) > 0 && c.follower.behind {
 		return nil // The next changes can say that something of a damaged part is missing.

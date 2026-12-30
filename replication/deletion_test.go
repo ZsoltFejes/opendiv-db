@@ -190,6 +190,9 @@ func (p *pair) expectMissed(t testing.TB, documents int) {
 	if found, err := p.backup.Database().Collection("Fruits").Documents(); documents != len(found) {
 		t.Errorf("the backup has %d documents, %v", len(found), err)
 	}
+	if kept := p.backup.replica.Kept(); !slices.Equal(kept, []string{"Fruits"}) {
+		t.Errorf("%q are kept, want Fruits", kept)
+	}
 }
 
 // While the backup is away, anything can happen to a name. It removes files only if it heard of exactly the deletion that ended meanwhile.
@@ -281,17 +284,25 @@ func TestBackupIsAway(t *testing.T) {
 	}
 }
 
+// A restored collection of which the backup never had anything is missing there, until the backup is rebuilt.
 func TestBackupNeverHadTheDocuments(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		both := newPair(t)
 		write(t, both.database, "Fruits", "apple", 1)
 		deleteCollection(t, both.database, "Fruits")
-		both.start(t)
+		_, stop := both.start(t)
 		both.expectSame(t)
 		if deleted := deletedIn(t, both.backup.Database())["Fruits"]; deleted.Documents != -1 || !deleted.IsMissing {
 			t.Errorf("the deletion is %+v", deleted)
 		}
 		restoreCollection(t, both.database, "Fruits")
+		synctest.Wait()
+		expectOneReport(t, both.backup, "Fruits", "in the backup: ")
+		if err := stop(); err != nil {
+			t.Fatal(err)
+		}
+		both.rebuildBackup(t)
+		run(t, both.backup)
 		synctest.Wait()
 		both.expectSame(t)
 		if _, err := both.backup.Database().Collection("Fruits").Document("apple"); err != nil {
@@ -450,6 +461,69 @@ func TestCollectionGoesMissingWhileItIsUsed(t *testing.T) {
 		if status.NotCopiedCount != 1 || !errors.Is(status.NotCopied[0].Reason, ErrCollectionMissing) || status.NotCopied[0].ID != "" {
 			t.Errorf("the status is %+v, want only that the collection is missing", status)
 		}
+	})
+}
+
+// moveFromBackup leaves an empty folder in the place of Fruits in the backup, and returns where the collection is.
+func (p *pair) moveFromBackup(t testing.TB) (place, away string) {
+	t.Helper()
+	place, away = filepath.Join(p.backupFolder, "Fruits"), filepath.Join(t.TempDir(), "volume")
+	if err := errors.Join(os.Rename(place, away), os.Mkdir(place, 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	return place, away
+}
+
+// The backup misses a collection. It follows the others, and copies nothing into the place in which the volume can be again.
+func TestBackupReportsItsMissingCollection(t *testing.T) {
+	for name, isRunning := range map[string]bool{"at the start": false, "while it runs": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				both := newCopiedPair(t, 20)
+				var place string
+				if isRunning {
+					both.start(t)
+					place, _ = both.moveFromBackup(t)
+				} else {
+					both.whileBackupIsClosed(t, func() { place, _ = both.moveFromBackup(t) })
+					both.start(t)
+				}
+				write(t, both.database, "Fruits", "new", 1)
+				write(t, both.database, "Orders", "first", 1)
+				for range 2 {
+					both.nextComparison() // It also notices that the folder of an open collection is gone.
+					expectOneReport(t, both.backup, "Fruits", "in the backup: ")
+					expectOneReport(t, both.backup, "Fruits", "Collections can only be deleted on the main copy. If there is no folder to bring back, "+howToRebuild)
+					if status := both.backup.Status(); status.NotCopiedCount == 1 && !errors.Is(status.NotCopied[0].Reason, opendivdb.ErrCollectionMissing) {
+						t.Errorf("the reason is %v, want ErrCollectionMissing", status.NotCopied[0].Reason)
+					}
+				}
+				if _, err := both.backup.Database().Collection("Orders").Document("first"); err != nil {
+					t.Errorf("the other collection was not followed: %v", err)
+				}
+				if entries, err := os.ReadDir(place); err != nil || len(entries) != 0 {
+					t.Errorf("the folder of the missing collection has %v, %v", entries, err)
+				}
+			})
+		})
+	}
+}
+
+// A volume can arrive in the backup at any time, and what changed meanwhile is copied.
+func TestVolumeOfBackupComesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		both := newCopiedPair(t, 20)
+		var place, away string
+		both.whileBackupIsClosed(t, func() { place, away = both.moveFromBackup(t) })
+		both.start(t)
+		write(t, both.database, "Fruits", "new", 1)
+		remove(t, both.database, "Fruits", "000")
+		synctest.Wait()
+		expectOneReport(t, both.backup, "Fruits", "in the backup: ")
+		both.bringVolumeBack(t, place, away)
+		both.nextComparison()
+		both.nextComparison()
+		both.expectEqual(t)
 	})
 }
 
@@ -1234,25 +1308,6 @@ func TestDeletionAfterBlockedRemoval(t *testing.T) {
 		}
 		steps.followChangesNow(t)
 		both.expectSameMarks(t)
-	})
-}
-
-// Whoever does not need what the backup kept can also move only the folder of the collection out of it. Then nothing is kept any more.
-func TestMissedCollectionIsMovedAway(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		both := newCopiedPair(t, 20)
-		deleteCollection(t, both.database, "Fruits")
-		letTimePass()
-		stopServer, stopBackup := both.start(t)
-		both.expectMissed(t, 20)
-		if kept := both.backup.replica.Kept(); !slices.Equal(kept, []string{"Fruits"}) {
-			t.Errorf("%q are kept, want Fruits", kept)
-		}
-		stopBoth(t, stopServer, stopBackup)
-		both.whileBackupIsClosed(t, func() { removeFolder(t, both.backupFolder, "Fruits") })
-		both.start(t)
-		both.nextComparison()
-		both.expectSame(t) // This includes that nothing is kept.
 	})
 }
 

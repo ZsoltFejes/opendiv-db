@@ -204,26 +204,24 @@ func TestMissingCollectionWithSimilarFolder(t *testing.T) {
 	}
 }
 
-// The owner of a backup moves the folder of a collection away so that everything in it is copied again.
+// In a replica, a collection that is copied again into the place of its volume would hide that something is missing.
 func TestMissingInReplica(t *testing.T) {
-	for _, collection := range []string{"Fruits", "fruits"} {
-		path := t.TempDir()
-		f := open(t, disk.System{}, path, plain)
-		create(t, f, "Fruits")
-		create(t, f, "Orders")
-		check(t, f.Close())
-		check(t, os.Rename(filepath.Join(path, "Fruits"), path+".away"))
-		f = lock(t, disk.System{}, path)
-		f.SetReplica()
-		check(t, f.OpenCollections(plain))
-		expectStates(t, f, "Orders")
-		expectMissing(t, f, "Fruits")
-		create(t, f, collection)
-		if collection == "Fruits" {
-			expectStates(t, f, "Fruits", "Orders")
-		} else {
-			expectStates(t, f, "Orders", "fruits")
-		}
+	for name, takeAway := range absences {
+		t.Run(name, func(t *testing.T) {
+			path := t.TempDir()
+			f := openReplica(t, disk.System{}, path)
+			create(t, f, "Fruits")
+			create(t, f, "Orders")
+			check(t, f.Close())
+			_ = takeAway(t, filepath.Join(path, "Fruits"))
+			check(t, os.RemoveAll(filepath.Join(path, "Fruits.away")))
+			f = openReplica(t, disk.System{}, path)
+			before := everythingIn(t, path)
+			expectStates(t, f, "!Fruits", "Orders")
+			expectError(t, f, "Fruits", folder.ErrMissing, shelf.ErrUnavailable)
+			expectOccupied(t, f, "fruits", "Fruits")
+			expectUnchanged(t, path, before)
+		})
 	}
 }
 

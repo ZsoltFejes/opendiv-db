@@ -204,7 +204,11 @@ func (f *Folder) hasFiles(name string, own register.Entry) bool {
 	f.mutex.RLock()
 	defer f.mutex.RUnlock()
 	known := f.collections[name]
-	return known != nil && !errors.Is(known.latest.Load().err, shelf.ErrNotFound)
+	if known == nil {
+		return false
+	}
+	err := known.latest.Load().err
+	return !errors.Is(err, shelf.ErrNotFound) && !errors.Is(err, ErrMissing)
 }
 
 // takeDeletion deletes the collection like the main copy did. It is called with opening held.

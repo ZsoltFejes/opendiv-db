@@ -165,15 +165,10 @@ func (r *Replica) forgetNotes(marks []CollectionMark) error {
 	for _, mark := range marks {
 		isDeleted[mark.Collection] = mark.State != MarkLive
 	}
-	// The owner can also have moved the folder out of the replica, which does not change the list.
-	isGone := func(name string) bool {
-		return entries[name].State == register.Gone ||
-			isDeleted[name] && errors.Is(r.database.Collection(name).Check(), ErrNotFound)
-	}
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	state := r.identity.State()
-	kept := slices.DeleteFunc(r.Kept(), isGone)
+	kept := slices.DeleteFunc(r.Kept(), func(name string) bool { return entries[name].State == register.Gone })
 	missing := slices.DeleteFunc(r.MissingOnMain(), func(name string) bool { return isDeleted[name] })
 	if len(kept) == len(state.Kept) && len(missing) == len(state.Missing) {
 		return nil

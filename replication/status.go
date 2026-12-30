@@ -32,8 +32,9 @@ type Status struct {
 // collection, or only a part of it if Reason is an opendivdb.DamageError. Reason says if that part is damaged in the backup and
 // not on the main copy. The backup repairs that itself at the end of a comparison, as soon as it has everything again that the main copy has
 // there. If it cannot do that because it keeps documents that are missing on the main copy, there is another entry for the whole collection,
-// which says what to do. If the main copy misses the collection, Reason is ErrCollectionMissing. A deleted collection has no entry, also if its
-// last documents before the deletion were not copied. It has one if the main copy removed it for ever before the backup heard of the deletion.
+// which says what to do. If the main copy misses the collection, Reason is ErrCollectionMissing, and if the backup
+// misses it, opendivdb.ErrCollectionMissing. A deleted collection has no entry, also if its last documents before the deletion were not
+// copied. It has one if the main copy removed it for ever before the backup heard of the deletion.
 type NotCopied struct {
 	Collection, ID string
 	Reason         error

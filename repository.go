@@ -154,7 +154,7 @@ func (r *repository) use(collection string, find func(name string) (*shelf.Shelf
 		}
 		err = do(opened)
 		switch {
-		case errors.Is(err, shelf.ErrMoved) && !r.isReadOnly && r.folder.CheckPlace() == nil:
+		case errors.Is(err, shelf.ErrMoved) && r.folder.CheckPlace() == nil:
 			// Its files are open, so nobody looked for the folder before.
 			return movedError(err, opened.CheckFolder())
 		case !errors.Is(err, shelf.ErrClosed) || opened == before:

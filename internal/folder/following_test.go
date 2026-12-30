@@ -212,12 +212,17 @@ func TestForgetAbsentAfterEveryInterruption(t *testing.T) {
 		}
 		_ = f.Close()
 		d.FailPower()
-		if _, isListed := listedIn(t, d)["Fruits"]; isListed && isDone {
+		_, isListed := listedIn(t, d)["Fruits"]
+		if isListed && isDone {
 			t.Errorf("after %d operations, Fruits is still in the list", operations)
 		}
 		f = openReplica(t, d, "db")
 		expectCollection(t, f, "Orders")
-		expectMissing(t, f, "Fruits")
+		if isListed {
+			expectError(t, f, "Fruits", folder.ErrMissing)
+		} else {
+			expectMissing(t, f, "Fruits")
+		}
 		check(t, f.Close())
 		f = lock(t, d, "db")
 		_, err = f.ForgetAbsent(nil)
@@ -476,7 +481,7 @@ func TestReplicaLostItsList(t *testing.T) {
 	expectCollection(t, f, "Fruits")
 }
 
-// The owner of a replica moves folders away to get a fresh copy. Then nothing was missed.
+// A replica that misses the collection itself keeps no copy of it, so it must not say so.
 func TestMissedDeletionWithoutFiles(t *testing.T) {
 	path := t.TempDir()
 	f := openReplica(t, disk.System{}, path)
@@ -490,7 +495,7 @@ func TestMissedDeletionWithoutFiles(t *testing.T) {
 	if taken := takeOver(t, f, fruits(goneFirst)); len(taken.Missed)+len(taken.Removed) != 0 {
 		t.Errorf("TakeOver did %+v", taken)
 	}
-	create(t, f, "Fruits")
+	expectError(t, f, "Fruits", folder.ErrMissing)
 }
 
 // The replica has another ID than the main copy, and must find its own files with it when they are removed.
