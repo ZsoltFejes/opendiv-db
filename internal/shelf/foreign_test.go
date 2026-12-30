@@ -27,8 +27,16 @@ import (
 
 const otherFolder = "db/Other"
 
+// named returns the settings with the keys of the collection in this folder, like a database does.
+func named(settings shelf.Settings, folder string) shelf.Settings {
+	if keys, isEncrypted := settings.Keys.(*encryption.Keys); isEncrypted {
+		settings.Keys = keys.ForCollection(folder)
+	}
+	return settings
+}
+
 // eachPair calls test with a disk that has two collections with the same names of files and the same IDs of documents, whose content is mine
-// and them. Whoever puts a file of one into the other one must not get the wrong content.
+// and them. Whoever puts a file of one into the other one must not get the wrong content. The settings are those of the collection with mine.
 func eachPair(t *testing.T, fileCount int, test func(t *testing.T, d *simulated.Disk, settings shelf.Settings, ids []string)) {
 	keys, err := encryption.NewKeys(strings.Repeat("k", 26), "")
 	check(t, err)
@@ -43,7 +51,7 @@ func eachPair(t *testing.T, fileCount int, test func(t *testing.T, d *simulated.
 				settings.Keys = used
 				var ids []string
 				for one, content := range map[string]string{folder: "mine", otherFolder: "them"} {
-					s, err := shelf.Open(d, one, settings)
+					s, err := shelf.Open(d, one, named(settings, one))
 					check(t, err)
 					ids = append(slices.Sorted(maps.Keys(split(t, s, fileCount))), "a", "b", "c") // One file needs no other documents.
 					for _, id := range ids {
@@ -52,7 +60,7 @@ func eachPair(t *testing.T, fileCount int, test func(t *testing.T, d *simulated.
 					check(t, end(s))
 				}
 				d.Restart()
-				test(t, d, settings, ids)
+				test(t, d, named(settings, folder), ids)
 			})
 		}
 	}
@@ -137,7 +145,7 @@ func TestCopiedAndRemovedFiles(t *testing.T) {
 						continue
 					}
 					name := map[record.FileKind]string{record.Journal: journal.Name(number), record.DataFile: datafile.Name(number)}[kind]
-					encoded, err := record.NewHeader(kind, number, record.CollectionID{4, 5, 6}).Encode(settings.Keys)
+					encoded, err := record.NewHeader(kind, number, record.CollectionID{4, 5, 6}).Encode(named(settings, "db/Another").Keys)
 					check(t, err)
 					d.SetContent(folder+"/"+name, encoded)
 					added = append(added, name)
@@ -233,7 +241,7 @@ func TestForeignFileOfRunningCollection(t *testing.T) {
 	eachPair(t, 1, func(t *testing.T, d *simulated.Disk, settings shelf.Settings, ids []string) {
 		s, err := shelf.Open(d, folder, settings)
 		check(t, err)
-		other, err := shelf.Open(d, otherFolder, settings)
+		other, err := shelf.Open(d, otherFolder, named(settings, otherFolder))
 		check(t, err)
 		for _, one := range []*shelf.Shelf{s, other} {
 			write(t, one, "new", map[bool]string{true: "mine", false: "them"}[one == s])
@@ -268,7 +276,7 @@ func TestOneOfTwoJournalsIsForeign(t *testing.T) {
 		eachPair(t, 4, func(t *testing.T, d *simulated.Disk, settings shelf.Settings, ids []string) {
 			for _, one := range []string{folder, otherFolder} {
 				hook := &flushHook{Disk: d}
-				s, err := shelf.Open(hook, one, settings)
+				s, err := shelf.Open(hook, one, named(settings, one))
 				check(t, err)
 				content := map[string]string{folder: "mine", otherFolder: "them"}[one]
 				for number := 0; !s.IsJournalFull(); number++ {
@@ -297,6 +305,45 @@ func TestOneOfTwoJournalsIsForeign(t *testing.T) {
 			expectMine(t, d, settings, ids)
 		})
 	}
+}
+
+// A copy of a folder has the same ID, so only the name tells its files apart.
+func TestFilesOfAnotherName(t *testing.T) {
+	eachPair(t, 1, func(t *testing.T, d *simulated.Disk, settings shelf.Settings, ids []string) {
+		if _, isEncrypted := settings.Keys.(*encryption.Keys); !isEncrypted {
+			return // Without a key, a collection does not know its name.
+		}
+		const copied = "db/Copied"
+		all := append(files(t, d, journal.Suffix), files(t, d, datafile.Suffix)...)
+		check(t, d.CreateFolder(copied))
+		for _, path := range all {
+			d.SetContent(copied+"/"+filepath.Base(path), d.Content(path))
+		}
+		before := allFiles(t, d)
+		if _, err := shelf.Open(d, copied, named(settings, copied)); !errors.Is(err, shelf.ErrOtherName) || errors.Is(err, record.ErrWrongKey) {
+			t.Errorf("Open of the copy returned %v, want ErrOtherName", err)
+		}
+		if err := shelf.CheckKey(d, copied, idOf(t, d, copied), named(settings, copied).Keys); !errors.Is(err, shelf.ErrOtherName) {
+			t.Errorf("CheckKey returned %v, want ErrOtherName", err)
+		}
+		if !maps.Equal(allFiles(t, d), before) {
+			t.Error("Open changed the files")
+		}
+		d.Restart()
+		// A single file with the ID of this collection and the key of another name gets into it.
+		path := files(t, d, datafile.Suffix)[0]
+		own := d.Content(path)
+		header, err := record.DecodeHeader(own, settings.Keys)
+		check(t, err)
+		encoded, err := header.Encode(named(settings, copied).Keys)
+		check(t, err)
+		d.SetContent(path, append(encoded, own[record.HeaderSize:]...))
+		if err := expectNamed(t, d, settings); !errors.Is(err, shelf.ErrOtherName) {
+			t.Errorf("with a file of another name, Open returned %v, want ErrOtherName", err)
+		}
+		d.SetContent(path, own)
+		expectMine(t, d, settings, ids)
+	})
 }
 
 // Without a journal, nobody knows which data files there were.

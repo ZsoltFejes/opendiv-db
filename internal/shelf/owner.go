@@ -16,6 +16,9 @@ import (
 // ErrUncertain reports that nobody can say whether all files in a folder belong to the same collection.
 var ErrUncertain = errors.New("it is not certain that the files belong to the collection")
 
+// ErrOtherName reports that the files belong to a collection with another name. The key of the database is right then.
+var ErrOtherName = errors.New("the files belong to a collection with another name, so somebody exchanged or renamed the folders")
+
 // ownFile is a file whose name can be that of a file of a collection.
 type ownFile struct {
 	name      string
@@ -129,7 +132,7 @@ func IDOf(d disk.Disk, folder string) (record.CollectionID, error) {
 	return found, nil
 }
 
-// CheckKey returns nil if a file of a collection has the key, record.ErrWrongKey if there are only files with another one, and another error if
+// CheckKey returns nil if a file of a collection has the key, record.ErrWrongKey or ErrOtherName if there are only others, and another error if
 // nobody can say that. Files of other collections in the folder do not count. It changes nothing and needs no lock.
 func CheckKey(d disk.Disk, folder string, id record.CollectionID, keys record.Keys) error {
 	files, err := readable(d, folder)
@@ -143,15 +146,19 @@ func CheckKey(d disk.Disk, folder string, id record.CollectionID, keys record.Ke
 			if err == nil && found != id {
 				err = fmt.Errorf("%w: the file has the ID %x", ErrUncertain, found)
 			}
-			if err == nil {
-				_, err = record.DecodeHeader(header, keys)
+			if err != nil {
+				return err
+			}
+			decoded, err := record.DecodeHeader(header, keys)
+			if err == nil && decoded.HasOtherName {
+				err = ErrOtherName
 			}
 			return err
 		})
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, record.ErrWrongKey) {
+		if errors.Is(err, record.ErrWrongKey) || errors.Is(err, ErrOtherName) {
 			result = err
 		}
 	}

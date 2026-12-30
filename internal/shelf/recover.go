@@ -212,7 +212,7 @@ func (r *recovery) openDataFile(number uint64) (*datafile.File, error) {
 		if header, err = datafile.ReadHeader(s.disk, s.folder, number, s.settings.Keys); err != nil {
 			return nil, err
 		}
-		if header.Collection != s.id {
+		if !s.isOwn(header) {
 			return nil, fmt.Errorf("%s belongs to another collection", datafile.Name(number))
 		}
 	}

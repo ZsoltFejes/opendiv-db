@@ -307,12 +307,12 @@ func (f *Folder) isOpened() bool {
 	return f.settings != nil
 }
 
-// checkKey returns an error if some collections have another key and none could be opened.
+// checkKey returns an error if some collections have another key and no other one shows that the key is right.
 func checkKey(collections []*collection) error {
 	var wrong []string
 	for _, one := range collections {
 		latest := one.latest.Load()
-		if latest.shelf != nil {
+		if latest.provesKey() {
 			return nil
 		}
 		if errors.Is(latest.err, record.ErrWrongKey) {
@@ -336,7 +336,7 @@ func (f *Folder) checkKeyOfDeleted(collections map[string]*collection) error {
 	isUncertain := false
 	for name, one := range collections {
 		latest := one.latest.Load()
-		if latest.shelf != nil {
+		if latest.provesKey() {
 			return nil
 		}
 		if CheckCollection(name) != nil {
@@ -348,7 +348,7 @@ func (f *Folder) checkKeyOfDeleted(collections map[string]*collection) error {
 		}
 		err := withoutPanic(func() error { return shelf.CheckKey(f.disk, filepath.Join(f.path, name), id, one.settings(name).Keys) })
 		switch {
-		case err == nil:
+		case err == nil || errors.Is(err, shelf.ErrOtherName):
 			return nil
 		case latest.deletion == nil:
 			isWrong := errors.Is(err, record.ErrWrongKey)
@@ -374,7 +374,7 @@ func (f *Folder) checkKeyFor(wanted string, found content) error {
 	unopened := ""
 	for name, one := range f.collections {
 		latest := one.latest.Load()
-		if latest.shelf != nil {
+		if latest.provesKey() {
 			return nil
 		}
 		showsNoMore := latest.found == unfinished || latest.found == found

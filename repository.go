@@ -46,7 +46,7 @@ type repository struct {
 }
 
 // newRepository opens the collections of a locked folder. After an error, the folder must still be closed.
-func newRepository(locked *folder.Folder, keys record.Keys, config Config, isReadOnly bool) (*repository, error) {
+func newRepository(locked *folder.Folder, keysFor func(collection string) record.Keys, config Config, isReadOnly bool) (*repository, error) {
 	r := &repository{
 		folder:     locked,
 		changes:    newChangeNotices(),
@@ -82,7 +82,7 @@ func newRepository(locked *folder.Folder, keys record.Keys, config Config, isRea
 	}
 	err := locked.OpenCollections(func(collection string) shelf.Settings {
 		return shelf.Settings{
-			Keys:        keys,
+			Keys:        keysFor(collection),
 			FlushWrites: config.FlushWrites,
 			Budget:      budget,
 			Changed:     func(id string) { r.changes.announce(DocumentName{Collection: collection, ID: id}) },
