@@ -297,6 +297,9 @@ func TestCopyCannotBeOpened(t *testing.T) {
 		if _, err := register.Load(denied, folder); !errors.Is(err, fs.ErrPermission) || errors.Is(err, register.ErrUnreadable) {
 			t.Errorf("Load returned %v, want the error of the disk", err)
 		}
+		if err := register.Create(denied, folder, nil); !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("Create returned %v, want the error of the disk", err)
+		}
 		expectCopies(t, d, later)
 	}
 }
@@ -344,6 +347,34 @@ func TestNewerVersion(t *testing.T) {
 				expectCopies(t, d, contents)
 			}
 		}
+	}
+}
+
+// A new list knows less than one that is there, for example not what was deleted.
+func TestCreateNextToAnotherList(t *testing.T) {
+	d, _, later, _, _ := twoVersions(t)
+	newer := register.Encode(5, 9, []byte("a format that nobody knows yet"))
+	for name, test := range map[string]struct {
+		contents [2][]byte
+		want     error
+	}{
+		"both copies":                    {later, register.ErrReadable},
+		"one next to a damaged one":      {[2][]byte{damaged(later[0], 60, 1), later[1]}, register.ErrReadable},
+		"only one":                       {[2][]byte{later[0], nil}, register.ErrReadable},
+		"a newer one next to a readable": {[2][]byte{later[0], newer}, register.ErrNewerVersion},
+		"a newer one next to a damaged":  {[2][]byte{newer, damaged(later[1], 60, 1)}, register.ErrNewerVersion},
+		"a newer one and nothing else":   {[2][]byte{nil, newer}, register.ErrNewerVersion},
+	} {
+		setCopies(d, test.contents)
+		d.Restart()
+		before := d.Operations()
+		if err := register.Create(d, folder, map[string]register.Entry{"Orders": {State: register.Live}}); !errors.Is(err, test.want) {
+			t.Errorf("%s: Create returned %v, want %v", name, err, test.want)
+		}
+		if d.Operations() != before {
+			t.Errorf("%s: Create changed something", name)
+		}
+		expectCopies(t, d, test.contents)
 	}
 }
 
