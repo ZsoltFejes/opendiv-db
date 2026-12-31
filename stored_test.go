@@ -328,6 +328,33 @@ func TestFolderWithoutPermission(t *testing.T) {
 	expectCollections(t, database, "!Fruits")
 }
 
+// Without permission to list the folder of an open collection, its documents can still be read, written and deleted.
+func TestChangesInFolderThatCannotBeListed(t *testing.T) {
+	folder := t.TempDir()
+	fruits := open(t, opendivdb.Config{Path: folder}).Collection("Fruits")
+	write(t, fruits, "apple", 1)
+	write(t, fruits, "pear", 1)
+	path := filepath.Join(folder, "Fruits")
+	if err := os.Chmod(path, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(path, 0o755)
+	if _, err := os.ReadDir(path); err == nil {
+		t.Skip("this user can read everything")
+	}
+	if err := fruits.Delete("pear"); err != nil {
+		t.Errorf("deleting: %v", err)
+	}
+	write(t, fruits, "apple", 2)
+	documents, err := fruits.Documents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(documents) != 1 || documents[0].ID != "apple" || string(documents[0].Data) != "2" {
+		t.Errorf("the collection has %+v, want only the changed apple", documents)
+	}
+}
+
 func TestSource(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir()}
 	database := open(t, config)

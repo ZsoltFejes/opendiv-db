@@ -276,6 +276,73 @@ func TestVolumeThatHangsDoesNotDelayFlushes(t *testing.T) {
 	})
 }
 
+// hangingDisk does not answer when somebody looks into one folder, like a network volume whose server is away.
+type hangingDisk struct {
+	disk.Disk
+	place   string
+	isAway  atomic.Bool
+	waiting chan struct{}
+	back    chan struct{}
+}
+
+func (d *hangingDisk) Entries(path string) ([]disk.Entry, error) {
+	if path == d.place && d.isAway.Load() {
+		select {
+		case d.waiting <- struct{}{}:
+		default:
+		}
+		<-d.back
+	}
+	return d.Disk.Entries(path)
+}
+
+// While a volume does not answer, Close does not end, because a call is still looking into it. The other collections can be used meanwhile,
+// and a program that closes the database then loses nothing.
+func TestVolumeThatDoesNotAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDisk()
+		for _, path := range []string{"/db", "/db/Slow"} { // The empty folder can be the place of a volume.
+			if err := d.CreateFolder(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		volume := &hangingDisk{Disk: d, place: "/db/Slow", waiting: make(chan struct{}, 1), back: make(chan struct{})}
+		database := openInside(t, volume, Config{})
+		writeInside(t, database, "Herbs", "basil", 1)
+		time.Sleep(2 * time.Second) // Listing the collections looks into a folder again only after a second.
+
+		volume.isAway.Store(true)
+		listed, closed := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := database.Collections()
+			listed <- err
+		}()
+		<-volume.waiting
+		writeInside(t, database, "Fruits", "apple", 1)
+		go func() { closed <- database.Close() }()
+		select {
+		case err := <-listed:
+			t.Errorf("Collections returned %v while the disk did not answer", err)
+			listed <- err
+		case err := <-closed:
+			t.Errorf("Close returned %v while the disk did not answer", err)
+			closed <- err
+		case <-time.After(time.Minute):
+		}
+
+		close(volume.back)
+		if err := errors.Join(<-listed, <-closed); err != nil {
+			t.Errorf("after the volume was back: %v", err)
+		}
+		again := openInside(t, d, Config{})
+		for collection, id := range map[string]string{"Herbs": "basil", "Fruits": "apple"} {
+			if _, err := again.Collection(collection).Document(id); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+}
+
 func TestWorkIsTriedAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var attempts atomic.Int64

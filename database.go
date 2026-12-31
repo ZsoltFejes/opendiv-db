@@ -10,8 +10,8 @@
 //	documents, err := fruits.Where("Count", ">", 2).OrderBy("Name", opendivdb.Ascending).Documents()
 //
 // If several programs need the same database, one offers it with the package server or is the command opendivdb, and the
-// others use the package client, which has the same methods. The package replication keeps a live backup. Source, Replica,
-// WatchChanges and what else is about copying exist for it, and most programs don't need them.
+// others use the package client, which has the same methods. Source, Replica, WatchChanges and what else is about copying are
+// for keeping a backup, and most programs don't need them.
 package opendivdb
 
 import (
