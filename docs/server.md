@@ -1,6 +1,6 @@
 # opendiv-db as a server
 
-The program `opendivdb` offers a database to several programs over the network. Go programs use it with the package `client`, the SDK, which has the same methods as the package `opendivdb`. The connection is always encrypted.
+The program `opendivdb` offers a database to several programs over the network. Go programs use it with the package `client`, the SDK, which has the same methods as the package `opendivdb`. The connection is always encrypted. What the database needs, and what to do when something went wrong, is described in [Running the database](operations.md).
 
 - [First steps](#first-steps)
 - [The SDK](#the-sdk)
@@ -8,7 +8,6 @@ The program `opendivdb` offers a database to several programs over the network. 
 - [Certificates](#certificates)
 - [Starting, stopping and the log](#starting-stopping-and-the-log)
 - [Deleting and restoring collections](#deleting-and-restoring-collections)
-- [When something went wrong](#when-something-went-wrong)
 - [Containers](#containers)
 - [Offering the database of a Go program](#offering-the-database-of-a-go-program)
 - [Speed and limits](#speed-and-limits)
@@ -303,7 +302,7 @@ For the default of a number, leave out its line. 0 is an error.
 | `database.encryption_key_file`, `database.salt_file` | Files with the encryption key, at least 26 characters, and the salt. |
 | `database.encrypted` | Write `false` if the documents should not be encrypted. Otherwise, nothing starts without an encryption key, because a key cannot be added later. |
 | `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot undo it. Default: `false`, which is faster, but a power failure can undo the newest changes, usually those of about the last second. See [What survives what](durability.md). Recommended for a server, because several programs rely on it. |
-| `database.memory_limit` | Memory for finding documents quickly, in MB. Default: 64. With less than all documents need, reading becomes slower. Queries, and starting after a crash, need more on top of it, see [Speed and limits](#speed-and-limits). |
+| `database.memory_limit` | Memory for finding documents quickly, in MB. Default: 64. With less than all documents need, reading becomes slower. Queries, and starting after a crash, need more on top of it, see [Memory](operations.md#memory). |
 | `database.keep_deleted` | How long a deleted collection can be restored: whole days, at least 1, or `never` to keep it for ever. Default: 90. Only the time counts in which the database runs. See [Deleting and restoring collections](#deleting-and-restoring-collections). |
 
 ### Secrets
@@ -373,7 +372,7 @@ Lines of `serve`:
 | `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](#certificates) |
 | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
 | `a collection cannot be used` | The `reason` says why, for example because its files are damaged. All others work. With `level=ERROR`, the collection is missing: its folder is gone or empty, although nobody deleted the collection. Bring the folder back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
-| `a folder is not in the list of the collections, so it is not used` | Only the database creates collections, and the `folder` is usually from somebody else, for example a copy. Move it away. An empty one can be left from a creation that failed, and does no harm. If it is your own collection, see [A damaged or missing list of the collections](#a-damaged-or-missing-list-of-the-collections) |
+| `a folder is not in the list of the collections, so it is not used` | Only the database creates collections, and the `folder` is usually from somebody else, for example a copy. Move it away. An empty one can be left from a creation that failed, and does no harm. If it is your own collection, see [The list of the collections is damaged or missing](operations.md#the-list-of-the-collections-is-damaged-or-missing) |
 | `clients can connect` | Everything is ready |
 | `a collection was deleted`, `a deleted collection was restored`, `a deleted collection was removed for ever` | With the `collection`. After the last one, nothing can bring it back |
 | `the files of a deleted collection could not be removed. The database goes on trying` | Solve the `reason`. Until then, nobody can use the name |
@@ -419,39 +418,6 @@ If the name begins with `-`, write `--` in front of it, for example `-- -x`. Pro
 - **Never delete the folder of a collection.** The database then takes it for lost.
 
 The commands connect to the server like any program. With an address without a host, such as `":7500"`, they connect to `localhost`, and otherwise to the one in `address`. The certificate must be valid for that. A [self-signed one](#certificates) always is for `localhost`.
-
-## When something went wrong
-
-**Never delete a folder of a database** or a file in it. "Move it away" means to give it another name on the same drive.
-
-| What happened | Go to |
-|---|---|
-| `document is unreadable` | [Damaged documents](#damaged-documents) |
-| A collection is missing: `a collection cannot be used` with `level=ERROR` | Bring its folder back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
-| Somebody deleted a collection by mistake | [Restore it](#deleting-and-restoring-collections) |
-| `the list of the collections is damaged` or `is missing` | [A damaged or missing list of the collections](#a-damaged-or-missing-list-of-the-collections) |
-
-### Damaged documents
-
-The error names the document, for example `room-42/7` for the document `7` in the collection `room-42`, or a part of a collection if nobody knows which documents were in it. **Never delete a file in the folder of a collection**: it has many other documents.
-
-**If single documents are named, save them again.** That repairs them. If nobody has the content, delete the document. Then the collection can be queried again.
-
-**If a part of a collection is damaged**, that part cannot be repaired. All other documents of the collection can still be read one by one. In a Go program with the package, `All` returns them, and an error for what is damaged. So stop `serve`, read them with such a program, and write them to a new collection.
-
-### A damaged or missing list of the collections
-
-`serve` ends with `the list of the collections is damaged` if neither `.opendivdb-collections-1` nor `.opendivdb-collections-2` can be read, and with `the list of the collections is missing` if there are collections, but both files are gone. If the message also says `nobody can say whether` and a name, that folder cannot be read. Bring it back first, for example by connecting its volume. If it is no collection, move it away. The documents are not affected. `rebuild-list` writes the list again from the folders that are there. [Rebuilding the list of the collections](../README.md#rebuilding-the-list-of-the-collections) says which ones it takes:
-
-1. Put everything in its place, for example connect all volumes.
-2. Write the list: `./opendivdb rebuild-list --config opendivdb.yml`
-3. If it names folders that are not in the list, do what it says about them. A collection that seems to be missing can be one of them, under another name.
-4. Compare the names in the list with what you expect.
-5. Start `serve`.
-
-If the log says that your own collection is not in the list, for example because you put its folder back after the list was written, stop the program, move both files of the list away, and follow the same steps. Deleted collections are in use again then.
-
-In [containers](#containers), `rebuild-list` needs the volume with the secrets too.
 
 ## Containers
 
@@ -564,7 +530,7 @@ These are the values while nothing else ran. A busy computer or drive makes ever
 
 **Each change of a collection runs the query of each subscription to it again.** Subscribe once per conversation in each backend and pass the result on, not once for each chat user.
 
-**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. At most 8 queries run at the same time, and others wait. That also applies to the first result of a subscription. When many clients connect again after a restart, other queries wait behind these. The results after a change are not limited in this way. Measured through TLS, with 100 subscriptions to one collection of 5,000 documents of 1 KB, the server needed about 180 MB while all of them started, which took 0.6 seconds, and about 800 MB for a moment each time one document changed. Documents that clients save at the same moment have no common limit either. Starting after a crash needs several times the size of the journals, for example 200 to 250 MB for a journal of 67 MB. A journal can have about 150 MB, and 8 collections are opened at the same time, so it can be up to about 4 GB (calculated, not measured).
+**Memory:** A result is held in memory completely, on both sides, and the server needs memory for the whole collection while a query runs. [Memory](operations.md#memory) says what else needs it, with numbers.
 
 **Sizes and names**
 
@@ -580,7 +546,7 @@ These are the values while nothing else ran. A busy computer or drive makes ever
 **Other limits**
 
 - A certificate, a password or a setting that was changed is used after the next start.
-- If the volume of the database is not connected when `serve` starts, and there is an empty folder in its place, that is an empty database for the program. It starts without an error. Let the program start only when the volume is there.
+- If the volume of the database is not connected when `serve` starts, and there is an empty folder in its place, it starts with an empty database and without an error. [Volumes](operations.md#volumes) says how to prevent that.
 - There is no transaction over several documents.
 
 ## Errors
@@ -608,7 +574,7 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `the key in the file named in certificate_key has a passphrase` | Use the command in the error to write a copy without one |
 | `address: listen tcp :7500: bind: address already in use` | Another program has the port, maybe a second `serve` |
 | `the folder in database.path cannot be used`, with `permission denied` at the end | The user who runs the program needs to read and write there |
-| `the list of the collections is damaged` or `is missing` | See [A damaged or missing list of the collections](#a-damaged-or-missing-list-of-the-collections) |
+| `the list of the collections is damaged` or `is missing` | See [The list of the collections is damaged or missing](operations.md#the-list-of-the-collections-is-damaged-or-missing) |
 | `the folder in database.path was not changed`, with `the list of the collections can be read, so there is nothing to rebuild` | `rebuild-list` is not needed. The error says what to do if you have to run it again, for example after a wrong key |
 
 `collections`, `delete-collection` and `restore-collection` have these errors too:
@@ -638,7 +604,7 @@ Compare with `errors.Is` and not with the text.
 | `opendivdb.ErrChanged` | Somebody changed, created or deleted the document. Read it again and repeat |
 | `opendivdb.ErrInvalidName` | See the [README](../README.md#usage) for the names that are allowed |
 | `opendivdb.ErrInvalidFilter` | The text names the document that has another type in the field, or what is wrong with the query |
-| `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](#damaged-documents). The collection cannot be queried as long as anything in it is damaged, but its other documents can be read one by one |
+| `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](operations.md#damaged-documents). The collection cannot be queried as long as anything in it is damaged, but its other documents can be read one by one |
 | `opendivdb.ErrCollectionDeleted` | Somebody deleted the collection. [Restore it](#deleting-and-restoring-collections), or correct the program |
 | `opendivdb.ErrCollectionMissing` | The folder of the collection is gone on the server, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
 | `opendivdb.ErrUnavailable` | The collection cannot be used on the server at the moment. The text says why, for example because its folder cannot be read or its drive had an error. After an error of the drive, `serve` has to be started again, and [the change can count](durability.md#when-a-change-returned-an-error) |

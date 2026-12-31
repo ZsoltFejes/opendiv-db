@@ -1,6 +1,6 @@
 # What survives what
 
-This page says which changes are kept after a crash, a power failure, an error of the drive or damage, what can be lost, and when you hear of it. What to do about damage is described in [Damaged documents](server.md#damaged-documents), and the files in [storage.md](storage.md).
+This page says which changes are kept after a crash, a power failure, an error of the drive or damage, what can be lost, and when you hear of it. What to do about damage is described in [Damaged documents](operations.md#damaged-documents), and the files in [storage.md](storage.md).
 
 A change is an `Add`, `Write`, `WriteIfUnchanged` or `Delete`. It is confirmed when the method returns `nil`. `FlushWrites` is a [setting](../README.md#configuration), and it is off by default.
 

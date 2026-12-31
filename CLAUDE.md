@@ -16,7 +16,7 @@ Every change to this project follows the SOLID principles and the Go standards (
 
 ## What this is
 
-A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v4`) for Linux and macOS that stores JSON documents on disk: a collection is a folder with data files that have many documents each, and a journal, optionally encrypted. The package `server` offers a database to other programs, the package `client` is their SDK, and `cmd/opendivdb` is a program that does all of it with a settings file. `README.md` describes the public API and its behaviour, `docs/server.md` the program and the SDK, `docs/architecture.md` the parts and the reasons for them, `docs/storage.md` the files byte by byte, `docs/durability.md` what survives a crash, a power failure and damage, and `docs/encryption.md` the keys.
+A Go library (package `opendivdb`, module `github.com/ZsoltFejes/opendiv-db/v4`) for Linux and macOS that stores JSON documents on disk: a collection is a folder with data files that have many documents each, and a journal, optionally encrypted. The package `server` offers a database to other programs, the package `client` is their SDK, and `cmd/opendivdb` is a program that does all of it with a settings file. `README.md` describes the public API and its behaviour, `docs/server.md` the program and the SDK, `docs/operations.md` what the database needs and what to do when something went wrong, `docs/architecture.md` the parts and the reasons for them, `docs/storage.md` the files byte by byte, `docs/durability.md` what survives a crash, a power failure and damage, and `docs/encryption.md` the keys.
 
 Linux and macOS only. Collections of versions 1 to 3 cannot be used: they are `ErrUnavailable`.
 
