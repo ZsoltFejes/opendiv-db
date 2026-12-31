@@ -64,6 +64,7 @@ The log leaves out paths and names of files. `opendivdb collections` shows them.
 
 - **A damaged or missing data file**, until somebody reads its documents. The database starts without an error, and `Collections` shows nothing. To find out, query each collection.
 - **A flush that failed in the background**, until the next change of the collection or `Close`.
+- **A collection that refuses changes** after an error of the drive, until somebody changes something. `Collections` shows no problem, because it can still be read.
 - **Splitting, cleaning or a new journal that failed**, for example because the drive is full. It is tried again at least once a minute. Watch the free space of the drive.
 
 ## When something went wrong
@@ -86,17 +87,17 @@ In a Go program, compare errors with `errors.Is`. The errors of the settings, ce
 
 ### A collection cannot be used
 
-The other collections work. Nothing is changed in a collection that cannot be opened. As soon as you have removed the reason, the next use opens it, without a restart. The database tries it at most once a second.
+The other collections work. Nothing is changed in a collection that cannot be opened. As soon as you have removed the reason, the next use opens it. The database tries it at most once a second, and needs no restart unless the table says so.
 
 | Text | What to do |
 |---|---|
 | `permission denied` | Give the user of the program the right to read and write the file or folder |
 | `… is in the folder, but it was not found when it was opened`, `no such file or directory` | A file is a link that leads nowhere. Bring back what it leads to |
-| `too many open files` | Raise [the limit](#open-files) |
-| `its folder was not created by this database, so it is not used` | Move the folder away, or use another name. If it is your own collection, see [below](#the-list-of-the-collections-is-damaged-or-missing) |
+| `too many open files` | Raise [the limit](#open-files), and restart the program |
+| `its folder was not created by this database, so it is not used` | If somebody renamed the folder of your own collection, which is reported as missing then, give it its old name back. Otherwise, move the folder away, or use another name. Only if the list was written again while the folder was away, see [The list of the collections is damaged or missing](#the-list-of-the-collections-is-damaged-or-missing) |
 | `the files belong to a collection with another name` | Somebody exchanged or renamed folders. Stop the program, and give each its old name back. The text says which one it is. Without encryption, nobody notices such an exchange |
 | `there are files of 2 collections in the folder` | See below |
-| `the file was written by a newer version of the library` | Use the newer version |
+| `the file was written by a newer version of the library` | Run the newer version |
 | `it has no journal, and nobody knows whether the encryption key is right until another collection … is open` | Solve the problem of the collection that it names |
 | `the file is damaged: no journal has a list of the data files` | The journal is damaged or gone. If somebody moved it, put it back under the same name |
 | `the file is damaged: write … is missing` | Files are damaged or gone. If somebody moved one, put it back under the same name |
@@ -110,14 +111,17 @@ If a file that is damaged or gone cannot be brought back, the documents of the c
 there are files of 2 collections in the folder: 030275b6… has 0000000004.journal; 35988997… has 0000000001.data
 ```
 
-1. Find the right ID: `.opendivdb-collections-1` in the folder of the database has it as text, as `ID` after the name of the collection. Do not change this file.
-2. Move the files with the other ID out of the folder of the database, and keep their names.
+1. Stop the program.
+2. Find the right ID: `strings .opendivdb-collections-1` in the folder of the database shows it as `ID` after the name of the collection. Do not change this file.
+3. Move the files with the other ID out of the folder of the database, and keep their names.
+4. If one of them had taken the place of a file of this collection, put that one back now. Once the database was opened without it, that [does not help any more](#damaged-documents).
+5. Start the program.
 
 ### A collection is missing
 
-Its folder is gone, or it is empty, usually because a volume is away. Nothing is created in its place.
+Its folder is gone, is empty, or has no files of a collection, usually because a volume is away or somebody renamed the folder. Nothing is created in its place.
 
-- **Bring the folder back**, for example by connecting the volume. The next use finds it.
+- **Bring the folder back**, for example by connecting the volume, or give it its old name. The next use finds it.
 - **If the volume went away while the program ran**, it can also be necessary to close and open the database again, or to restart `serve`. The text is then `… It is there again, but the collection takes no changes until the database is opened again`. Reading works before that, and `Collections` shows no problem. Try it with a change.
 - **If the collection is lost**, [delete it](server.md#deleting-and-restoring-collections). Until then, it is reported as missing.
 
@@ -125,12 +129,15 @@ If it is the folder of the whole database that is no longer in its place, bring 
 
 ### The drive is full
 
-A change that returned `no space left on device` was not saved. Reading goes on. Deleting can fail too, because it is also written.
+A change that returned `no space left on device` was not saved. Only if the error is also `ErrUnavailable`, with the text `collection is unavailable`, it [can count or not](durability.md#when-a-change-returned-an-error). Reading goes on. Deleting can fail too, because it is also written.
+
+**Do not restart the program before there is space.** After that, collections that could not be closed completely cannot even be read.
 
 1. Free space on the drive, or enlarge the volume. **Do not delete files of the database.** Deleting documents or collections does not help [quickly](#space-on-the-drive).
-2. Usually, changes then work again without a restart. If the error was also `ErrUnavailable` and names `flushing` or `cutting`, go on with [the next section](#the-drive-had-an-error).
+2. Try a change in each collection that had the error. The log does not name them, but the errors at the clients do. If the change is saved, nothing else is necessary.
+3. If the error is `collection is unavailable` with `flushing` or `cutting`, the collection refuses changes until the program is restarted. On macOS, this is usual after a full drive. Go on with [the next section](#the-drive-had-an-error).
 
-After a crash on a full drive, collections cannot be opened until there is space. The next use tries it again.
+If the program crashed or was stopped while the drive was full, collections can be unavailable at the next start. When there is space, the next use opens them.
 
 ### The drive had an error
 
@@ -148,13 +155,13 @@ The error names the document, for example `room-42/7` for the document `7` in th
 
 **If a part of a collection is damaged**, that part cannot be repaired. All other documents can still be read one by one, but queries fail for ever. In a Go program with the package, `All` returns the documents, and an error for what is damaged. So stop `serve`, read them with such a program, and write them to a new collection.
 
-**If a data file is gone because somebody moved it, put it back before the database is opened.** Once the database was opened without the file, putting it back does not help any more, and the part stays damaged.
+**If a data file is gone because somebody moved it, put it back at once, before the database is opened the next time.** Once the database was opened without the file, or somebody needed the file while it was away, putting it back usually does not help any more, and the part stays damaged.
 
 ### Wrong key
 
 `Open` returns `ErrWrongKey`, or `serve` ends, if no collection can be opened and at least one has another key. Nothing was changed. Use the right key and the right salt. The error is the same if a database without encryption is opened with a key, or the other way round.
 
-If only one collection has another key and others can be opened, only this one is `ErrUnavailable`. It is probably from another database, so move its folder away.
+If only one collection has another key and others can be opened, only this one is `ErrUnavailable`. Usually, somebody put the folder of another database in its place. Move that away, and put the right one back. It can also have been created with a wrong key, and then its documents can only be read with that one.
 
 **A wrong key is not noticed if there is nothing to compare it with**: if the database has no collections yet, or all of them are away. What is written then gets the wrong key. So after a change of the settings, look with `Collections` whether everything is there before anybody writes.
 
@@ -162,7 +169,7 @@ If only one collection has another key and others can be opened, only this one i
 
 A database keeps a list of its collections in the files `.opendivdb-collections-1` and `.opendivdb-collections-2`. If one is damaged, the other one repairs it. If both are damaged, or missing although there are collections, `Open` returns `ErrUnavailable`, and `serve` ends. The documents are not affected. The list can be written again from the folders that are there.
 
-If the error is `permission denied` or says that this version does not know the format, the list is not lost. Correct the permissions, or use the newer version.
+If the error is `permission denied` or `the list of the collections has a format that this version does not know`, the list is not lost. Correct the permissions, or use the newer version.
 
 1. Stop the program that uses the database.
 2. **Put everything in its place**, for example connect all volumes. A collection whose folder is missing or empty does not get into the list, and nothing reports it any more. If the error says `nobody can say whether` and a name, that folder cannot be read. Bring it back, or move it away if it is no collection.

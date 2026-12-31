@@ -79,7 +79,7 @@ The rest of this page is about the package. What it says about documents, filter
 | `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
 | `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, delete the collection. It is also an `ErrUnavailable` |
 | `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read or was not created by the database. If the drive could not flush a change, the collection can still be read, but takes changes only after the database was opened again, and [the change can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, the list of the collections can be damaged or missing, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
-| `ErrListReadable` | There is nothing to rebuild, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
+| `ErrListReadable` | `RebuildList` has nothing to rebuild, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
 | `ErrUnreadable`, `ErrWrongKey` | Something is damaged. The key is not that of the database |
 | `ErrInUse`, `ErrClosed`, `ErrSubscriptionClosed` | Another `Database` uses the folder. `Close` was called. The subscription is over |
 
