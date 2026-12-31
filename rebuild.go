@@ -22,6 +22,7 @@ import (
 //
 // Look at RebuiltList.LeftOut before you use the database. If your own collections are in it with ErrWrongKey, the key or the salt of
 // config is that of another database, from which a folder was copied into this one. Then move both files of the list away before you try again.
+// Do the same if you put a folder back, or give it its old name back, after the list was written: nothing else adds a folder to it.
 //
 // Folders without files of version 4, and those with a name that no collection can have, are neither in the list nor in LeftOut.
 //

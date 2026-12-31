@@ -72,7 +72,7 @@ A collection can therefore take up more space than its documents: about twice as
 
 ## What happens to a deleted collection
 
-The list says for each collection in which state it is:
+Files in a folder that is not in the list, or whose state is `gone`, are not used. The list says for each collection in which state it is:
 
 | State | Meaning |
 |---|---|

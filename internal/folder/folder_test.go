@@ -240,7 +240,8 @@ func TestOccupiedByOtherThings(t *testing.T) {
 			if _, err := opened.CreateCollection("Fig"); !errors.Is(err, shelf.ErrUnavailable) || errors.Is(err, folder.ErrInvalidName) {
 				t.Errorf("CreateCollection returned %v, want ErrUnavailable", err)
 			}
-			expectStates(t, opened, "!Fig", "!Plum")
+			expectStates(t, opened)
+			expectNamedUnlisted(t, opened, "Pear", "Plum")
 		})
 	}
 }

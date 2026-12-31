@@ -116,7 +116,8 @@ func (d databaseFolder) reasonText(err error) string {
 	return d.withoutPath(errors.New(textWithoutPaths(err))).Error()
 }
 
-// logUnusable names the collections that cannot be used. Otherwise, only clients that ask for them would find out.
+// logUnusable names the collections that cannot be used, and the folders that are not used. Otherwise, only clients that ask for them would find
+// out.
 func (d databaseFolder) logUnusable(database *opendivdb.Database, log *slog.Logger) error {
 	collections, err := database.Collections()
 	if err != nil {
@@ -127,6 +128,13 @@ func (d databaseFolder) logUnusable(database *opendivdb.Database, log *slog.Logg
 			log.Log(context.Background(), levelFor(collection.Err), "a collection cannot be used",
 				"collection", collection.Name, "reason", d.reasonText(collection.Err))
 		}
+	}
+	unlisted, err := database.UnlistedFolders()
+	if err != nil {
+		return fmt.Errorf("listing the other folders: %w", d.withoutPath(err))
+	}
+	for _, folder := range unlisted {
+		log.Warn("a folder is not in the list of the collections, so it is not used", "folder", folder)
 	}
 	return nil
 }

@@ -47,7 +47,8 @@ func TestFolderOfVersion3IsLeftAlone(t *testing.T) {
 
 		opened := open(t, disk.System{}, path, flushing)
 		for range 2 {
-			expectStates(t, opened, "!Fruits", "!Hidden documents", "!Hidden with a lock", "!Orders", "!With a lock")
+			expectStates(t, opened)
+			expectNamedUnlisted(t, opened, "Deleted", "Fruits", "Hidden documents", "Hidden with a lock", "Orders", "With a lock")
 			for _, name := range []string{"Fruits", "Hidden documents", "Hidden with a lock", "Orders", "With a lock"} {
 				expectError(t, opened, name, shelf.ErrUnavailable)
 				if _, err := opened.Collection(name); err == nil || !strings.Contains(err.Error(), "none of version 4") {
@@ -80,6 +81,7 @@ func TestFoldersOfOthersAreIgnored(t *testing.T) {
 	expectStates(t, opened)
 	expectError(t, opened, ".git", shelf.ErrUnavailable) // Whoever asks for it learns why it cannot be a collection.
 	expectStates(t, opened)
+	expectNamedUnlisted(t, opened)
 	create(t, opened, "Fruits")
 	check(t, opened.Close())
 	after := everythingInWithout(t, path, ".Trashes")
@@ -112,21 +114,16 @@ func TestHiddenCollectionIsReported(t *testing.T) {
 func TestNameThatIsNotUTF8IsReported(t *testing.T) {
 	d := newDisk(1)
 	check(t, d.CreateFolder("db"))
-	for _, name := range []string{"caf\xe9", "empty\xe9", ".hidden\xe9"} {
+	for _, name := range []string{"caf\xe9", "empty\xe9", ".hidden\xe9", ".journal\xe9"} {
 		check(t, d.CreateFolder("db/"+name))
 	}
 	d.SetContent("db/caf\xe9/apple", []byte("{}"))
 	d.SetContent("db/.hidden\xe9/file", []byte("{}"))
+	d.SetContent("db/.journal\xe9/0000000001.journal", []byte{})
 	opened := open(t, d, "db", plain)
-	for range 2 {
-		expectStates(t, opened, "!caf\xe9")
-		expectError(t, opened, "caf\xe9", folder.ErrInvalidName)
-	}
-	for _, state := range opened.States() {
-		if !errors.Is(state.Err, folder.ErrInvalidName) {
-			t.Errorf("the state is %v, want ErrInvalidName too", state.Err)
-		}
-	}
+	expectStates(t, opened)
+	expectNamedUnlisted(t, opened, ".journal\xe9", "caf\xe9", "empty\xe9")
+	expectError(t, opened, "caf\xe9", folder.ErrInvalidName)
 	if found := contentsOf(t, d, "db/caf\xe9"); len(found) != 1 {
 		t.Errorf("the folder has %q, want only the document", found)
 	}
@@ -142,7 +139,8 @@ func TestDatabaseInsideDatabaseIsLeftAlone(t *testing.T) {
 	check(t, lock(t, disk.System{}, filepath.Join(path, "new")).Close()) // It has no collections yet.
 	before := everythingIn(t, path)
 	outer := open(t, disk.System{}, path, plain)
-	expectStates(t, outer, "!db", "!new")
+	expectStates(t, outer)
+	expectNamedUnlisted(t, outer, "db", "new")
 	expectError(t, outer, "db", shelf.ErrUnavailable)
 	check(t, outer.Close())
 	before[filepath.Join(path, folder.LockName)] = ""
@@ -520,6 +518,8 @@ func TestFolderVanishesWhileCreating(t *testing.T) {
 				}}, "db", plain)
 				if _, err := opened.CreateCollection("Fruits"); !errors.Is(err, shelf.ErrUnavailable) || errors.Is(err, shelf.ErrNotFound) {
 					t.Errorf("CreateCollection returned %v, want ErrUnavailable", err)
+				} else if strings.Contains(err.Error(), "not created by this database") {
+					t.Errorf("CreateCollection returned %v, although this database created the folder", err)
 				}
 				if _, err := d.Entries("db/Fruits"); !errors.Is(err, fs.ErrNotExist) {
 					t.Errorf("listing the folder returned %v, want that nobody created it", err)
@@ -549,7 +549,7 @@ func TestNewFolderCannotBeRead(t *testing.T) {
 		t.Errorf("CreateCollection returned %v, want ErrUnavailable and the error of the disk", err)
 	}
 	expectError(t, opened, "Fruits", shelf.ErrUnavailable, errList)
-	expectStates(t, opened, "!Fruits", "Orders")
+	expectStates(t, opened, "Orders")
 }
 
 // Another database is in the place of this one. Reading must not complete its collection with the key of this one.
@@ -803,5 +803,6 @@ func TestUnfinishedCollectionNextToUnusableFolders(t *testing.T) {
 	testdamage.List(t, d, "db", "Old", testdamage.Begun)
 	opened := open(t, d, "db", plain)
 	create(t, opened, "Fruits")
-	expectStates(t, opened, "Fruits", "!Old", "!caf\xe9")
+	expectStates(t, opened, "Fruits", "!Old")
+	expectNamedUnlisted(t, opened, "caf\xe9")
 }

@@ -170,26 +170,6 @@ func TestMissingOnSimulatedDisk(t *testing.T) {
 	})
 }
 
-// A collection that somebody copied into the database is known as soon as it is open, also if the program ends in a crash.
-func TestCopiedCollectionIsKnownAtOnce(t *testing.T) {
-	d := newDisk(1)
-	f := open(t, d, "db", plain)
-	create(t, f, "Fruits")
-	check(t, f.Close())
-	for _, name := range register.FileNames {
-		check(t, d.Remove("db/"+name))
-	}
-	check(t, register.Create(d, "db", nil))
-	open(t, d, "db", plain)
-	d.Restart()
-	entries, err := d.Entries("db/Fruits")
-	check(t, err)
-	for _, entry := range entries {
-		check(t, d.Remove("db/Fruits/"+entry.Name))
-	}
-	expectError(t, open(t, d, "db", plain), "Fruits", folder.ErrMissing)
-}
-
 // Without the list, deleted collections would be in use again, and nobody would hear of missing ones. So every database has one from the start,
 // and nobody may take a lost list for a new database.
 func TestMissingList(t *testing.T) {

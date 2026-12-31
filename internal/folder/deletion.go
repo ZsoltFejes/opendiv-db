@@ -244,7 +244,7 @@ func (c *collection) delete() error {
 		return nil
 	case f.isClosed.Load():
 		return closedError(c.name)
-	case errors.Is(before.err, shelf.ErrNotFound), c.belongsToOthers():
+	case !c.exists(before):
 		return missingError(c.name)
 	}
 	entry := register.Entry{State: register.Deleted, IsNew: f.list.Entry(c.name).IsNew, DeletedAt: time.Now().Round(0).UTC()}
@@ -314,7 +314,7 @@ func (c *collection) restore() error {
 	switch {
 	case f.isClosed.Load():
 		return closedError(c.name)
-	case before.deletion == nil && (errors.Is(before.err, shelf.ErrNotFound) || c.belongsToOthers()):
+	case before.deletion == nil && !c.exists(before):
 		return missingError(c.name)
 	case before.deletion == nil:
 		return nil
@@ -432,7 +432,7 @@ func (f *Folder) checkShared(name string, held disk.Lock) error {
 		if entry.Name == name || !entry.IsFolder && entry.Err == nil || state == register.Removing {
 			continue
 		}
-		// The name of a collection that is gone can be in use again, and nobody has noticed yet.
+		// A name that is not in the list, or whose collection is gone, can be a link that somebody still needs.
 		isCollection := state == register.Live || state == register.Deleted
 		inPlace, err := f.disk.InPlace(filepath.Join(f.path, entry.Name, shelf.LockName), held)
 		switch {

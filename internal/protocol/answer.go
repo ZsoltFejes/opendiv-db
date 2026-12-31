@@ -1,10 +1,7 @@
 package protocol
 
 import (
-	"fmt"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
@@ -21,16 +18,11 @@ type Collection struct {
 	Problem *Problem `json:"error,omitempty"`
 }
 
-// CollectionOf returns what the client gets for state. No client can ask for a collection whose name is not valid UTF-8. Its
-// problem is ErrInvalidName, and the bytes of the name that JSON cannot hold are replaced, so that the others can be listed.
+// CollectionOf returns what the client gets for state.
 func CollectionOf(state opendivdb.CollectionState) Collection {
-	collection, err := Collection{Name: state.Name}, state.Err
-	if !utf8.ValidString(state.Name) {
-		collection.Name = strings.ToValidUTF8(state.Name, "\ufffd")
-		err = fmt.Errorf("%w: collection %q is not valid UTF-8", opendivdb.ErrInvalidName, state.Name)
-	}
-	if err != nil {
-		_, problem := ProblemOf(err)
+	collection := Collection{Name: state.Name}
+	if state.Err != nil {
+		_, problem := ProblemOf(state.Err)
 		collection.Problem = &problem
 	}
 	return collection

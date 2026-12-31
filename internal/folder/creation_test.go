@@ -246,52 +246,6 @@ func TestFailedCreationCanGoOn(t *testing.T) {
 	}
 }
 
-// If files were there that no creation of this database made, nobody may create a collection in their place.
-func TestFilesOfOthersAreGone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		d := newDisk(1)
-		check(t, open(t, d, "db", plain).Close())
-		check(t, d.CreateFolder("db/Fruits"))
-		d.SetContent("db/Fruits/old.json", []byte("{}"))
-		f := open(t, d, "db", plain)
-		expectStates(t, f, "!Fruits")
-		check(t, d.Remove("db/Fruits/old.json"))
-		time.Sleep(time.Second)
-		expectError(t, f, "Fruits", shelf.ErrUnavailable)
-		if files := contentsOf(t, d, "db/Fruits"); len(files) > 0 {
-			t.Errorf("the folder has %d files, want none", len(files))
-		}
-	})
-}
-
-// A folder that has data files, but no journal, can be a damaged collection with documents. If it is not in the list, nobody knows whether
-// anybody wrote to it.
-func TestUnlistedFilesAreNoNewCreation(t *testing.T) {
-	d := newDisk(1)
-	f := open(t, d, "db", plain)
-	create(t, f, "Fruits")
-	check(t, f.Close())
-	for path := range contentsOf(t, d, "db/Fruits") {
-		if strings.HasSuffix(path, ".journal") {
-			check(t, d.Remove(path))
-		}
-	}
-	for _, name := range register.FileNames {
-		check(t, d.Remove("db/"+name))
-	}
-	check(t, register.Create(d, "db", nil))
-	f = open(t, hookedDisk{d, func(operation, path string) error {
-		if operation == "create" && strings.Contains(path, register.FileNames[0]) && readListed(t, d, "db", "Fruits").IsNew {
-			t.Error("the list says that nobody could write to the collection")
-		}
-		return nil
-	}}, "db", plain)
-	check(t, f.Close())
-	if entry := readListed(t, d, "db", "Fruits"); !entry.IsExpected() {
-		t.Errorf("the list has %+v, want a collection in use", entry)
-	}
-}
-
 // Whatever is in the folder, nobody could write to it through this database.
 func TestUnusableCreationIsNotMissing(t *testing.T) {
 	path, settings := t.TempDir(), withKeys(newKeys(t, "a"))

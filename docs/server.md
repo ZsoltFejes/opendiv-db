@@ -373,6 +373,7 @@ Lines of `serve`:
 | `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](#certificates) |
 | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
 | `a collection cannot be used` | The `reason` says why, for example because its files are damaged. All others work. With `level=ERROR`, the collection is missing: its folder is gone or empty, although nobody deleted the collection. Bring the folder back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
+| `a folder is not in the list of the collections, so it is not used` | Only the database creates collections, and the `folder` is usually from somebody else, for example a copy. Move it away. An empty one can be left from a creation that failed, and does no harm. If it is your own collection, see [A damaged or missing list of the collections](#a-damaged-or-missing-list-of-the-collections) |
 | `clients can connect` | Everything is ready |
 | `a collection was deleted`, `a deleted collection was restored`, `a deleted collection was removed for ever` | With the `collection`. After the last one, nothing can bring it back |
 | `the files of a deleted collection could not be removed. The database goes on trying` | Solve the `reason`. Until then, nobody can use the name |
@@ -447,6 +448,8 @@ The error names the document, for example `room-42/7` for the document `7` in th
 3. If it names folders that are not in the list, do what it says about them. A collection that seems to be missing can be one of them, under another name.
 4. Compare the names in the list with what you expect.
 5. Start `serve`.
+
+If the log says that your own collection is not in the list, for example because you put its folder back after the list was written, stop the program, move both files of the list away, and follow the same steps. Deleted collections are in use again then.
 
 In [containers](#containers), `rebuild-list` needs the volume with the secrets too.
 

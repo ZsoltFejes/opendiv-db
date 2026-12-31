@@ -60,6 +60,23 @@ func TestUnusableCollectionsAreNamedAtTheStart(t *testing.T) {
 	serving.expectNone("cannot be used", main.folder)
 }
 
+// A folder that somebody copied into the database looks like a collection, but nobody can use it.
+func TestUnlistedIsAWarning(t *testing.T) {
+	t.Parallel()
+	main := newSystem(t, testSettings)
+	main.writeDirectly("Fruits", "apple")
+	main.makeFolder("Empty")
+	writeFile(t, "{}", main.data(), "Fruits of 2025", "apple")
+	serving := main.serve()
+	const warning = `level=WARN msg="a folder is not in the list of the collections, so it is not used" folder=`
+	serving.waitFor(warning + "Empty")
+	serving.waitFor(warning + `"Fruits of 2025"`)
+	if log := serving.String(); strings.Count(log, "it is not used") != 2 || strings.Contains(log, "cannot be used") {
+		t.Errorf("serve does not name each folder once:\n%s", log)
+	}
+	serving.expectNone("it is not used", main.folder)
+}
+
 // Nothing of a missing collection can be used until its owner does something, so whoever watches the log for errors must see it.
 func TestMissingCollectionsAreErrors(t *testing.T) {
 	t.Parallel()

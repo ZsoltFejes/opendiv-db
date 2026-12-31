@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -317,6 +318,7 @@ func TestSwappedCollectionsNextToAnotherKey(t *testing.T) {
 	}
 }
 
+// The list has both names, for example because somebody exchanged folders and one of them is lost.
 func TestRenamedFolderOfCollection(t *testing.T) {
 	for _, renamed := range []string{"Obst", "fruits"} {
 		config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
@@ -324,6 +326,7 @@ func TestRenamedFolderOfCollection(t *testing.T) {
 		away := filepath.Join(t.TempDir(), "away")
 		rename(t, filepath.Join(config.Path, "Fruits"), away)
 		rename(t, away, filepath.Join(config.Path, renamed))
+		testdamage.List(t, disk.System{}, config.Path, renamed, testdamage.InUse)
 		database := open(t, config)
 		expectForeignFiles(t, database, renamed, "Fruits")
 		if err := database.Collection(renamed).Check(); strings.Contains(err.Error(), "differs only") != (renamed == "fruits") {
@@ -331,6 +334,7 @@ func TestRenamedFolderOfCollection(t *testing.T) {
 		}
 		closeNow(t, database)
 		rename(t, filepath.Join(config.Path, renamed), filepath.Join(config.Path, "Kiwi"))
+		testdamage.List(t, disk.System{}, config.Path, "Kiwi", testdamage.InUse)
 		for range 8 { // The list has two names with this ID, in a random order.
 			database = open(t, config)
 			expectForeignFiles(t, database, "Kiwi", "Fruits")
@@ -345,15 +349,13 @@ func TestRenamedFolderOfCollection(t *testing.T) {
 	}
 }
 
-// Without the list, nobody knows the name that the folder had.
+// If the list does not have the name that the folder had, nobody knows it.
 func TestRenamedFolderWithoutList(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey}
 	create(t, config)
 	rename(t, filepath.Join(config.Path, "Fruits"), filepath.Join(config.Path, "Obst"))
 	removeList(t, config)
-	if _, err := opendivdb.RebuildList(config); err != nil {
-		t.Fatal(err)
-	}
+	testdamage.List(t, disk.System{}, config.Path, "Obst", testdamage.InUse)
 	database := open(t, config)
 	expectForeignFiles(t, database, "Obst", "Obst")
 	closeNow(t, database)
@@ -413,8 +415,11 @@ func TestFolderOfVersion3(t *testing.T) {
 			t.Errorf("%s returned %v, want ErrUnavailable", operation, err)
 		}
 	}
-	if states, err := database.Collections(); err != nil || len(states) != 1 || !errors.Is(states[0].Err, opendivdb.ErrUnavailable) {
-		t.Errorf("Collections returned %v, %v, want one that cannot be used", states, err)
+	if states, err := database.Collections(); err != nil || len(states) != 0 {
+		t.Errorf("Collections returned %v, %v, want none", states, err)
+	}
+	if folders, err := database.UnlistedFolders(); err != nil || !slices.Equal(folders, []string{"Fruits"}) {
+		t.Errorf("UnlistedFolders returned %q, %v, want Fruits", folders, err)
 	}
 	expectUnchanged(t, collection, before)
 }

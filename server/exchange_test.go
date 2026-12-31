@@ -15,6 +15,8 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
 // The database decides which names are too long, and not the limit for headers.
@@ -94,18 +96,20 @@ func TestErrorsOfServerAreLogged(t *testing.T) {
 
 func TestErrorOfDiskIsLogged(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		running := started(t, nil)
-		running.write(t, "Fruits", "apple", 1)
-		if err := os.Symlink(filepath.Join(running.folder, "nowhere"), filepath.Join(running.folder, "Lost")); err != nil {
+		folder := t.TempDir()
+		testdamage.List(t, disk.System{}, folder, "Loop", testdamage.InUse)
+		if err := os.Symlink("Loop", filepath.Join(folder, "Loop")); err != nil {
 			t.Fatal(err)
 		}
-		received := running.client(t, http2).ask(t, http.MethodPut, documentTarget("Lost", "pear"), `"`+secret+`"`)
-		expectProblem(t, "saving in a link that leads nowhere", received, http.StatusServiceUnavailable, opendivdb.ErrUnavailable)
+		running := prepareIn(t, folder, nil)
+		running.start(t)
+		received := running.client(t, http2).ask(t, http.MethodPut, documentTarget("Loop", "pear"), `"`+secret+`"`)
+		expectProblem(t, "saving in a link that leads to itself", received, http.StatusServiceUnavailable, opendivdb.ErrUnavailable)
 		if err := running.stop(); err != nil {
 			t.Error(err)
 		}
 		lines := running.logged(t, "could not answer")
-		if len(lines) != 1 || lines[0]["count"] != 1.0 || lines[0]["code"] != "unavailable" || lines[0]["cause"] == nil {
+		if len(lines) != 1 || lines[0]["count"] != 1.0 || lines[0]["code"] != "unavailable" || lines[0]["cause"] != syscall.ELOOP.Error() {
 			t.Errorf("the log has %v", lines)
 		}
 	})

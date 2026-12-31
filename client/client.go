@@ -160,8 +160,7 @@ func (d *Database) Collection(name string) *Collection {
 	return &Collection{database: d, name: name}
 }
 
-// Collections returns all collections in alphabetical order, also those that are there but cannot be used. Their error is
-// opendivdb.ErrUnavailable, or opendivdb.ErrInvalidName if the name is not valid UTF-8.
+// Collections returns all collections in alphabetical order, also those that cannot be used. Their error is opendivdb.ErrUnavailable.
 func (d *Database) Collections(ctx context.Context) ([]opendivdb.CollectionState, error) {
 	var answer protocol.CollectionsAnswer
 	err := d.ask(ctx, request{method: http.MethodGet, path: protocol.CollectionsPath}, &answer)

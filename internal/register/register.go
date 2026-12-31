@@ -54,8 +54,8 @@ type Entry struct {
 	// IsNew is true if the creation of the collection has begun, and nobody could write to it yet. So nothing is lost if it has no files. It
 	// stays true if somebody deletes the collection then, for the case that it is restored.
 	IsNew bool
-	// DeletedAt is when somebody deleted the collection, by the clock of that computer. It decides nothing, because clocks can be wrong. It has
-	// no monotonic time, because entries are compared as a whole.
+	// DeletedAt is when somebody deleted the collection, by the clock of that computer. Whether it is earlier or later decides nothing, because
+	// clocks can be wrong. It has no monotonic time, because entries are compared as a whole, which also tells two deletions apart.
 	DeletedAt time.Time
 	// Passed is how much of the time has passed in which the collection can be restored.
 	Passed time.Duration

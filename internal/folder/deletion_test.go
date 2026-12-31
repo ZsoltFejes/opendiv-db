@@ -423,47 +423,6 @@ func TestRemoveSimilarName(t *testing.T) {
 	}
 }
 
-// Somebody can put the files of a removed collection back, for example from a copy.
-func TestRemovedCollectionIsPutBack(t *testing.T) {
-	path := t.TempDir()
-	f := open(t, disk.System{}, path, plain)
-	create(t, f, "Fruits")
-	check(t, f.Delete("Fruits"))
-	check(t, os.CopyFS(filepath.Join(path, "Copy"), os.DirFS(filepath.Join(path, "Fruits"))))
-	check(t, f.Remove("Fruits", always))
-	check(t, f.Close())
-	check(t, os.Rename(filepath.Join(path, "Copy"), filepath.Join(path, "Fruits")))
-	for range 2 {
-		f = open(t, disk.System{}, path, plain)
-		expectCollection(t, f, "Fruits")
-		expectDeletions(t, f)
-		check(t, f.Close())
-	}
-}
-
-// A collection that somebody put back is never a leftover, also if it cannot be opened.
-func TestRemovedCollectionIsPutBackWithAnotherKey(t *testing.T) {
-	path, copied := t.TempDir(), filepath.Join(t.TempDir(), "copy")
-	f := open(t, disk.System{}, path, withKeys(newKeys(t, "a")))
-	create(t, f, "Fruits")
-	create(t, f, "Orders")
-	check(t, f.Delete("Fruits"))
-	check(t, os.CopyFS(copied, os.DirFS(filepath.Join(path, "Fruits"))))
-	check(t, f.Remove("Fruits", always))
-	check(t, f.Close())
-	check(t, os.Rename(copied, filepath.Join(path, "Fruits")))
-	before := everythingIn(t, filepath.Join(path, "Fruits"))
-	f = open(t, disk.System{}, path, func(collection string) shelf.Settings {
-		if collection == "Fruits" {
-			return shelf.Settings{Keys: newKeys(t, "b")}
-		}
-		return shelf.Settings{Keys: newKeys(t, "a")}
-	})
-	expectStates(t, f, "!Fruits", "Orders")
-	check(t, f.Close())
-	expectUnchanged(t, filepath.Join(path, "Fruits"), before)
-}
-
 // The file that is locked can be left when a removal is interrupted at its very end. That is no new collection.
 func TestLeftoverOfRemovedCollection(t *testing.T) {
 	d := newDisk(1)
@@ -526,7 +485,12 @@ func TestRemovedCollectionIsPutBackDuringOpening(t *testing.T) {
 			}
 			return
 		}
-		expectCollection(t, open(t, disk.System{}, path, plain), "Fruits")
+		expectUnlisted(t, open(t, disk.System{}, path, plain), "Fruits")
+		for name, content := range copied {
+			if found, err := os.ReadFile(filepath.Join(path, "Fruits", name)); err != nil || string(found) != content {
+				t.Errorf("put back at look %d, %s was changed: %v", at, name, err)
+			}
+		}
 	}
 }
 

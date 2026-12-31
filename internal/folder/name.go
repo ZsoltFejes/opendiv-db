@@ -54,6 +54,12 @@ func mayBelongToOthers(name string) bool {
 	return strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".tmp")
 }
 
+// seemsToBelongToOthers reports whether a folder has such a name, and nothing in it speaks against that. Nobody knows what is in a hidden folder
+// that cannot be read, but usually it is one of the operating system, or a link that a program uses as a lock.
+func seemsToBelongToOthers(name string, found content) bool {
+	return (found <= nothing || found == foreign) && mayBelongToOthers(name)
+}
+
 // refusesName reports whether an error from creating a folder says that the disk cannot have one with this name, because it is too long or
 // has a character that is not allowed.
 func refusesName(err error) bool {

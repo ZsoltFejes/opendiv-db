@@ -66,7 +66,13 @@ type setup struct {
 // prepare returns a server that does not run yet. change can be nil.
 func prepare(t testing.TB, change func(config *Config)) *setup {
 	t.Helper()
-	prepared := &setup{folder: t.TempDir()}
+	return prepareIn(t, t.TempDir(), change)
+}
+
+// prepareIn does the same with the database in folder.
+func prepareIn(t testing.TB, folder string, change func(config *Config)) *setup {
+	t.Helper()
+	prepared := &setup{folder: folder}
 	prepared.SendBuffer = 64 << 10
 	var err error
 	prepared.database, err = opendivdb.Open(opendivdb.Config{Path: prepared.folder})

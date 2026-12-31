@@ -38,6 +38,8 @@ const (
 var (
 	errForeign   = errors.New("its folder has files, but none of version 4")
 	errFilesGone = errors.New("the files of the collection are no longer there")
+	// errUnlisted is always together with shelf.ErrUnavailable.
+	errUnlisted = errors.New("its folder was not created by this database, so it is not used. Move the folder away, or use another name")
 )
 
 // inspect finds out what is in the folder of a collection. It changes nothing and needs no lock. If the content is foreign, it also returns
