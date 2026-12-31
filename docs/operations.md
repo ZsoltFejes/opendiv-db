@@ -1,10 +1,14 @@
 # Running the database
 
-This page is for whoever runs a database, in an own Go program or with the program `opendivdb`. It says what the database needs, what to watch, and what to do when something went wrong. How to set up the program, its log and containers are described in [opendiv-db as a server](server.md), and what is kept after a crash or damage in [What survives what](durability.md).
+This page is for whoever runs a database, in an own Go program or with the program `opendivdb`. It says what the database needs, what to watch, and what to do when something went wrong. How to set up the program is described in [opendiv-db as a server](server.md), and what is kept after a crash or damage in [What survives what](durability.md).
 
 - [What it needs](#what-it-needs)
+- [Containers](#containers)
+- [Kubernetes](#kubernetes)
 - [What to watch](#what-to-watch)
+- [The log](#the-log)
 - [When something went wrong](#when-something-went-wrong)
+- [Errors of the program](#errors-of-the-program)
 - [Known behaviour](#known-behaviour)
 
 ## What it needs
@@ -49,12 +53,106 @@ A collection can be a link to a folder on another volume. If the volume is away,
 
 **If the volume of the whole database is away and there is an empty folder in its place, the database starts as a new and empty one**, without a warning. New documents then go to the wrong drive. So let the empty folder belong to `root`, and run the program as another user: then it cannot start without the volume.
 
+## Containers
+
+The repository has a `Dockerfile`. No image is published, so build it in the folder `opendiv-db`:
+
+```sh
+docker build -f cmd/opendivdb/Dockerfile --build-arg VERSION=1.0.0 -t opendivdb .
+```
+
+The image has only the program and the licenses of what it contains (`/LICENSES.txt`), no shell. It runs as user 1000 and keeps everything in `/data`.
+
+In an empty folder, create the secrets and a folder for the settings:
+
+```sh
+mkdir secrets settings
+(umask 077; for name in password encryption_key salt; do openssl rand -hex 32 > secrets/$name; done)
+```
+
+Only the owner can read the secrets then, but the program runs as user 1000. **On Linux**, make that user the owner:
+
+```sh
+sudo chown 1000:1000 secrets/*
+```
+
+If you are another user yourself, give your programs their own copy of `secrets/password`. **With Docker Desktop**, leave `chown` out: containers can read what you can read.
+
+Save this as `settings/opendivdb.yml`:
+
+```yaml
+address: ":7500"
+password_file: "/run/secrets/password"
+self_signed_folder: "/data/certificate"
+server_names: ["db.example"]
+database:
+  path: "/data/database"
+  encryption_key_file: "/run/secrets/encryption_key"
+  salt_file: "/run/secrets/salt"
+  flush_writes: true
+```
+
+Start it:
+
+```sh
+docker network create opendivdb
+docker run --detach --name opendivdb --stop-timeout 15 \
+  --network opendivdb --network-alias db.example --publish 127.0.0.1:7500:7500 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --volume opendivdb:/data --volume "$PWD/settings:/etc/opendivdb:ro" --volume "$PWD/secrets:/run/secrets:ro" \
+  opendivdb serve --config /etc/opendivdb/opendivdb.yml
+```
+
+Copy the certificate to this folder for the clients, and look at the log:
+
+```sh
+docker cp opendivdb:/data/certificate/server.crt server.crt
+docker logs opendivdb
+```
+
+Clients on this computer can connect to `localhost:7500` now, with `server.crt` as `CAFile`. To let others connect, use `--publish 7500:7500`, and put the name that they use into `server_names` before the first start. On Linux, ports that Docker publishes usually bypass a firewall on the same computer, such as `ufw`. So check from another computer who can reach them, or publish them only on an address of your private network, such as `--publish 10.0.0.5:7500:7500`.
+
+To remove everything of this example, **with all documents**:
+
+```sh
+docker rm --force opendivdb
+docker volume rm opendivdb
+docker network rm opendivdb
+```
+
+What to look out for:
+
+- **The commands run in the same container**, for example `docker exec opendivdb /opendivdb collections --config /etc/opendivdb/opendivdb.yml`.
+- **Always use `--stop-timeout 15`**, or `stop_grace_period: 15s` in Compose. `serve` needs up to 9 seconds to stop. Docker usually waits for 10, but Docker Desktop kills a container after 3. Then the last line of the log is `stopping`, the exit code is 137, and the next start can take longer.
+- **Always give the volume a name.** Without `--volume NAME:/data`, Docker creates a volume with a random name. The next container does not find it and starts with an empty database, and `--rm` or `docker rm -v` deletes it together with the documents. While the container exists, this shows the name: `docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' CONTAINER`
+- **Only one container may use a volume**, see `database.path` under [Settings](server.md#settings).
+- **`address` must be `":7500"`.** With `"localhost:7500"`, nobody outside the container can connect. Limit it with `--publish 127.0.0.1:7500:7500` instead.
+- **Publish a fixed port.** One that Docker chooses can be another one after each start.
+- **The user 1000 needs access.** If you mount a folder at `/data` instead of a volume, it must belong to that user too. A volume that another program used before can belong to root; the error is `permission denied` then.
+- **`self_signed_folder` must be on the volume**, but outside of `database.path`. Otherwise, each new container has another certificate, and no client trusts it. To delete a certificate, use a container with a shell: `docker run --rm --volume opendivdb:/data ubuntu:24.04 rm /data/certificate/server.crt /data/certificate/server.key`
+
+## Kubernetes
+
+The repository has neither a manifest nor a test for Kubernetes. This list says what to set and why. The settings file and the options of the program are those of [Containers](#containers).
+
+- **A StatefulSet with `replicas: 1`, and a volume with the access mode `ReadWriteOncePod`.** Kubernetes then gives the volume to only one pod in the whole cluster, also after somebody removed a pod by force. It needs a storage driver (CSI) that supports this. More replicas are never right: with a volume for each, they are separate databases.
+- **A Deployment is only safe if its pods always run on the same node**, with one replica and the strategy `Recreate`. Kubernetes waits for the end of the old pod only in an update. If somebody deletes the pod or its node fails, another one can start while the old one still runs. On the same node, the database refuses the second one, which ends with `the folder in database.path is used by another program` until the first one is gone. On two nodes, the lock of the database may not work, and both write to the same files.
+- **Block storage, and no network file system**, see [System and drive](#system-and-drive).
+- **The user 1000:** `runAsUser: 1000`, `runAsGroup: 1000` and `runAsNonRoot: true`. A new volume usually belongs to root, and the error is `permission denied` then. `fsGroup: 1000` gives the program access. Set `fsGroupChangePolicy: OnRootMismatch` too. Otherwise, Kubernetes changes the permissions of all files at each start, and the log warns that others can read the key of the certificate.
+- **`readOnlyRootFilesystem: true`** is possible, because the program writes only to the volume. It needs no capabilities either (`drop: ["ALL"]`).
+- **Secrets are readable for everybody in the container by default**, so the log warns with `other users of this computer can read …`. Nobody else is in the container, so that is only a hint there. With `defaultMode: 0440` and `fsGroup: 1000`, only the group of the program can read them, but the warning stays. If the secrets come from [variables](server.md#secrets) instead of files, there is none.
+- **The certificate:** `self_signed_folder` must be on the volume, but outside of `database.path`. Write the name of the Service that clients use into `server_names` before the first start, for example `opendivdb.default.svc.cluster.local`.
+- **A startup probe with `tcpSocket` on the port 7500 and a lot of time**, for example `periodSeconds: 10` and `failureThreshold: 60` for 10 minutes. The port opens only after the database has recovered from a crash. If Kubernetes ends the program before that, the next start begins from the beginning.
+- **A readiness probe with `tcpSocket`** on the same port. Do not use an HTTP probe: every request needs the password, and each attempt is counted in the log as a connection that ended before. `opendivdb collections` is no probe either, because its exit code is 0 also if a collection cannot be used.
+- **`terminationGracePeriodSeconds`** is 30 by default, which is enough. Do not set less than 10.
+- **The limit for memory** must have room for queries and for the start after a crash, see [Memory](#memory).
+
 ## What to watch
 
 | In a Go program | With `opendivdb` | What it shows |
 |---|---|---|
 | `Collections` | `opendivdb collections` | Each collection, and why it cannot be used. Ask regularly: the log only has what was wrong at the start |
-| `UnlistedFolders` | The log at the start | Folders that are not used because the database did not create them |
+| `UnlistedFolders` | [The log](#the-log) at the start | Folders that are not used because the database did not create them |
 | `Config.CollectionChanged` | The log | A collection was deleted, restored or removed, or its files could not be removed |
 | The errors of all methods | The log, at most once a minute for each kind, and the errors at the clients | Everything else |
 
@@ -67,16 +165,49 @@ The log leaves out paths and names of files. `opendivdb collections` shows them.
 - **A collection that refuses changes** after an error of the drive, until somebody changes something. `Collections` shows no problem, because it can still be read.
 - **Splitting, cleaning or a new journal that failed**, for example because the drive is full. It is tried again at least once a minute. Watch the free space of the drive.
 
+## The log
+
+The log goes to standard error. It never contains secrets or the content of documents, but names of collections and documents. If the program cannot start, the error follows after all lines of the log and starts with `opendivdb:`, see [Errors of the program](#errors-of-the-program). Later, the error is in the log.
+
+Look at every line with `ERROR` at once, and at those with `WARN` soon. What the log does not say is under [What to watch](#what-to-watch).
+
+Lines of `serve`:
+
+| `level` | `msg` | Meaning |
+|---|---|---|
+| INFO | `starting the database` | With the `version` |
+| WARN | `other users of this computer can read the password, …` | Use `chmod 600` for the file that the line names, unless it is on purpose, for example in [Kubernetes](#kubernetes). The same line exists for the other secrets and the key of the certificate |
+| WARN | `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](server.md#certificates) |
+| INFO | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
+| WARN or ERROR | `a collection cannot be used` | The `reason` says why, see [A collection cannot be used](#a-collection-cannot-be-used). All others work. Only written at the start. With `ERROR`, [the collection is missing](#a-collection-is-missing): its folder is gone or empty, although nobody deleted the collection. Bring the folder back, for example by connecting its volume. If it is lost, [delete the collection](server.md#deleting-and-restoring-collections) |
+| WARN | `a folder is not in the list of the collections, so it is not used` | Only the database creates collections, and the `folder` is usually from somebody else, for example a copy. Move it away. An empty one can be left from a creation that failed, and does no harm. If somebody renamed the folder of your own collection, give it its old name back. If the list was written again while the folder was away, see [The list of the collections is damaged or missing](#the-list-of-the-collections-is-damaged-or-missing) |
+| INFO | `clients can connect` | Everything is ready |
+| INFO | `a collection was deleted`, `a deleted collection was restored`, `a deleted collection was removed for ever` | With the `collection`. After the last one, nothing can bring it back |
+| WARN | `the files of a deleted collection could not be removed. The database goes on trying` | Solve the `reason`. Until then, nobody can use the name |
+| WARN | `refused requests without the right password` | With their `count` and the `latest_address`. Like the next four, at most one line a minute for each kind |
+| WARN | `connections ended before they sent the password` | Clients that refused the certificate, or strangers |
+| WARN | `closed connections that did not send the password in time` | Strangers, or a very slow network. The limit is 10 seconds |
+| WARN | `closed connections because there were too many` | See `max_connections` |
+| ERROR | `could not answer requests because of errors on this side` | `code` and `cause` say why, for example `unreadable` for a damaged file, or `no space left on device`. The line does not name the collection. The error at the client does, and also names the document if there is one |
+| INFO or ERROR | `stopping` | With the `reason`. With `ERROR`, it is not a signal but an error of the server |
+| WARN | `cut off requests that took too long to stop` | They did not end within 5 seconds |
+| ERROR | `a request ended with a panic, which is a mistake in the program` | Please report it with the whole line |
+| WARN | `closing the database takes too long, so the program ends before that is done. …` | Nothing that was confirmed is lost. The next start can take longer |
+| ERROR | `closing the database failed. Some of the latest changes may not be on the drive` | The `reason` says what is wrong with the drive. The exit code is 1 |
+| ERROR | `something else failed while the program stopped` | The `reason` says what, in addition to the error with which the program ended |
+
+To check from outside whether the server runs, open a connection to the port and close it. That leaves nothing in the log.
+
 ## When something went wrong
 
 **Never delete, change or rename a file of the database, and never put one from another folder into it.** A file under a wrong name can be deleted, or be taken for damaged. The only exceptions are the ones on this page. "Move a folder away" means to give it another name on the same drive, outside of the folder of the database.
 
-In a Go program, compare errors with `errors.Is`. The errors of the settings, certificates and the network are in [Errors](server.md#errors).
+In a Go program, compare errors with `errors.Is`. The errors of the settings and certificates are in [Errors of the program](#errors-of-the-program), and those of the network in [Errors of the SDK](server.md#errors-of-the-sdk).
 
 | Text or error | Go to |
 |---|---|
 | `document is unreadable`, `ErrUnreadable` | [Damaged documents](#damaged-documents) |
-| `the collection is missing, although nobody deleted it`, `ErrCollectionMissing`, `the folder is no longer in its place` | [A collection is missing](#a-collection-is-missing) |
+| `the collection is missing, although nobody deleted it`, `ErrCollectionMissing`, `the folder is no longer in its place`, `the folder of the database is no longer in its place` | [A collection is missing](#a-collection-is-missing) |
 | `no space left on device` | [The drive is full](#the-drive-is-full) |
 | `flushing` or `cutting` and a path, `input/output error` | [The drive had an error](#the-drive-had-an-error) |
 | Any other `collection is unavailable`, `ErrUnavailable` | [A collection cannot be used](#a-collection-cannot-be-used) |
@@ -173,7 +304,7 @@ If the error is `permission denied` or `the list of the collections has a format
 
 1. Stop the program that uses the database.
 2. **Put everything in its place**, for example connect all volumes. A collection whose folder is missing or empty does not get into the list, and nothing reports it any more. If the error says `nobody can say whether` and a name, that folder cannot be read. Bring it back, or move it away if it is no collection.
-3. Write the list: `./opendivdb rebuild-list --config opendivdb.yml`. In a [container](server.md#containers), it needs the volume with the secrets too. In Go, `RebuildList` does the same:
+3. Write the list: `./opendivdb rebuild-list --config opendivdb.yml`. In a [container](#containers), it needs the volume with the secrets too. In Go, `RebuildList` does the same:
 
    ```go
    rebuilt, err := opendivdb.RebuildList(config) // the same config as for Open
@@ -195,6 +326,51 @@ If the error is `permission denied` or `the list of the collections has a format
 7. Start the program.
 
 If both files are missing, a folder that cannot be read counts as a collection, unless its name is `lost+found`, is not valid UTF-8, begins with a dot or ends in `.tmp`. So if only collections with a dot or `.tmp` are left and none of them can be read, nobody notices that the list is lost.
+
+## Errors of the program
+
+If something is wrong at the start, the last line begins with `opendivdb:`, and the exit code is 1. If the command itself is wrong, that is the first line, and an explanation of the commands follows. Errors name the setting and do not show its value, because that could be a secret in the wrong place. Only addresses that have the right form are shown, and where the settings file is.
+
+| Text | What to do |
+|---|---|
+| `unknown key "adress"` | Correct the name of the setting in the line that the error shows |
+| `unknown key. A key such as database.path must be written as "path" below "database:"` | Write it like in the example under [Settings](server.md#settings) |
+| `this is not valid YAML at or after line 14` | Often a tab instead of spaces, or missing quotes |
+| `the password is missing`, `the encryption key is missing` | Set the file or the variable that the error names |
+| `the password comes from both password_file and the variable OPENDIVDB_PASSWORD, and only one is allowed` | Remove one of them. The same can happen with the other secrets |
+| `the file named in password_file is empty`, `the variable OPENDIVDB_PASSWORD is empty` | Write the secret into it. The same can happen with the other secrets |
+| `the password has 5 characters and needs at least 16`, `the encryption key from … has 5 characters and needs at least 26` | Create one with `openssl rand -hex 32` |
+| `the password has 1100 bytes and must not have more than 1024` | Use a shorter one |
+| `there is a salt (…) without an encryption key (…)` | Set the encryption key too. If the database is not encrypted, remove the salt |
+| `address is missing`, `database.path (path below "database:") is missing` | Add the setting |
+| `reading the file named in password_file, where a relative path starts at the folder of the settings: no such file or directory` | Correct the path. With `permission denied`, the user who runs the program may not read the file |
+| `database.encrypted is false, but there is an encryption key` | Remove the line `encrypted: false`, or the key if the database is not encrypted |
+| `the encryption key from …, or the salt from …, is not the one of the database in database.path` | Nothing was changed. Bring the right one back. `rebuild-list` also names a collection. If that comes from another database, move its folder away instead |
+| `the folder in database.path is used by another program` | Maybe a second `serve`. Stop it first |
+| `there is no certificate` | Set `self_signed_folder`, or `certificate` and `certificate_key` |
+| `only one of certificate and certificate_key is set` | Set both |
+| `self_signed_folder is in the folder of the database` | Choose a folder outside of `database.path` |
+| `it expired on 2026-01-15` | The self-signed certificate is too old. Delete `server.crt` and `server.key`, start again, and give the other `server.crt` to all clients |
+| `it is not valid for name 1 in server_names` | You added a name. Delete `server.crt` and `server.key`, start again, and give the other `server.crt` to all clients |
+| `server.key is missing and server.crt is there` | Bring the file back, or delete the other one and give the clients the certificate that is created then |
+| `the files named in certificate and certificate_key cannot be used` | They do not belong together, or the certificate of the server is not the first one in its file |
+| `the key in the file named in certificate_key has a passphrase` | Use the command in the error to write a copy without one |
+| `address: listen tcp :7500: bind: address already in use` | Another program has the port, maybe a second `serve` |
+| `the folder in database.path cannot be used`, with `permission denied` at the end | The user who runs the program needs to read and write there |
+| `database.path leads through a link that cannot be followed` | Usually, a volume is away. Connect it, or correct the link |
+| `the list of the collections is damaged` or `is missing` | See [The list of the collections is damaged or missing](#the-list-of-the-collections-is-damaged-or-missing) |
+| `the list of the collections has a format that this version does not know` | A newer version wrote it. Use that one, and do not write the list again |
+| `the folder in database.path was not changed`, with `the list of the collections can be read, so there is nothing to rebuild` | `rebuild-list` is not needed. The error says what to do if you have to run it again, for example after a wrong key |
+
+`collections`, `delete-collection` and `restore-collection` have these errors too:
+
+| Text | What to do |
+|---|---|
+| `the database does not run with these settings` | Start `serve` with the same file |
+| `the password from … is not the one of the server` | The password was changed, and `serve` was not started again since |
+| `The certificate must be valid for the name in address, or for localhost if there is none` | Your certificate is only for another name. Use a certificate that also has this one, or the functions of the SDK |
+| `there is no collection "room-7"` | The name is wrong, or the collection was removed already. When restoring, the text goes on with `, or it cannot be restored any more` |
+| `"opendivdb collections" shows whether it was done` | The text before it says what went wrong. The change may have been made nevertheless |
 
 ## Known behaviour
 

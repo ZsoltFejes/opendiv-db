@@ -229,7 +229,7 @@ IDs, times and content are encrypted with AES-256-GCM. Create the key with `open
 
 ## Containers and Kubernetes
 
-Only one program may use a folder at a time. In Kubernetes, use a StatefulSet, or a Deployment with one replica and the strategy `Recreate`, so that the old pod ends before the new one starts.
+Only one program may use a folder at a time. [Running the database](docs/operations.md#containers) says how to run it in a container and in [Kubernetes](docs/operations.md#kubernetes).
 
 ## Testing
 
