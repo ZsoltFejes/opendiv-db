@@ -122,7 +122,14 @@ docker network rm opendivdb
 
 What to look out for:
 
-- **The commands run in the same container**, for example `docker exec opendivdb /opendivdb collections --config /etc/opendivdb/opendivdb.yml`.
+- **`collections`, `delete-collection` and `restore-collection` run in the same container**, for example `docker exec opendivdb /opendivdb collections --config /etc/opendivdb/opendivdb.yml`.
+- **`rebuild-list` needs a container of its own**, after `docker stop opendivdb`:
+
+  ```sh
+  docker run --rm --volume opendivdb:/data --volume "$PWD/settings:/etc/opendivdb:ro" --volume "$PWD/secrets:/run/secrets:ro" \
+    opendivdb rebuild-list --config /etc/opendivdb/opendivdb.yml
+  ```
+
 - **Always use `--stop-timeout 15`**, or `stop_grace_period: 15s` in Compose. `serve` needs up to 9 seconds to stop. Docker usually waits for 10, but Docker Desktop kills a container after 3. Then the last line of the log is `stopping`, the exit code is 137, and the next start can take longer.
 - **Always give the volume a name.** Without `--volume NAME:/data`, Docker creates a volume with a random name. The next container does not find it and starts with an empty database, and `--rm` or `docker rm -v` deletes it together with the documents. While the container exists, this shows the name: `docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' CONTAINER`
 - **Only one container may use a volume**, see `database.path` under [Settings](server.md#settings).
@@ -135,15 +142,23 @@ What to look out for:
 
 The repository has neither a manifest nor a test for Kubernetes. This list says what to set and why. The settings file and the options of the program are those of [Containers](#containers).
 
-- **A StatefulSet with `replicas: 1`, and a volume with the access mode `ReadWriteOncePod`.** Kubernetes then gives the volume to only one pod in the whole cluster, also after somebody removed a pod by force. It needs a storage driver (CSI) that supports this. More replicas are never right: with a volume for each, they are separate databases.
-- **A Deployment is only safe if its pods always run on the same node**, with one replica and the strategy `Recreate`. Kubernetes waits for the end of the old pod only in an update. If somebody deletes the pod or its node fails, another one can start while the old one still runs. On the same node, the database refuses the second one, which ends with `the folder in database.path is used by another program` until the first one is gone. On two nodes, the lock of the database may not work, and both write to the same files.
+- **A StatefulSet with `replicas: 1`, and a volume with the access mode `ReadWriteOncePod`.** Kubernetes then gives the volume to only one pod in the whole cluster. It needs a storage driver (CSI) that supports this. More replicas are never right: with a volume for each, they are separate databases.
+- **If the pod never became ready and you correct the StatefulSet**, delete the pod too, for example `kubectl delete pod opendivdb-0`. Otherwise, Kubernetes goes on waiting for the old one.
+- **If the node fails, Kubernetes usually starts no other pod by itself**, because the old one could still run. First make sure that the node is switched off. Then remove it from the cluster with `kubectl delete node NAME`. Never remove the pod by force while its node may still run: Kubernetes can give the volume to another node after some minutes, although the old program still writes.
+- **A Deployment** needs one replica, the strategy `Recreate`, and the same volume with `ReadWriteOncePod`. Kubernetes waits for the end of the old pod only in an update. If somebody deletes the pod or its node fails, it creates another one while the old one can still run, and only the volume keeps that one waiting. Without `ReadWriteOncePod`, two pods can run at the same time. On the same node, the database refuses the second one, which ends with `the folder in database.path is used by another program` until the first one is gone. On two nodes, the lock of the database may not work, and both can write to the same files if the storage allows that.
 - **Block storage, and no network file system**, see [System and drive](#system-and-drive).
 - **The user 1000:** `runAsUser: 1000`, `runAsGroup: 1000` and `runAsNonRoot: true`. A new volume usually belongs to root, and the error is `permission denied` then. `fsGroup: 1000` gives the program access. Set `fsGroupChangePolicy: OnRootMismatch` too. Otherwise, Kubernetes changes the permissions of all files at each start, and the log warns that others can read the key of the certificate.
 - **`readOnlyRootFilesystem: true`** is possible, because the program writes only to the volume. It needs no capabilities either (`drop: ["ALL"]`).
 - **Secrets are readable for everybody in the container by default**, so the log warns with `other users of this computer can read …`. Nobody else is in the container, so that is only a hint there. With `defaultMode: 0440` and `fsGroup: 1000`, only the group of the program can read them, but the warning stays. If the secrets come from [variables](server.md#secrets) instead of files, there is none.
-- **The certificate:** `self_signed_folder` must be on the volume, but outside of `database.path`. Write the name of the Service that clients use into `server_names` before the first start, for example `opendivdb.default.svc.cluster.local`.
+- **The certificate:** `self_signed_folder` must be on the volume, but outside of `database.path`. Write the name of the Service that clients use into `server_names` before the first start, for example `opendivdb.default.svc.cluster.local`. `kubectl cp` does not work, because the image has no `tar`. This gets `server.crt` for the clients, while `kubectl port-forward pod/opendivdb-0 7500:7500` runs in another terminal:
+
+  ```sh
+  openssl s_client -connect localhost:7500 </dev/null | openssl x509 > server.crt
+  ```
+
+  Or put [your own certificate](server.md#certificates) into a Secret.
 - **A startup probe with `tcpSocket` on the port 7500 and a lot of time**, for example `periodSeconds: 10` and `failureThreshold: 60` for 10 minutes. The port opens only after the database has recovered from a crash. If Kubernetes ends the program before that, the next start begins from the beginning.
-- **A readiness probe with `tcpSocket`** on the same port. Do not use an HTTP probe: every request needs the password, and each attempt is counted in the log as a connection that ended before. `opendivdb collections` is no probe either, because its exit code is 0 also if a collection cannot be used.
+- **A readiness probe with `tcpSocket`** on the same port. Do not use an HTTP probe: every request needs the password, so it fails, and the log counts each attempt as a connection that ended before or as a request without the right password. `opendivdb collections` is no probe either, because its exit code is 0 also if a collection cannot be used.
 - **`terminationGracePeriodSeconds`** is 30 by default, which is enough. Do not set less than 10.
 - **The limit for memory** must have room for queries and for the start after a crash, see [Memory](#memory).
 
@@ -304,7 +319,7 @@ If the error is `permission denied` or `the list of the collections has a format
 
 1. Stop the program that uses the database.
 2. **Put everything in its place**, for example connect all volumes. A collection whose folder is missing or empty does not get into the list, and nothing reports it any more. If the error says `nobody can say whether` and a name, that folder cannot be read. Bring it back, or move it away if it is no collection.
-3. Write the list: `./opendivdb rebuild-list --config opendivdb.yml`. In a [container](#containers), it needs the volume with the secrets too. In Go, `RebuildList` does the same:
+3. Write the list: `./opendivdb rebuild-list --config opendivdb.yml`. [Containers](#containers) has the command for Docker. In Go, `RebuildList` does the same:
 
    ```go
    rebuilt, err := opendivdb.RebuildList(config) // the same config as for Open
@@ -357,6 +372,7 @@ If something is wrong at the start, the last line begins with `opendivdb:`, and 
 | `the key in the file named in certificate_key has a passphrase` | Use the command in the error to write a copy without one |
 | `address: listen tcp :7500: bind: address already in use` | Another program has the port, maybe a second `serve` |
 | `the folder in database.path cannot be used`, with `permission denied` at the end | The user who runs the program needs to read and write there |
+| `certificate in self_signed_folder: …`, with `permission denied` at the end | The user who runs the program needs to read and write in that folder, and to read `server.crt` and `server.key` in it. If the folder does not exist yet, the user needs to write in the one above it. Do not delete the certificate because of this, even if the error suggests it |
 | `database.path leads through a link that cannot be followed` | Usually, a volume is away. Connect it, or correct the link |
 | `the list of the collections is damaged` or `is missing` | See [The list of the collections is damaged or missing](#the-list-of-the-collections-is-damaged-or-missing) |
 | `the list of the collections has a format that this version does not know` | A newer version wrote it. Use that one, and do not write the list again |
