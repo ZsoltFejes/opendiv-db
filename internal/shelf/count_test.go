@@ -52,7 +52,8 @@ func TestCountWithDamage(t *testing.T) {
 	if count, err := s.Count(goOn); err == nil {
 		t.Errorf("Count returned %d, although a file is damaged", count)
 	}
-	damagesOf(t, s)
+	for range s.After(0, "") { // This finds the damage.
+	}
 	if count, err := s.Count(goOn); !errors.Is(err, shelf.ErrUnreadable) {
 		t.Errorf("Count returned %d, %v, want ErrUnreadable", count, err)
 	}

@@ -645,7 +645,7 @@ func TestCollectionClosesWhileItIsMaintained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := opened.Refusal(); err != nil {
+	if err := opened.Flush(); err != nil {
 		t.Errorf("the collection refuses changes: %v", err)
 	}
 	deleteInside(t, database, "Fruits")

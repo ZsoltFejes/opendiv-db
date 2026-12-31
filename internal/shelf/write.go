@@ -1,7 +1,6 @@
 package shelf
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -43,23 +42,6 @@ func (s *Shelf) WriteIf(id string, data []byte, check func(current Document) err
 	return written.Time, err
 }
 
-// Store stores a document with its own time. The caller checks the ID, because every one is possible here. If the collection has exactly this
-// version already, nothing is written. After ErrUnavailable, the same is true as for Write.
-func (s *Shelf) Store(document Document) error {
-	_, _, err := s.change(document.ID, func(target *member) (record.Record, action, error) {
-		wanted := record.Record{Kind: record.Document, ID: document.ID, Time: document.Time, Body: document.Data}
-		stored, state, err := target.file.Read(document.ID)
-		if err != nil && !errors.Is(err, record.ErrBodyDamaged) {
-			return record.Record{}, skip, err
-		}
-		if err == nil && state == datafile.Exists && stored.Time.Equal(document.Time) && bytes.Equal(stored.Body, document.Data) {
-			return record.Record{}, skip, nil
-		}
-		return wanted, keep, nil
-	})
-	return err
-}
-
 // Delete removes a document. If it returns ErrNotFound with Settings.FlushWrites, the deletion by somebody else is on the drive. After
 // ErrUnavailable, the same is true as for Write.
 func (s *Shelf) Delete(id string) error {
@@ -81,8 +63,7 @@ type action int
 
 const (
 	skip  action = iota // It is not written.
-	keep                // It is written as it is.
-	stamp               // It gets the current time.
+	stamp               // It is written with the current time.
 )
 
 // change writes the record that prepare returns. Nobody else changes the file in between.
@@ -149,7 +130,7 @@ func (s *Shelf) changeIn(target *member, prepare func(target *member) (record.Re
 	done := change{number: number}
 	if action != skip {
 		if err := s.exclusively(func() (err error) {
-			done.written, err = s.append(target.file, prepared, action == stamp)
+			done.written, err = s.append(target.file, prepared)
 			return err
 		}); err != nil {
 			return change{}, err
@@ -208,11 +189,9 @@ func (s *Shelf) refusal() error {
 	return s.failure
 }
 
-// append writes a record to its data file and to the journal, or to none of them. It is called with writing held.
-func (s *Shelf) append(target *datafile.File, added record.Record, isStamped bool) (record.Record, error) {
-	if isStamped {
-		added.Time = s.now()
-	}
+// append writes a record with the current time to its data file and to the journal, or to none of them. It is called with writing held.
+func (s *Shelf) append(target *datafile.File, added record.Record) (record.Record, error) {
+	added.Time = s.now()
 	if err := s.goOn(); err != nil {
 		return record.Record{}, err
 	}
@@ -360,14 +339,6 @@ func (s *Shelf) refuse(err error) error {
 	s.writing.Lock()
 	defer s.writing.Unlock()
 	s.fail(err)
-	return s.failure
-}
-
-// Refusal returns the reason why nothing can be changed any more until the collection is opened again, or nil. It is an ErrUnavailable. If a
-// flush failed, nobody knows whether the last changes are on the drive.
-func (s *Shelf) Refusal() error {
-	s.writing.Lock()
-	defer s.writing.Unlock()
 	return s.failure
 }
 

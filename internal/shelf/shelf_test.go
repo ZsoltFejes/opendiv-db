@@ -55,34 +55,6 @@ func TestDeletingNothingWritesNothing(t *testing.T) {
 	}
 }
 
-func TestStore(t *testing.T) {
-	var announced []string
-	settings := plain()
-	settings.Changed = func(id string) { announced = append(announced, id) }
-	s := open(t, newDisk(t), settings)
-	first := shelf.Document{ID: "apple", Time: time.Unix(1000, 5).UTC(), Data: []byte("1")}
-	newer, other := first, first
-	newer.Time = newer.Time.Add(1)
-	other.Data = []byte("2")
-	for _, test := range []struct {
-		document shelf.Document
-		changed  bool
-	}{{first, true}, {first, false}, {newer, true}, {first, true}, {other, true}, {other, false}} {
-		before := len(announced)
-		check(t, s.Store(test.document))
-		if changed := len(announced) > before; changed != test.changed {
-			t.Errorf("Store of %v announced a change: %t, want %t", test.document, changed, test.changed)
-		}
-		if got, err := s.Read("apple"); err != nil || !got.Time.Equal(test.document.Time) || string(got.Data) != string(test.document.Data) {
-			t.Errorf("after Store of %v, Read returned %v, %v", test.document, got, err)
-		}
-	}
-	check(t, s.Delete("apple"))
-	if len(announced) != 5 {
-		t.Errorf("there were notices for %v, want 5", announced)
-	}
-}
-
 func TestTimeNeverGoesBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := open(t, newDisk(t), plain())
@@ -227,7 +199,6 @@ func TestClosed(t *testing.T) {
 	check(t, s.Close())
 	for name, use := range map[string]func() error{
 		"Write":  func() error { _, err := s.Write("apple", []byte("2")); return err },
-		"Store":  func() error { return s.Store(shelf.Document{ID: "apple", Data: []byte("2")}) },
 		"Delete": func() error { return s.Delete("apple") },
 		"Read":   func() error { _, err := s.Read("apple"); return err },
 		"Flush":  s.Flush,
