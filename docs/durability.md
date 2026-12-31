@@ -12,8 +12,8 @@ A change is an `Add`, `Write`, `WriteIfUnchanged` or `Delete`. It is confirmed w
 | The operating system crashes, or the power fails | Every confirmed change is kept | The newest changes can be lost, usually those of about the last second |
 | The drive is full | The change returns an error and is not saved. Nothing that was confirmed is lost. Some file systems report it [only when they flush](#after-an-error-of-the-drive), and then the next row is true | The same |
 | The drive cannot flush | The change returns `ErrUnavailable`, and the collection takes no more changes | The next change returns `ErrUnavailable`. Confirmed changes since the last flush can be lost, also without a crash |
-| A data file is damaged | The documents in the damaged place are unreadable, unless the journal still has them. That is reported when somebody reads them | The same |
-| The journal is damaged | Usually nothing is lost, because the data files have everything too. If its beginning or its list cannot be read, the whole collection is [unavailable](#what-makes-a-whole-collection-unavailable) | The same |
+| A data file is damaged | The documents in the damaged place are unreadable, and that is reported when somebody reads them. What the journal still has is [repaired](#what-repairs-it), often only later | The same |
+| The journal is damaged | Usually nothing is lost, because the data files have everything too. If its beginning, its list or the record of a split or cleaned data file cannot be read, the whole collection can be [unavailable](#what-makes-a-whole-collection-unavailable) | The same |
 
 If a crash or a power failure and damage come together, more can be lost, see [What can be lost without an error](#what-can-be-lost-without-an-error) and [What makes a whole collection unavailable](#what-makes-a-whole-collection-unavailable). All of this is only true if the drive and the file system do [what is assumed](#what-is-assumed).
 
@@ -80,7 +80,7 @@ Each record has a checksum, and with encryption also an authentication tag. So d
 | Reading a document, or a query | The content of what is read |
 | A new journal | The heads in the data files that changed, and the content that is new in them |
 
-**A data file that is damaged or gone is not reported at the start.** `Collections` and `Check` only look whether the folder of the collection is there, so they never show it, not even after somebody got `ErrUnreadable`. Only reading finds it, for example a query of the whole collection.
+**A data file that is damaged or gone is not reported at the start.** `Collections` and `Check` only look whether the folder of the collection is there, so they never show it, not even after somebody got `ErrUnreadable`. You hear of it when you read, for example with a query of the whole collection, or from `WriteIfUnchanged`. `Add`, `Write` and `Delete` return no error for it.
 
 **If only the content of a document is damaged**, this document is `ErrUnreadable`. All others can be read.
 
@@ -92,8 +92,8 @@ A query and a subscription need the whole collection, so they return only an err
 
 ### What repairs it
 
-- **The journal has the latest changes once more.** A document whose content is damaged in the data file is `ErrUnreadable` at first, even if the journal has it. It is repaired from there when the next journal starts, when its data file is split or cleaned, or by `Close`. Opening after a crash also writes the end of each data file again from the journal. `Close` does this only if something was changed since the collection was opened, or since the last journal.
-- **There is a gap in this.** While a new journal starts, each data file is checked once. A document that was written shortly before its file was checked, and is damaged after that, is not checked again. Unless somebody writes it again before the next journal starts, the good copy goes with the old one, and the document stays unreadable. Reading it does not save it.
+- **The journal has the latest changes once more.** A document whose content is damaged in the data file is `ErrUnreadable` at first, even if the journal has it. It is repaired from there when the next journal starts, when its data file is split or cleaned, or by `Close`. `Close` does it only if something was changed since the collection was opened, or since the last journal. Opening after a crash also writes the end of each data file again from the journal.
+- **There is a gap in this.** The content of a document is checked once: when a new journal starts, or when its data file is split or cleaned. If it is damaged after that, the next journal does not check it again, although the current one can still have it. Unless the document is written again, or its file is split or cleaned, before the next journal starts, the good copy goes with the current one, and the document stays unreadable. Reading it does not save it.
 - **Writing a single damaged document again, or deleting it**, repairs it. `WriteIfUnchanged` cannot do that, because it has to read the document first.
 - **A damaged part stays damaged.** Documents in it can be written again and read then, but queries of the collection return the error for ever, even if every document was written again. The way out is a new collection with the documents that `All` still returns.
 
@@ -101,18 +101,18 @@ A query and a subscription need the whole collection, so they return only an err
 
 In these cases, confirmed changes are gone, also with `FlushWrites`, and nothing reports it. Each needs several mishaps at the same time:
 
-- **The power fails, and changes of the last flush are damaged in the journal.** The data files also have them, but these are not flushed for a confirmation, so the power failure can take them away there. Then the first change that is missing in both is lost, and all later ones with it, also those that could still be read. The documents have their older version, or are not there. One flush can confirm the changes of several writers. If a later record says that a missing change was on the drive, the loss is noticed, and the collection is unavailable instead.
-- **The power fails, and the journal is damaged from the place where a data file was split or cleaned up to its end.** If the data files have lost the later changes too, the collection goes on with the old file, without those changes. If anything still shows them, the collection is unavailable instead.
+- **The power fails, and changes of the last flush are damaged in the journal, or everything from an earlier change up to the end of the journal.** The data files also have them, but these are not flushed for a confirmation, so the power failure can take them away there. Then the first change that is missing in both is lost, and all later ones with it, also those that could still be read. The documents have their older version, or are not there. One flush can confirm the changes of several writers. If a later record says that a missing change was on the drive, the loss is noticed, and the collection, or sometimes a part of it, cannot be used instead.
+- **The power fails, and the journal is damaged from the record of a split or cleaned data file on, up to the end of the journal.** If the data files have lost the later changes too, the collection goes on with the old file, without those changes. If anything still shows them, the collection is unavailable instead.
 - **Somebody deletes the journal while the program runs, and the power fails before a new one starts.** Writing goes on without an error, because the open file still exists for the program. If the collection was created since the program started and its data file has nothing on the drive yet, it opens as a new and empty one. Otherwise, it is unavailable.
-- **A journal of another collection is in the place of the own one, and the header of the own data file is damaged.** This is possible only without encryption, and if the other collection was not closed. The collection can then take over the foreign journal. It returns documents of the other collection, and its own ones are lost, also in the file.
+- **A journal of another collection is in the place of the own one, and the header of the own data file is damaged.** The collection can then take over the foreign journal, and its own documents are lost, also in the file. It returns documents of the other collection, or is empty if that never had any. In other cases, reading returns `ErrUnreadable`. With encryption, this is possible only if the other collection had the same name and the same key.
 - **The first copy of the list of the collections is damaged, and the second one is older**, because the drive could not write it at the last change. A collection that was deleted can be in use again then, and a new one can be missing in the list. `UnlistedFolders` returns its folder then.
 
 ## What makes a whole collection unavailable
 
 A collection cannot be opened if its files show that something is missing which was on the drive, and nobody can say which documents are affected. It is `ErrUnavailable` then, also for documents that were flushed long ago, and every opening fails again. The other collections are not affected. This happens
 
-- if the power fails, and the journal is damaged further forward, so that a later record shows that something is missing. If the data files still have the missing changes, for example because only the program was killed, nothing is lost. Sometimes only a part of the collection is affected, which is damaged as [described above](#damage);
-- if the journal is gone, for example because somebody deleted it, or so damaged that neither copy of its beginning or of its list can be read. This needs no power failure, and also happens to a collection that was closed, although the data files have everything. If somebody deletes the journal while the program runs, `Close` writes a new one if something was changed;
+- if the power fails, and the journal is damaged further forward, so that a later record shows that something is missing. If the data files still have the missing changes of documents, for example because only the program was killed, nothing is lost. Sometimes only a part of the collection is affected, which is damaged as [described above](#damage);
+- if the journal is gone, for example because somebody deleted it, or so damaged that neither copy of its beginning or of its list can be read. This needs no power failure, and also happens to a collection that was closed, although the data files have everything. After a crash, the same is true for the record of a split or cleaned data file, if there are later changes. If somebody deletes the journal while the program runs, `Close` writes a new one if something was changed;
 - if there are files of another collection in the folder. When they are gone, the collection opens again.
 
 ## What nobody notices

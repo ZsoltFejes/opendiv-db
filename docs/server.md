@@ -648,4 +648,4 @@ Compare with `errors.Is` and not with the text.
 | `client.ErrClosed` | `Close` was called |
 | `opendivdb.ErrSubscriptionClosed`: `subscription is closed` at the end | The subscription is over. The text before it is the reason, and the error is that reason too, for example `client.ErrWrongPassword`. Without one, `Unsubscribe` was called. See [When the connection breaks](#when-the-connection-breaks) |
 | `this is not an answer of an opendiv-db server`, `the server does not offer HTTP/2` | Something else is at the address, or in between |
-| `no space left on device` | The drive of the server is full. The change was not saved, unless the error is also `opendivdb.ErrUnavailable` |
+| `no space left on device` | The drive of the server is full. The change was not saved. Only if the error is also `opendivdb.ErrUnavailable`, it can have been saved |
