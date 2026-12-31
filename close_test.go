@@ -65,6 +65,7 @@ func TestNothingWorksAfterClose(t *testing.T) {
 		"one that is not":    func() error { _, err := database.Collection("Herbs").Documents(); return err },
 		"Check":              fruits.Check,
 		"Collections":        func() error { _, err := database.Collections(); return err },
+		"UnlistedFolders":    func() error { _, err := database.UnlistedFolders(); return err },
 		"Source":             func() error { _, err := database.Source(); return err },
 		"DeleteCollection":   func() error { return database.DeleteCollection("Fruits") },
 		"RestoreCollection":  func() error { return database.RestoreCollection("Fruits") },

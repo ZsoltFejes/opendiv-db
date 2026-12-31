@@ -8,16 +8,16 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
-// CollectionState is a collection of a database, or a folder that can be one. Err is nil, or says why it cannot be used at the moment.
+// CollectionState is a collection of a database. Err is nil, or says why it cannot be used at the moment.
 type CollectionState struct {
 	Name string
 	Err  error
 }
 
-// Collections returns all collections in alphabetical order, also those that are there but cannot be used, for example links that lead
-// nowhere, folders without permission to read them, and collections that are missing although nobody deleted them. Their error is
-// ErrUnavailable. Deleted collections are not returned, see DeletedCollections. Collections tries to open those that could not be opened before,
-// and looks again for folders that were empty or missing when the database was opened, so a volume that is there again is noticed.
+// Collections returns all collections in alphabetical order, also those that cannot be used, for example because their files are damaged or
+// nobody may read them, or because they are missing although nobody deleted them. Their error is ErrUnavailable. Deleted collections are not
+// returned, see DeletedCollections, and neither are folders that the database did not create, see UnlistedFolders. Collections tries to open
+// those that could not be opened before, so the volume of a collection that is there again is noticed.
 func (d *Database) Collections() ([]CollectionState, error) {
 	end, err := d.repository.lifetime.begin()
 	if err != nil {
@@ -29,15 +29,29 @@ func (d *Database) Collections() ([]CollectionState, error) {
 	states := make([]CollectionState, 0, len(found))
 	for _, state := range found {
 		problem := d.repository.check(state.Name)
-		switch {
-		case errors.Is(problem, ErrInvalidName):
-			problem = explain(state.Name, state.Err) // This says that there are files that nobody can use.
-		case errors.Is(problem, ErrNotFound), errors.Is(problem, ErrCollectionDeleted):
+		if errors.Is(problem, ErrNotFound) || errors.Is(problem, ErrCollectionDeleted) {
 			continue // It has gone since.
 		}
 		states = append(states, CollectionState{Name: state.Name, Err: problem})
 	}
 	return states, nil
+}
+
+// UnlistedFolders returns the folders that were in the folder of the database when it was opened, but not in its list of the collections, in
+// alphabetical order. That includes files of a collection that somebody put in the place of one that was removed for ever. Only the database
+// creates collections, so it never uses such a folder. As long as it has files, or cannot be read, creating a collection with its name returns
+// ErrUnavailable. If it is empty, there can be a new collection in it. A folder is not returned any more once the list has something new about
+// its name.
+//
+// Folders whose name begins with a dot or ends in .tmp usually belong to other programs. They are only returned if they have files of a
+// collection.
+func (d *Database) UnlistedFolders() ([]string, error) {
+	end, err := d.repository.lifetime.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	return d.repository.folder.Unlisted(), nil
 }
 
 // Check returns nil if there is a collection with exactly this name and its folder is in its place. Otherwise it returns ErrNotFound or

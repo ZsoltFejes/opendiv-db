@@ -73,7 +73,7 @@ A collection can therefore take up more space than its documents: about twice as
 
 ## What happens to a deleted collection
 
-The list says for each collection in which state it is:
+Files in a folder that is not in the list, or whose state is `gone`, are not used. The list says for each collection in which state it is:
 
 | State | Meaning |
 |---|---|
@@ -93,7 +93,7 @@ Before a removal, the state becomes `removing` on the drive. From then on, nobod
 
 Only files that the library made are removed, and the folder only if nothing else is in it. When the files are gone, the state becomes `gone`, and the lock file of the collection goes last. If something is in the way, the database tries it again, at first after a second and later once a minute.
 
-**If you put an older list back,** collections that were deleted since then are in use again, and restored ones can be deleted again. Look at `DeletedCollections` at once then, because their time goes on.
+**If you put an older list back,** collections that were deleted since then are in use again, and restored ones can be deleted again. Those that were created since then are not in it, so they are not used until the list is [written again](../README.md#rebuilding-the-list-of-the-collections). Look at `DeletedCollections` at once then, because their time goes on.
 
 ## Files
 

@@ -61,9 +61,10 @@ type Folder struct {
 	mutex sync.RWMutex
 	// settings is nil until the collections were opened.
 	settings func(collection string) shelf.Settings
-	// collections has all folders that are or can become a collection, by their exact names. None is ever removed. It also has folders with
-	// files whose names are not UTF-8, which only States returns.
+	// collections has all folders that are or can become a collection, by their exact names. None is ever removed.
 	collections map[string]*collection
+	// unlisted has what Unlisted returns, with what the list had about each name when the database was opened. It is never changed.
+	unlisted map[string]register.Entry
 }
 
 // State is a collection in the folder. Err says why it could not be opened, or is nil. What went wrong later is only returned by the
@@ -162,6 +163,8 @@ func (f *Folder) Absent() ([]string, error) {
 // record.ErrWrongKey, and the Folder can only be closed. The same is true if it fits none of the deleted ones, unless there is another one
 // whose key nobody can find out.
 //
+// Only collections in the list are opened. Other folders stay as they are, whatever is in them: see Unlisted.
+//
 // If there is no list of the collections, OpenCollections writes an empty one before anything else. But in these cases, it changes nothing
 // and returns an error that is shelf.ErrUnavailable: ErrListMissing if there are collections, another one if there can be some, because a
 // folder cannot be read and its name does not look like that of another program, and register.ErrUnreadable if the list is damaged.
@@ -184,6 +187,7 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 		return err
 	}
 	collections := make(map[string]*collection)
+	unlisted := make(map[string]register.Entry)
 	var all []*collection
 	for _, entry := range entries {
 		// It is not known what a link leads to that cannot be followed.
@@ -191,9 +195,10 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 			continue
 		}
 		one := newCollection(f, entry.Name, settings)
-		if !utf8.ValidString(entry.Name) {
-			one.refuseName()
-			collections[one.name] = one
+		if !utf8.ValidString(entry.Name) { // No collection can have this name, so the list never has it.
+			if found, _ := inspect(f.disk, filepath.Join(f.path, entry.Name)); !seemsToBelongToOthers(entry.Name, found) {
+				unlisted[entry.Name] = register.Entry{}
+			}
 		} else if CheckCollection(entry.Name) == nil {
 			collections[one.name] = one
 			if !one.setDeleted() {
@@ -233,7 +238,12 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 		}
 	}
 	f.removeLeftovers(all)
-	// If this fails, for example on a full drive, the collections can be used nevertheless, except for new ones. Close tries once more.
+	for _, one := range all {
+		if one.isUnlisted() {
+			unlisted[one.name] = f.list.Entry(one.name)
+		}
+	}
+	// If this fails, for example on a full drive, the collections can be used nevertheless, except for new ones.
 	if err := f.listCollections(); err != nil {
 		for _, one := range all {
 			one.closeIfNew(err)
@@ -241,7 +251,7 @@ func (f *Folder) OpenCollections(settings func(collection string) shelf.Settings
 	}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
-	f.settings = settings
+	f.settings, f.unlisted = settings, unlisted
 	return nil
 }
 
@@ -255,17 +265,17 @@ func (f *Folder) removeLeftovers(collections []*collection) {
 	}
 }
 
-// listCollections adds all collections to the list that are there and that nobody deleted. Somebody can have copied their folders into the
-// database, or the program ended while it created them. In a replica, those that cannot be opened are left out, because nobody knows whether
-// they are copies, and with their IDs in the list, their files could be removed later. The same is true everywhere for those whose creation was
-// interrupted, because nothing is lost if they go missing. It is called with creating held.
+// listCollections notes the IDs of the collections in the list, and that those must be there from now on whose creation was interrupted. In a
+// replica, those that cannot be opened are left out, because nobody knows whether they are copies, and with their IDs in the list, their files
+// could be removed later. The same is true everywhere for those whose creation was interrupted, because nothing is lost if they go missing. It
+// never adds a collection. It is called with creating held.
 func (f *Folder) listCollections() error {
 	var found []*collection
 	f.mutex.RLock()
 	for name, one := range f.collections {
-		latest := one.latest.Load()
-		isThere := latest.shelf != nil || !f.isReplica && latest.found >= withoutJournal && !f.list.Entry(name).IsNew
-		if latest.deletion == nil && CheckCollection(name) == nil && isThere {
+		latest, entry := one.latest.Load(), f.list.Entry(name)
+		isThere := latest.shelf != nil || !f.isReplica && latest.found >= withoutJournal && !entry.IsNew
+		if entry.State == register.Live && isThere {
 			found = append(found, one)
 		}
 	}
@@ -342,7 +352,7 @@ func (f *Folder) checkKeyOfDeleted(collections map[string]*collection) error {
 		if latest.provesKey() {
 			return nil
 		}
-		if CheckCollection(name) != nil {
+		if !one.canHaveFiles() {
 			continue
 		}
 		id := one.id()
@@ -355,7 +365,7 @@ func (f *Folder) checkKeyOfDeleted(collections map[string]*collection) error {
 			return nil
 		case latest.deletion == nil:
 			isWrong := errors.Is(err, record.ErrWrongKey)
-			isUncertain = isUncertain || !isWrong && (one.isUnopened() || f.expects(name))
+			isUncertain = isUncertain || !isWrong && (one.isUnopened(latest) || f.expects(name))
 		case errors.Is(err, record.ErrWrongKey):
 			wrong = fmt.Errorf("deleted collection %q: %w", name, err)
 		}
@@ -378,7 +388,7 @@ func (f *Folder) checkKeyFor(wanted string, found content) error {
 			return nil
 		}
 		showsNoMore := latest.found == unfinished || latest.found == found
-		if name != wanted && !showsNoMore && one.isUnopened() {
+		if name != wanted && !showsNoMore && one.isUnopened(latest) {
 			unopened = name
 		}
 	}
@@ -564,7 +574,8 @@ func (f *Folder) reserve(name string) *collection {
 }
 
 // LookAgain tries to open the folders in which there was no collection, and the collections that are missing, because a volume can have
-// arrived in their place. Each is tried at most once per second. It does not notice folders that were created since OpenCollections.
+// arrived in their place. What arrived is only used if the list has the collection. Each is tried at most once per second. It does not notice
+// folders that were created since OpenCollections.
 func (f *Folder) LookAgain() {
 	var missing []string
 	f.mutex.RLock()
@@ -585,8 +596,8 @@ func (f *Folder) LookAgain() {
 func (f *Folder) LookNow() {
 	var unopened []*collection
 	f.mutex.RLock()
-	for name, one := range f.collections {
-		if latest := one.latest.Load(); latest.shelf == nil && latest.deletion == nil && CheckCollection(name) == nil {
+	for _, one := range f.collections {
+		if latest := one.latest.Load(); latest.shelf == nil && latest.deletion == nil {
 			unopened = append(unopened, one)
 		}
 	}
@@ -609,11 +620,9 @@ func (f *Folder) CheckPlace() error {
 	return nil
 }
 
-// States returns all collections by name, with those that could not be opened. It does not try them again and does not look for new ones, see
-// LookAgain. Deleted collections are not included, see Deletions.
-// If a name begins with a dot or ends in .tmp, the folder can belong to another program. Then it is only included if a file of a collection
-// was seen in it, and not if it is a link that leads nowhere, although that can be a hidden collection whose volume is away. A folder with
-// files whose name is not UTF-8 is included, and its error is ErrInvalidName too. After Close, all have shelf.ErrClosed.
+// States returns all collections in the list by name, with those that could not be opened. It does not try them again, see LookAgain. Deleted
+// collections are not included, see Deletions, and neither are folders that are not in the list, see Unlisted. After Close, all have
+// shelf.ErrClosed.
 func (f *Folder) States() []State {
 	f.mutex.RLock()
 	defer f.mutex.RUnlock()
@@ -623,7 +632,7 @@ func (f *Folder) States() []State {
 	states := make([]State, 0, len(f.collections))
 	for name, one := range f.collections {
 		latest := one.latest.Load()
-		if latest.deletion != nil || errors.Is(latest.err, shelf.ErrNotFound) || one.belongsToOthers() {
+		if latest.deletion != nil || !one.exists(latest) {
 			continue
 		}
 		state := State{Name: name, Err: latest.err}
@@ -634,6 +643,26 @@ func (f *Folder) States() []State {
 	}
 	slices.SortFunc(states, func(a, b State) int { return strings.Compare(a.Name, b.Name) })
 	return states
+}
+
+// Unlisted returns the folders that were there when the database was opened and that are not in the list, in alphabetical order. Only the
+// database creates collections, so it does not use them. A folder is left out once the list has something new about its name, for example
+// because the database created a collection in it.
+//
+// If a name begins with a dot or ends in .tmp, the folder can belong to another program. Then it is only included if a file of a collection
+// was seen in it. What a removal left of a deleted collection is not included either, unless there can be documents. A name can be one that no
+// collection can have, because it is not UTF-8.
+func (f *Folder) Unlisted() []string {
+	f.mutex.RLock()
+	defer f.mutex.RUnlock()
+	var folders []string
+	for name, before := range f.unlisted {
+		if f.list.Entry(name) == before {
+			folders = append(folders, name)
+		}
+	}
+	slices.Sort(folders)
+	return folders
 }
 
 // Close closes all collections, so that opening them again needs no recovery, and then lets go of the lock, also if it returns an error. It
@@ -669,8 +698,6 @@ func (f *Folder) closeList() error {
 	if !f.isOpened() {
 		return nil
 	}
-	// If these fail, files stay longer, and a collection that goes missing until the next start is not noticed. Neither loses anything.
-	_ = f.listCollections()
-	_ = f.NoteTime()
+	_ = f.NoteTime() // If this fails, files stay longer, which loses nothing.
 	return f.list.Close()
 }

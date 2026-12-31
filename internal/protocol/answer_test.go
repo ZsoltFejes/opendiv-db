@@ -25,16 +25,6 @@ func TestCollectionsAnswer(t *testing.T) {
 			`{"name":"Fruits","error":{"code":"unavailable","message":"collection is unavailable: Fruits: no permission"}}`,
 			opendivdb.ErrUnavailable,
 		},
-		"not UTF-8": {
-			opendivdb.CollectionState{Name: "Fr\xffuits"},
-			`{"name":"Fr` + "\ufffd" + `uits","error":{"code":"invalid_name","message":"invalid name: collection \"Fr\\xffuits\" is not valid UTF-8"}}`,
-			opendivdb.ErrInvalidName,
-		},
-		"not UTF-8 and unavailable": {
-			opendivdb.CollectionState{Name: "\xff", Err: opendivdb.ErrUnavailable},
-			`{"name":"` + "\ufffd" + `","error":{"code":"invalid_name","message":"invalid name: collection \"\\xff\" is not valid UTF-8"}}`,
-			opendivdb.ErrInvalidName,
-		},
 	} {
 		sent := protocol.CollectionsAnswer{Collections: []protocol.Collection{protocol.CollectionOf(test.state)}}
 		var line bytes.Buffer

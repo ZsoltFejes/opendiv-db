@@ -3,7 +3,6 @@ package folder_test
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,11 +29,11 @@ func expectMark(t testing.TB, when string, f *folder.Folder, name string, want r
 
 // Whoever took over a deletion can tell whether it became final, whatever happened to the name since.
 func TestFinalDeletionIsKept(t *testing.T) {
-	path, copied := t.TempDir(), filepath.Join(t.TempDir(), "copied")
+	path := t.TempDir()
 	f := open(t, disk.System{}, path, plain)
 	create(t, f, "Fruits")
 	var final time.Time
-	for round := range 3 {
+	for range 3 {
 		for _, when := range []string{"new", "opened again"} {
 			expectMark(t, when, f, "Fruits", register.Entry{State: register.Live, FinalDeletedAt: final})
 			f = reopen(t, disk.System{}, f, path)
@@ -45,21 +44,13 @@ func TestFinalDeletionIsKept(t *testing.T) {
 		check(t, f.Delete("Fruits"))
 		f = reopen(t, disk.System{}, f, path)
 		expectMark(t, "deleted", f, "Fruits", register.Entry{State: register.Deleted, FinalDeletedAt: final})
-		check(t, os.RemoveAll(copied))
-		copyTo(t, copied, filepath.Join(path, "Fruits"))
 		final = deletionOf(t, f, "Fruits").DeletedAt
 		check(t, f.Remove("Fruits", always))
 		for range 2 {
 			expectMark(t, "gone", f, "Fruits", register.Entry{State: register.Gone, FinalDeletedAt: final})
 			f = reopen(t, disk.System{}, f, path)
 		}
-		if round%2 == 0 {
-			check(t, f.Close())
-			copyTo(t, filepath.Join(path, "Fruits"), copied)
-			f = open(t, disk.System{}, path, plain)
-		} else {
-			create(t, f, "Fruits")
-		}
+		create(t, f, "Fruits")
 	}
 }
 
@@ -165,28 +156,4 @@ func TestDeletionHasNumberOfDocuments(t *testing.T) {
 		}
 		f = reopen(t, disk.System{}, f, path)
 	}
-}
-
-// If the list could not be written, it can still say that a collection is gone that is in use again.
-func TestMarkOfCollectionInUse(t *testing.T) {
-	path := t.TempDir()
-	f := open(t, disk.System{}, path, plain)
-	create(t, f, "Fruits")
-	check(t, f.Delete("Fruits"))
-	copied := filepath.Join(t.TempDir(), "copied")
-	copyTo(t, copied, filepath.Join(path, "Fruits"))
-	deletedAt := deletionOf(t, f, "Fruits").DeletedAt
-	check(t, f.Remove("Fruits", always))
-	check(t, f.Close())
-	copyTo(t, filepath.Join(path, "Fruits"), copied)
-	f = open(t, hookedDisk{disk.System{}, func(operation, created string) error {
-		if operation == "create" && strings.HasSuffix(created, ".new") {
-			return os.ErrPermission
-		}
-		return nil
-	}}, path, plain)
-	if _, err := f.Collection("Fruits"); err != nil {
-		t.Fatal(err)
-	}
-	expectMark(t, "in use", f, "Fruits", register.Entry{State: register.Live, FinalDeletedAt: deletedAt})
 }

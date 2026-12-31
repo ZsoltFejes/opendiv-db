@@ -387,6 +387,7 @@ Lines of `serve`:
 | `the certificate expired on 2026-01-15, so clients refuse it` | Renew it, see [Certificates](#certificates) |
 | `clients need this file to trust the server, as their CA file` | Where the self-signed certificate is |
 | `a collection cannot be used` | The `reason` says why, for example because its files are damaged. All others work. With `level=ERROR`, the collection is missing: its folder is gone or empty, although nobody deleted the collection. Bring the folder back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
+| `a folder is not in the list of the collections, so it is not used` | Only the database creates collections, and the `folder` is usually from somebody else, for example a copy. Move it away. An empty one can be left from a creation that failed, and does no harm. If it is your own collection, see [A damaged or missing list of the collections](#a-damaged-or-missing-list-of-the-collections) |
 | `backups can connect` | The port for backups is open |
 | `clients can connect` | Everything is ready |
 | `a collection was deleted`, `a deleted collection was restored`, `a deleted collection was removed for ever` | With the `collection`. After the last one, nothing can bring it back |
@@ -802,6 +803,8 @@ The main copy is another database than before, or an earlier state of it. Nothin
 6. Start `serve`. **Start `backup` only when no collection is missing.** Otherwise, it can remove documents that only it still has.
 
 On the backup, stop `backup`, use the same command, and start `backup` again. It copies what is missing from the main copy. If the main copy is gone, compare the names, and go on with [The main copy is gone](#the-main-copy-is-gone). `promote` does not say then which collections are missing.
+
+If the log says that your own collection is not in the list, for example because you put its folder back after the list was written, stop the program, move both files of the list away, and follow the same steps. Deleted collections are in use again then.
 
 In [containers](#containers), `rebuild-list` also needs the volume with the secrets, unlike `promote`.
 

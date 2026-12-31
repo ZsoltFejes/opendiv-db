@@ -5,6 +5,7 @@ This page says which parts opendiv-db has, what each is responsible for, how a w
 Decisions about how it behaves, and the reasons, are in [adr](adr):
 
 - [Collection names are unique](adr/0001-collection-names-are-unique.md)
+- [There is one database](adr/0002-one-database.md)
 
 ## The parts
 
@@ -118,7 +119,7 @@ If something is missing that no crash can explain, a file was damaged. Then the 
 
 **Data files are limited to about 5,000 documents or 4 MB.** They are replaced as a whole when they are split or cleaned, and small ones need little time and space for that. Damage also affects fewer documents.
 
-**A list of the collections.** The folders alone cannot say whether a collection was deleted, lost, or never there. The list can, so a backup never has to guess it from what is missing.
+**A list of the collections.** The folders alone cannot say whether a collection was deleted, lost, or never there. The list can, so a backup never has to guess it from what is missing. Only the database adds a collection to it, when it creates one or when a lost list is written again. So as long as there is a list, files that somebody copied into the database, or that are left of an old collection, are not taken for one in use.
 
 **One program at a time.** The lock of the folder keeps others out. So everything that is in memory is right, and nobody has to look at the drive whether somebody else changed something. Several programs share a database through the server.
 

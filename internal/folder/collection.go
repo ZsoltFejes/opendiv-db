@@ -35,7 +35,7 @@ type attempt struct {
 	// shelf is nil if the collection could not be opened. Err says why then, and is shelf.ErrNotFound if there is none.
 	shelf *shelf.Shelf
 	err   error
-	// found is what was last seen in the folder. It never becomes less if there were files.
+	// found is what was last seen in the folder, also if that was in an earlier attempt.
 	found content
 	// hasLooked is true if this attempt could look into the folder.
 	hasLooked bool
@@ -83,6 +83,24 @@ func (c *collection) setDeleted() bool {
 // isRemoved reports whether the collection was deleted and its files were removed.
 func (c *collection) isRemoved() bool { return c.folder.list.Entry(c.name).State == register.Gone }
 
+// canHaveFiles reports whether files in the folder can belong to a collection in the list. All others say nothing about the key.
+func (c *collection) canHaveFiles() bool {
+	state := c.folder.list.Entry(c.name).State
+	return state != "" && state != register.Gone
+}
+
+// isUnlisted reports whether there is a folder that the list has nothing about, or files where the list says that they are gone.
+func (c *collection) isUnlisted() bool {
+	latest := c.latest.Load()
+	isUnlisted := c.folder.list.Entry(c.name).State == "" || errors.Is(latest.err, errUnlisted)
+	return isUnlisted && !seemsToBelongToOthers(c.name, latest.found)
+}
+
+// exists reports whether there is a collection that nobody deleted, also if it cannot be used, by what the latest attempt says.
+func (c *collection) exists(latest *attempt) bool {
+	return c.folder.list.Entry(c.name).State == register.Live && !errors.Is(latest.err, shelf.ErrNotFound)
+}
+
 // id returns the ID of the collection, or zero if nobody can find it out. While the collection cannot be used, the one in the list counts, also
 // if there are other files now.
 func (c *collection) id() record.CollectionID {
@@ -101,19 +119,9 @@ func (c *collection) id() record.CollectionID {
 	return found
 }
 
-// belongsToOthers reports whether the folder seems to belong to another program. Nobody knows what is in a hidden folder that cannot be read,
-// but usually it is one of the operating system, or a link that a program uses as a lock.
-func (c *collection) belongsToOthers() bool {
-	latest := c.latest.Load()
-	return latest.err != nil && !c.folder.expects(c.name) && (latest.found <= nothing || latest.found == foreign) && mayBelongToOthers(c.name)
-}
-
-// isUnopened reports whether there is a collection that could not be opened, but that this version can open later.
-func (c *collection) isUnopened() bool {
-	latest := c.latest.Load()
-	isMissing := errors.Is(latest.err, shelf.ErrNotFound)
-	isUnusable := latest.found == foreign || CheckCollection(c.name) != nil
-	return latest.shelf == nil && latest.deletion == nil && !isMissing && !isUnusable && !c.belongsToOthers()
+// isUnopened reports whether there is a collection that the latest attempt could not open, but that this version can open later.
+func (c *collection) isUnopened(latest *attempt) bool {
+	return latest.shelf == nil && latest.deletion == nil && latest.found != foreign && c.exists(latest)
 }
 
 // provesKey reports whether the key of the database is right. It is, although the collection cannot be used, if only its name is wrong.
@@ -161,18 +169,8 @@ func (c *collection) try(least content) {
 	c.open(least)
 }
 
-// refuseName says that the collection can never be used, unless its folder has nothing.
-func (c *collection) refuseName() {
-	found, err := inspect(c.folder.disk, filepath.Join(c.folder.path, c.name))
-	if found == nothing {
-		return
-	}
-	reason := errors.Join(CheckCollection(c.name), err)
-	c.latest.Store(&attempt{err: unavailableError(c.name, reason), found: found})
-}
-
-// create opens the collection whatever its folder has, unless the files belong to somebody else. It calls makeFolder before, while nobody
-// can remove the folder of an earlier collection with this name.
+// create opens the collection, and creates it if its folder has nothing. It calls makeFolder before, while nobody can remove the folder of an
+// earlier collection with this name.
 func (c *collection) create(makeFolder func() error) (*shelf.Shelf, error) {
 	c.opening.Lock()
 	defer c.opening.Unlock()
@@ -184,7 +182,8 @@ func (c *collection) create(makeFolder func() error) (*shelf.Shelf, error) {
 		return nil, err
 	}
 	result := c.open(nothing)
-	if result.err != nil && result.hasLooked && (result.found < foreign || c.isRemoved() && result.found == foreign) {
+	isEmpty := result.found < foreign || c.isRemoved() && result.found == foreign
+	if result.err != nil && result.hasLooked && isEmpty && !errors.Is(result.err, errUnlisted) {
 		// Nobody ever wrote to it, so it still does not exist, and the next call can try at once.
 		c.latest.Store(&attempt{err: missingError(c.name), endedAt: result.endedAt})
 	}
@@ -236,7 +235,9 @@ func (c *collection) look(path string) (content, error) {
 	return inspect(f.disk, path)
 }
 
-// openShelf returns shelf.ErrNotFound if the folder has less than the least content. It notes in result what it saw.
+// openShelf returns shelf.ErrNotFound if the folder has less than the least content, and errUnlisted if it has files, but the list has no
+// collection with this name. It notes in result what it saw. Only create calls it with nothing as the least content. The folder can be new then,
+// so it is no unlisted one if it vanishes or cannot be read.
 func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, error) {
 	f := c.folder
 	path := filepath.Join(f.path, c.name)
@@ -245,29 +246,32 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	if err := f.CheckPlace(); err != nil {
 		return nil, err
 	}
-	before := result.found
-	if f.expects(c.name) && isAbsent(found, err) {
+	entry := f.list.Entry(c.name)
+	if entry.IsExpected() && isAbsent(found, err) {
 		if found == unknown {
 			return nil, fmt.Errorf("%w (%w)", ErrMissing, err)
 		}
 		return nil, errors.Join(ErrMissing, err)
 	}
-	if c.isRemoved() && least > nothing && found != unknown && found < withoutJournal {
+	isGone := entry.State == register.Gone
+	if isGone && least > nothing && found != unknown && found < withoutJournal {
 		return nil, shelf.ErrNotFound // Files of others were left, or the file that is locked.
 	}
-	// Files of an unfinished creation do not count: nobody could write to them, and another attempt removes them.
-	hadFiles := before >= foreign && !f.list.Entry(c.name).IsNew
-	switch {
-	case err != nil && found == unknown:
-		if !hadFiles && least > nothing && f.isGone(c.name) {
+	if err != nil && found == unknown {
+		switch {
+		case !entry.IsExpected() && least > nothing && f.isGone(c.name):
 			return nil, shelf.ErrNotFound
+		case entry.State != register.Live && least > nothing:
+			return nil, fmt.Errorf("%w (%w)", errUnlisted, err)
 		}
 		return nil, err
-	case hadFiles && found < foreign:
-		return nil, errFilesGone
 	}
 	result.found, result.hasLooked = found, true
-	switch {
+	switch isUnlisted := entry.State == "" && found >= unfinished || isGone && found >= withoutJournal; {
+	case isUnlisted && err != nil:
+		return nil, fmt.Errorf("%w (%w)", errUnlisted, err)
+	case isUnlisted:
+		return nil, errUnlisted
 	case err != nil:
 		return nil, err
 	case found < least:
@@ -297,7 +301,7 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	if err := f.CheckPlace(); err != nil {
 		return nil, errors.Join(err, opened.Close())
 	}
-	// OpenCollections adds all that it found at once.
+	// OpenCollections changes the entries of all collections at once.
 	if !f.isOpened() {
 		return opened, nil
 	}

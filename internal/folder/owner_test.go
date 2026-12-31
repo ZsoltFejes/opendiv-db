@@ -255,7 +255,7 @@ func TestRemoveWithLinkOfRemovedCollection(t *testing.T) {
 	check(t, f.Delete("Fruits"))
 	expectNotRemoved(t, f, "Fruits", filepath.Join(path, "Fruits"), folder.ErrShared)
 	f = reopen(t, disk.System{}, f, path)
-	expectApple(t, f, "Obst")
+	expectUnlisted(t, f, "Obst")
 }
 
 // On a volume, there can be folders of the operating system that nobody else can read. They must not keep the files for ever.
@@ -266,6 +266,7 @@ func TestRemoveNextToUnreadableFolder(t *testing.T) {
 		check(t, os.Mkdir(filepath.Join(path, name), 0))
 	}
 	f := open(t, disk.System{}, path, plain)
+	expectNamedUnlisted(t, f, "Unreadable")
 	create(t, f, "Fruits")
 	check(t, f.Delete("Fruits"))
 	check(t, f.Remove("Fruits", always))
@@ -528,18 +529,7 @@ func TestDeletedCollectionWithAnotherKey(t *testing.T) {
 		}, right, false},
 		"in use":                  {use, right, false},
 		"in use, and a third key": {use, newKeys(t, "c"), true},
-		"new and damaged": {func(t *testing.T, path string) {
-			check(t, os.Rename(path, filepath.Join(filepath.Dir(path), "Copied")))
-			damage(t, filepath.Join(filepath.Dir(path), "Copied"), func(string) bool { return true })
-			for _, name := range register.FileNames { // Only Orders stays in the list.
-				check(t, os.Remove(filepath.Join(filepath.Dir(path), name)))
-			}
-			id, err := shelf.IDOf(disk.System{}, filepath.Join(filepath.Dir(path), "Orders"))
-			check(t, err)
-			deleted := register.Entry{State: register.Deleted, DeletedAt: time.Now().Round(0).UTC(), ID: id}
-			testdamage.List(t, disk.System{}, filepath.Dir(path), "Orders", deleted)
-		}, right, false},
-		"journal damaged": {func(t *testing.T, path string) { damage(t, path, isJournal) }, right, false},
+		"journal damaged":         {func(t *testing.T, path string) { damage(t, path, isJournal) }, right, false},
 		"all damaged": {func(t *testing.T, path string) {
 			damage(t, path, func(string) bool { return true })
 		}, right, false},
