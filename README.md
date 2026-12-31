@@ -14,6 +14,7 @@ It needs Go 1.27 or newer, and Linux or macOS. [First steps](docs/server.md#firs
 More about how it works:
 
 - [Architecture](docs/architecture.md): the parts, the way of a write, a read and a query, and the reasons for the main decisions
+- [Running the database](docs/operations.md): what it needs, what to watch, and what to do when something went wrong
 - [What survives what](docs/durability.md): what is kept after a crash, a power failure or damage, and what can be lost
 - [How data is stored](docs/storage.md): the files, byte by byte
 - [Encryption](docs/encryption.md): how it works, and what it protects from
@@ -64,11 +65,11 @@ The rest of this page is about the package. What it says about documents, filter
 - A document ID can be any text of 1 to 1,024 bytes in UTF-8. IDs that differ in anything, for example in letter case, are different documents.
 - A collection name becomes the name of a folder. It must be UTF-8, cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The name `lost+found` and names that start with `.opendivdb-` are reserved.
 - Collection names are unique, and names that differ only in letter case, or in how Unicode builds the letters, count as the same. The first one that is used is right, and creating another one returns `ErrInvalidName`.
-- Only the database creates collections, and it keeps a [list](#rebuilding-the-list-of-the-collections) of them. A folder that is not in the list never becomes a collection by itself, whether it is empty or has the files of a collection. If it is empty, a new collection can be created in it. As long as it has files, creating a collection with its name returns `ErrUnavailable`, so move it away. `database.UnlistedFolders()` returns the folders that `Open` found like that.
+- Only the database creates collections, and it keeps a [list](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) of them. A folder that is not in the list never becomes a collection by itself, whether it is empty or has the files of a collection. If it is empty, a new collection can be created in it. As long as it has files, creating a collection with its name returns `ErrUnavailable`, so move it away. `database.UnlistedFolders()` returns the folders that `Open` found like that.
 - A collection can be a link to a folder on another volume. Do not give it two names: only one of them can be used.
 - `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
 - A program that stops during a write leaves the old document or the new one, and never a part. A power failure or a crash of the operating system can undo the newest writes and deletes, usually those of about the last second. With `FlushWrites`, a change that was confirmed is on the drive. [What survives what](docs/durability.md) has the details and the limits.
-- Damaged documents return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. Damage to the journal can also make the whole collection `ErrUnavailable`, and in [rare cases](docs/durability.md#what-can-be-lost-without-an-error), changes are lost without an error. If the error names a single document, saving that again repairs it. If it names a part of a collection, see [Damaged documents](docs/server.md#damaged-documents).
+- Damaged documents return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. Damage to the journal can also make the whole collection `ErrUnavailable`, and in [rare cases](docs/durability.md#what-can-be-lost-without-an-error), changes are lost without an error. If the error names a single document, saving that again repairs it. If it names a part of a collection, see [Damaged documents](docs/operations.md#damaged-documents).
 - Errors can be checked with `errors.Is`:
 
 | Error | Meaning |
@@ -77,8 +78,8 @@ The rest of this page is about the package. What it says about documents, filter
 | `ErrInvalidName`, `ErrInvalidFilter` | The name or the ID is not allowed. The query does not fit the documents |
 | `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
 | `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, delete the collection. It is also an `ErrUnavailable` |
-| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read or was not created by the database. If the drive could not flush a change, the collection can still be read, but takes changes only after the database was opened again, and [the change can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, the list of the collections can be damaged or missing, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
-| `ErrListReadable` | There is nothing to rebuild, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
+| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read or was not created by the database. If the drive could not flush a change, the collection can still be read, but takes changes only after the database was opened again, and [the change can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, the list of the collections can be damaged or missing, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
+| `ErrListReadable` | `RebuildList` has nothing to rebuild, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
 | `ErrUnreadable`, `ErrWrongKey` | Something is damaged. The key is not that of the database |
 | `ErrInUse`, `ErrClosed`, `ErrSubscriptionClosed` | Another `Database` uses the folder. `Close` was called. The subscription is over |
 
@@ -225,29 +226,6 @@ database, err := opendivdb.Open(config)
 IDs, times and content are encrypted with AES-256-GCM. Create the key with `openssl rand -hex 32` and do not invent one, because whoever has the files can try out guesses. **Without the key and the salt, nobody can read the documents any more**, so keep a copy of both in another place. Names of collections are not encrypted, because they are names of folders.
 
 `Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`. A collection whose folder has the files of another one is `ErrUnavailable`. Without encryption, that is not noticed. What is never noticed is an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. The key of an existing database cannot be changed. [encryption.md](docs/encryption.md) has the details.
-
-## Rebuilding the list of the collections
-
-A database keeps a list of its collections in the files `.opendivdb-collections-1` and `.opendivdb-collections-2`. If one is damaged, the other one repairs it. If both are damaged, or missing although there are collections, `Open` returns `ErrUnavailable`. A folder that cannot be read, for example a link to a volume that is away, counts as a collection then, unless its name is `lost+found`, is not valid UTF-8, begins with a dot or ends in `.tmp`. So if only collections with a dot or `.tmp` are left and none of them can be read when the list is lost, nobody notices. The program `opendivdb` has [a command](docs/server.md#a-damaged-or-missing-list-of-the-collections) that writes the list again from the folders that are there. In Go, `RebuildList` does the same:
-
-```go
-rebuilt, err := opendivdb.RebuildList(config) // the same config as for Open
-if err != nil {
-	return err
-}
-fmt.Println(rebuilt.Collections) // the names in the new list
-for _, folder := range rebuilt.LeftOut {
-	fmt.Println(folder.Name, folder.Err)
-}
-```
-
-- Before that, stop the program that uses the database, and put everything in its place, for example mount all volumes.
-- Compare the names with what you expect. A collection whose folder is missing or empty, for example because its volume is not mounted, is not in the list, and nothing reports it any more. Collections that were deleted are in use again if their files are still there.
-- `LeftOut` has the folders that are not in the list although they have files of a collection or cannot be read, with the reason. Either the files belong to a collection with another name or key, or the folder cannot be read and its name begins with a dot or ends in `.tmp`, like those of operating systems and other programs. Every other folder that cannot be read is an error, and no list is written.
-- Give a renamed folder its old name back. If there is a folder with that name already, the other one can be an old copy, so move it away. Move the folder of another database away too.
-- If you put a folder back, or give one its old name back, after the list was written, the database does not use it. `RebuildList` never replaces a list that can be read, but returns `ErrListReadable`. So move both files of the list away, and rebuild it again.
-- If your own collections are in `LeftOut` with `ErrWrongKey`, the key or the salt was the wrong one. Move both files away here too before you try again.
-- Without encryption, nobody can tell a copied or renamed folder from the original, so it is in the list.
 
 ## Containers and Kubernetes
 
