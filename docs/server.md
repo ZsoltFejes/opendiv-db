@@ -641,11 +641,11 @@ Compare with `errors.Is` and not with the text.
 | `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](#damaged-documents). The collection cannot be queried as long as anything in it is damaged, but its other documents can be read one by one |
 | `opendivdb.ErrCollectionDeleted` | Somebody deleted the collection. [Restore it](#deleting-and-restoring-collections), or correct the program |
 | `opendivdb.ErrCollectionMissing` | The folder of the collection is gone on the server, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
-| `opendivdb.ErrUnavailable` | The collection cannot be used on the server at the moment. The text says why, for example because its folder cannot be read or its drive had an error. After an error of the drive, `serve` has to be started again |
+| `opendivdb.ErrUnavailable` | The collection cannot be used on the server at the moment. The text says why, for example because its folder cannot be read or its drive had an error. After an error of the drive, `serve` has to be started again, and [the change can count](durability.md#when-a-change-returned-an-error) |
 | `permission denied` | The user who runs the server may not read or write the folder or the file that the text names |
 | `client.ErrTooLarge` | Make the document smaller, or raise `max_document_size` |
 | `client.ErrTooManySubscriptions` | Unsubscribe from what nobody looks at, or raise `max_subscriptions` |
 | `client.ErrClosed` | `Close` was called |
 | `opendivdb.ErrSubscriptionClosed`: `subscription is closed` at the end | The subscription is over. The text before it is the reason, and the error is that reason too, for example `client.ErrWrongPassword`. Without one, `Unsubscribe` was called. See [When the connection breaks](#when-the-connection-breaks) |
 | `this is not an answer of an opendiv-db server`, `the server does not offer HTTP/2` | Something else is at the address, or in between |
-| `no space left on device` | The drive of the server is full. The change was not saved |
+| `no space left on device` | The drive of the server is full. The change was not saved, unless the error is also `opendivdb.ErrUnavailable` |

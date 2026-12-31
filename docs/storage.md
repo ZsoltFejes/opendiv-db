@@ -143,7 +143,7 @@ The head is a sequence of fields in ascending order. Each has its number (1 byte
 | 5 | Time of the write: seconds since 1970 (8 bytes, signed) and nanoseconds (4 bytes) |
 | 6 | Checksum of `D` or `J`, the number of the file, the position of the record, the ID of the collection, and the body before encryption |
 
-Field 3 is how a crash is told from damage: if a write is missing although a later record says that it was on the drive, something was damaged. The last writes have no later record, so [nobody notices](durability.md#what-can-be-lost-without-an-error) if they are damaged in the journal and a power failure took them from the data files.
+Field 3 is how a crash is told from damage: if a write is missing although a later record says that it was on the drive, something was damaged. The writes of the last flush have no later record that says so, and [nobody notices](durability.md#what-can-be-lost-without-an-error) if they are damaged in the journal and a power failure took them from the data files.
 
 | Kind | Meaning | Where |
 |---|---|---|
