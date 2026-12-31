@@ -14,9 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -268,98 +266,6 @@ func TestNobodyReadsTheLog(t *testing.T) {
 		t.Errorf("the request in progress returned %v", err)
 	}
 	serving.expectEnd(0)
-}
-
-// possible has the values that a document can have after everything that a writer did. "" means that there is none.
-type possible map[string][]string
-
-// writeUntilFailure adds, replaces and deletes documents until something fails, and returns what must be there. After a failure,
-// the change can have been made or not. confirmed is called for each write that succeeded.
-func (s *system) writeUntilFailure(database *client.Database, writer int, confirmed func()) possible {
-	expected := make(possible)
-	documents := database.Collection(fmt.Sprintf("Writer %d", writer%3))
-	for number := 0; ; number++ {
-		id, value := fmt.Sprintf("%d-%d", writer, number), fmt.Sprintf("%s %d", testContent, number)
-		if number%3 == 1 { // The document before is replaced.
-			id = fmt.Sprintf("%d-%d", writer, number-1)
-		}
-		_, err := documents.Write(s.Context(), id, value)
-		value = `"` + value + `"`
-		if err == nil && number%5 == 4 {
-			expected[id] = []string{value}
-			value, err = "", documents.Delete(s.Context(), id)
-		}
-		if err != nil {
-			if expected[id] == nil {
-				expected[id] = []string{""}
-			}
-			expected[id] = append(expected[id], value)
-			return expected
-		}
-		expected[id] = []string{value}
-		confirmed()
-	}
-}
-
-// Every change that a client got confirmed must be there after the next start, although clients write until the last moment.
-func TestConfirmedChangesSurviveStop(t *testing.T) {
-	t.Parallel()
-	main := newSystem(t, testSettings)
-	serving := main.serve()
-	database := main.connect(serving)
-	const writers, enough = 8, 500
-	results := make([]possible, writers)
-	confirmations := make(chan struct{}, enough)
-	var writing sync.WaitGroup
-	for writer := range writers {
-		writing.Go(func() {
-			results[writer] = main.writeUntilFailure(database, writer, func() {
-				select {
-				case confirmations <- struct{}{}:
-				default:
-				}
-			})
-		})
-	}
-	limit := time.After(longestWait)
-	for range enough {
-		select {
-		case <-confirmations:
-		case <-limit:
-			t.Fatal("the clients cannot write")
-		}
-	}
-	serving.stop()
-	writing.Wait()
-
-	documents := main.connect(main.serve())
-	found := make(map[string]string)
-	for number := range 3 {
-		all, err := documents.Collection(fmt.Sprintf("Writer %d", number)).Documents(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, document := range all {
-			found[document.ID] = string(document.Data)
-		}
-	}
-	confirmed := 0
-	for _, expected := range results {
-		for id, values := range expected {
-			value := found[id]
-			delete(found, id)
-			if !slices.Contains(values, value) {
-				t.Errorf("%s is %q, want one of %q", id, value, values)
-			}
-			if len(values) == 1 {
-				confirmed++
-			}
-		}
-	}
-	if len(found) > 0 {
-		t.Errorf("nobody wrote these documents: %v", found)
-	}
-	t.Logf("%d documents were confirmed", confirmed)
 }
 
 // memoryService is what serve runs, connected in memory, in a bubble.

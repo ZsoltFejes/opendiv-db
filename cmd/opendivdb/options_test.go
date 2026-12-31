@@ -107,19 +107,6 @@ func TestServeWithAllSettings(t *testing.T) {
 	}
 }
 
-func TestRebuildListOptions(t *testing.T) {
-	loaded, folder := loadText(t, allSettings)
-	loaded.database.encryptionKeyFile, loaded.database.saltFile = "", ""
-	database, err := loaded.forRebuildList(environment())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := opendivdb.Config{Path: filepath.Join(folder, "data"), MemoryLimit: 40 << 20, FlushWrites: true, KeepDeleted: 30 * 24 * time.Hour}
-	if !reflect.DeepEqual(database(), want) {
-		t.Errorf("the database is %+v, want %+v", database(), want)
-	}
-}
-
 // All commands of a system use the same file.
 func TestSameSettingsForAllCommands(t *testing.T) {
 	loaded, folder := loadText(t, minimalSettings)

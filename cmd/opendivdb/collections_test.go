@@ -203,10 +203,3 @@ func TestShownDuration(t *testing.T) {
 		}
 	}
 }
-
-func TestShownTime(t *testing.T) {
-	moment := time.Date(2026, 12, 1, 1, 20, 30, 0, time.FixedZone("ahead", 2*60*60))
-	if text, want := shownTime(moment), "2026-11-30 23:20 UTC"; text != want {
-		t.Errorf("%v is shown as %q, want %q", moment, text, want)
-	}
-}

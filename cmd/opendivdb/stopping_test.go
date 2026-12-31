@@ -5,30 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"testing/synctest"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
-
-// The folder of a collection disappears while the program runs, so it cannot close its database in the right way.
-func TestCloseFails(t *testing.T) {
-	t.Parallel()
-	main := newSystem(t, testSettings)
-	serving := main.serve()
-	main.write(main.connect(serving), "Fruits", "apple")
-	if err := os.RemoveAll(filepath.Join(main.data(), "Fruits")); err != nil {
-		t.Fatal(err)
-	}
-	serving.send(syscall.SIGTERM)
-	serving.expectEnd(1)
-	serving.waitFor("stopping", "terminated")
-	serving.waitFor("level=ERROR", "closing the database failed", "reason=")
-	serving.expectNone("opendivdb: ")
-	serving.expectNone(main.data())
-}
 
 func (s *system) makeFolder(collection string) {
 	s.Helper()

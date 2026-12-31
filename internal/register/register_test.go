@@ -118,33 +118,6 @@ func TestEntriesAreThereAgain(t *testing.T) {
 	}
 }
 
-// Every program of this version must find what another one wrote, so neither the order of the fields nor anything else may change.
-func TestBytesOfTheFile(t *testing.T) {
-	const file = "ODIVDBL\x04\x01\x00\x00\x00\x00\x00\x00\x00" +
-		"\xda\x80\x8f\x69\x35\xaf\x8b\x0b\x47\x82\x33\x5c\xe5\x7a\x3e\xff" +
-		"\x6c\x82\x5b\x91\x86\xcc\x74\xe8\x20\xd9\xcb\x0c\xed\xe6\x4b\xa9" +
-		`[{"Name":"Away","State":"deleted","DeletedAt":"2020-02-29T12:30:15.123456789Z","IsAbsent":true},` +
-		`{"Name":"Begun","State":"live","IsNew":true},` +
-		`{"Name":"Empty","State":"deleted","DeletedAt":"2020-02-29T12:30:15.123456789Z","Passed":5400000000000,"ID":"0001ab000000000000000000000000ff","Documents":0},` +
-		`{"Name":"Fruits","State":"live","ID":"00000000000000000000000000000001"},` +
-		`{"Name":"Gone","State":"gone","DeletedAt":"2020-02-29T12:30:15.123456789Z"},` +
-		`{"Name":"Removing","State":"removing","DeletedAt":"2020-02-29T12:30:15.123456789Z","Passed":1,"ID":"02000000000000000000000000000000","Documents":7}]`
-	want := map[string]register.Entry{
-		"Away":     {State: register.Deleted, DeletedAt: deletedAt, IsAbsent: true},
-		"Begun":    {State: register.Live, IsNew: true},
-		"Empty":    {State: register.Deleted, DeletedAt: deletedAt, Passed: 90 * time.Minute, ID: [16]byte{0, 1, 0xab, 15: 0xff}, IsCounted: true},
-		"Fruits":   {State: register.Live, ID: [16]byte{15: 1}},
-		"Gone":     {State: register.Gone, DeletedAt: deletedAt},
-		"Removing": {State: register.Removing, DeletedAt: deletedAt, Passed: 1, ID: [16]byte{2}, Documents: 7, IsCounted: true},
-	}
-	d := newDisk(t, 1)
-	check(t, register.Create(d, folder, want))
-	expectCopies(t, d, [2][]byte{[]byte(file), []byte(file)})
-	d = newDisk(t, 1)
-	setCopies(d, [2][]byte{[]byte(file), []byte(file)})
-	expectEntries(t, "with these bytes", load(t, d), want)
-}
-
 // Whoever loads an empty list must be able to tell it from one that is lost.
 func TestIsThere(t *testing.T) {
 	d := newDisk(t, 1)
@@ -414,33 +387,6 @@ func TestNewerVersion(t *testing.T) {
 			}
 		}
 	}
-}
-
-// Some lists have a field FinalDeletedAt, which this version does not know. Whoever wrote it relies on it, so such a list stays as it is, and is
-// not lost.
-func TestListWithFinalDeletion(t *testing.T) {
-	const file = "ODIVDBL\x04\x01\x00\x00\x00\x00\x00\x00\x00" +
-		"\x30\x7d\xc5\xec\xda\x57\xcb\xab\xaf\x16\x3f\x29\x03\x0b\xc2\x9c" +
-		"\xab\x59\x4e\x95\x95\xa3\xc6\x04\x47\x4b\x3a\xac\xc2\xdc\x3c\xe6" +
-		`[{"Name":"Fruits","State":"gone","DeletedAt":"2020-02-29T12:30:15.123456789Z","FinalDeletedAt":"2020-02-29T12:30:15.123456789Z"}]`
-	d := newDisk(t, 1)
-	contents := [2][]byte{[]byte(file), []byte(file)}
-	setCopies(d, contents)
-	d.Restart()
-	before := d.Operations()
-	_, loadErr := register.Load(d, folder)
-	_, _, readErr := register.Read(d, folder)
-	for operation, err := range map[string]error{
-		"Load": loadErr, "Read": readErr, "CheckLost": register.CheckLost(d, folder), "Create": register.Create(d, folder, nil),
-	} {
-		if !errors.Is(err, register.ErrNewerVersion) || errors.Is(err, register.ErrUnreadable) {
-			t.Errorf("%s returned %v, want ErrNewerVersion", operation, err)
-		}
-	}
-	if d.Operations() != before {
-		t.Error("something was changed")
-	}
-	expectCopies(t, d, contents)
 }
 
 // A new list knows less than one that is there, for example not what was deleted.

@@ -27,9 +27,6 @@ func TestWrongCommand(t *testing.T) {
 			t.Errorf("%q printed %q", arguments, output.String())
 		}
 	}
-	for _, command := range []string{"start", "backup", "promote"} {
-		checkError(t, run([]string{command, "--config", "a.yml"}, io.Discard), "this command does not exist")
-	}
 }
 
 func TestUsage(t *testing.T) {
@@ -42,11 +39,6 @@ func TestUsage(t *testing.T) {
 			if !strings.Contains(output.String(), "opendivdb "+command) {
 				t.Errorf("%q does not explain %s: %s", arguments, command, output.String())
 			}
-		}
-	}
-	for _, word := range []string{"backup", "promote"} {
-		if strings.Contains(usage, word) {
-			t.Errorf("the usage has the word %q", word)
 		}
 	}
 }

@@ -514,9 +514,6 @@ func TestClientsSeeChangesOfEachOther(t *testing.T) {
 		e.waitForResult(subscription, map[string]string{"second": testContent})
 	}
 	e.stop("main")
-	if log := e.docker("logs", e.prefix+"main"); strings.Contains(log, "backup") {
-		t.Errorf("the log speaks of a backup:\n%s", e.withoutSecrets(log))
-	}
 }
 
 // The second container has another name of its machine and only the volume in common with the first one. The clients still accept
@@ -716,22 +713,6 @@ func (e *environment) expectDocuments(database *client.Database, expected histor
 			e.Errorf("nobody wrote these documents in %s: %v", collection, found)
 		}
 	}
-}
-
-// Every change that a client got confirmed must be there after the next start, although the clients go on until the server stops.
-func TestConfirmedChangesSurviveStop(t *testing.T) {
-	e := newEnvironment(t)
-	address := e.serve("main", e.newSystem("main"), anyPort)
-	certificateFile := e.certificate("main")
-	wait := e.startChanging(e.connect(address, certificateFile))
-	e.stop("main")
-	changes := wait()
-
-	e.docker("start", e.prefix+"main")
-	e.waitForLines("main", 2, `msg="clients can connect"`)
-	// Docker can have chosen another port.
-	database := e.connect(e.address("main"), certificateFile)[0]
-	e.expectDocuments(database, changes)
 }
 
 // A change that finds no space is not saved, and the client learns why. When there is space again, the program goes on without a

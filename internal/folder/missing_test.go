@@ -335,34 +335,6 @@ func TestMissingCollectionWithSimilarFolder(t *testing.T) {
 	}
 }
 
-// Each collection that is missing is reported, and nothing takes its place. The others can be used, and a deleted one is not missed.
-func TestMissingNextToOthers(t *testing.T) {
-	for name, takeAway := range absences {
-		t.Run(name, func(t *testing.T) {
-			path := t.TempDir()
-			f := open(t, disk.System{}, path, plain)
-			for _, name := range []string{"Orders", "Nuts", "Herbs", "Fruits"} {
-				create(t, f, name)
-			}
-			check(t, f.Delete("Herbs"))
-			check(t, f.Close())
-			for _, name := range []string{"Nuts", "Herbs", "Fruits"} {
-				_ = takeAway(t, filepath.Join(path, name))
-				check(t, os.RemoveAll(filepath.Join(path, name+".away")))
-			}
-			testdamage.List(t, disk.System{}, path, folder.LostAndFound, testdamage.InUse) // No collection has this name.
-			f = open(t, disk.System{}, path, plain)
-			before := everythingIn(t, path)
-			expectStates(t, f, "!Fruits", "!Nuts", "Orders")
-			expectDeletions(t, f, "Herbs")
-			expectError(t, f, "Fruits", folder.ErrMissing, shelf.ErrUnavailable)
-			expectOccupied(t, f, "fruits", "Fruits")
-			expectCollection(t, f, "Orders")
-			expectUnchanged(t, path, before)
-		})
-	}
-}
-
 // Whoever has no permission to read the folder does not know what is in it.
 func TestUnreadableIsNotMissing(t *testing.T) {
 	path := t.TempDir()

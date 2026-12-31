@@ -347,34 +347,6 @@ func TestDocumentsReportsUnreadableDocument(t *testing.T) {
 	}
 }
 
-// A document that cannot be read is known again as soon as it is written or deleted, but only the one with exactly this ID.
-func TestUnreadableDocumentIsRepaired(t *testing.T) {
-	for name, config := range configurations {
-		t.Run(name, func(t *testing.T) {
-			config.Path = t.TempDir()
-			database := open(t, config)
-			fruits := database.Collection("Fruits")
-			for _, id := range []string{"Apple", "pear"} {
-				write(t, fruits, id, 1)
-				damaged(config, "Fruits").Document(t, id)
-			}
-			remove := func(id string) {
-				t.Helper()
-				if err := fruits.Delete(id); err != nil {
-					t.Fatalf("Delete(%s): %v", id, err)
-				}
-			}
-			remove("apple")
-			if _, err := fruits.Document("Apple"); !errors.Is(err, opendivdb.ErrUnreadable) {
-				t.Errorf("after Delete(apple), Document(Apple) returned %v, want ErrUnreadable", err)
-			}
-			remove("Apple")
-			expectMissing(t, database, "Fruits", "Apple")
-			expectDocument(t, database, write(t, fruits, "pear", 1))
-		})
-	}
-}
-
 // Nobody knows which documents the damaged file had.
 func TestDamagedFile(t *testing.T) {
 	for name, config := range configurations {

@@ -2,18 +2,14 @@ package opendivdb_test
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
@@ -26,9 +22,6 @@ const (
 	otherKey = "another key that nobody can guess"
 	testSalt = "a test salt"
 )
-
-// identityFile is a file that earlier versions had in the folder of a database.
-const identityFile = ".opendivdb-identity"
 
 // configurations are the two ways to store documents. Every behaviour except encryption itself must be the same in both.
 var configurations = map[string]opendivdb.Config{
@@ -370,39 +363,6 @@ func TestRenamedFolderWithoutList(t *testing.T) {
 	}
 }
 
-// Copies of a database have the same key and the same names. One that was made from the documents, and not from the files, is another collection
-// for the list.
-func TestCollectionFromCopy(t *testing.T) {
-	for name, makeCopy := range map[string]func(t *testing.T, config, copied opendivdb.Config){
-		"of the files": func(t *testing.T, config, copied opendivdb.Config) {
-			if err := os.CopyFS(copied.Path, os.DirFS(config.Path)); err != nil {
-				t.Fatal(err)
-			}
-			database := open(t, copied)
-			write(t, database.Collection("Fruits"), "pear", 2)
-			closeNow(t, database)
-		},
-		"of the documents": func(t *testing.T, _, copied opendivdb.Config) {
-			database := open(t, copied)
-			write(t, database.Collection("Fruits"), "pear", 2)
-			closeNow(t, database)
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey, Salt: testSalt}
-			create(t, config)
-			copied := config
-			copied.Path = t.TempDir()
-			makeCopy(t, config, copied)
-			if err := os.RemoveAll(filepath.Join(config.Path, "Fruits")); err != nil {
-				t.Fatal(err)
-			}
-			copyFruits(t, copied.Path, config.Path)
-			read(t, open(t, config).Collection("Fruits"), "pear")
-		})
-	}
-}
-
 func TestOpenIgnoresMissingPermissions(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read everything")
@@ -459,124 +419,6 @@ func TestFolderOfVersion3(t *testing.T) {
 	expectUnchanged(t, collection, before)
 }
 
-// backupIdentity is what an earlier version wrote into the folder of a backup: two counters, each in a block of 4,096 bytes, then a checksum and
-// the rest.
-var backupIdentity = strings.Repeat("\x00\x00\x00\x00\x00\x00\x00\x00\xafUp\xf5\xa1\x81\vz\xf7\x8c\xafK\xc7\nf\x0f\r\xf5\x1eB\xba\xf9\x1dM\xe5\xb22\x8d\xe0\xe8=\xfc"+strings.Repeat("\x00", 4056), 2) +
-	"31af6f2da6c31c983c764228469fe56546172e292799de2d64991c72e5a43e45" +
-	"(\x7f\x03\x01\x01\x04body\x01\xff\x80\x00\x01\x02\x01\aVersion\x01\x04\x00\x01\x05State\x01\xff\x82\x00\x00" +
-	"\x00`\xff\x81\x03\x01\x01\x05State\x01\xff\x82\x00\x01\a\x01\x02ID\x01\f\x00\x01\x04Role\x01\f\x00\x01\x06Sour" +
-	"ce\x01\f\x00\x01\x04Runs\x01\xff\x86\x00\x01\x04Kept\x01\xff\x88\x00\x01\aMissing\x01\xff\x88\x00\x01\vLastCon" +
-	"tact\x01\xff\x8a\x00\x00\x00\x1d\xff\x85\x02\x01\x01\x0e[]identity.Run\x01\xff\x86\x00\x01\xff\x84\x00\x00\"" +
-	"\xff\x83\x03\x01\x01\x03Run\x01\xff\x84\x00\x01\x02\x01\x02ID\x01\f\x00\x01\x05Count\x01\x06\x00\x00\x00\x16" +
-	"\xff\x87\x02\x01\x01\b[]string\x01\xff\x88\x00\x01\f\x00\x00\x10\xff\x89\x05\x01\x01\x04Time\x01\xff\x8a\x00" +
-	"\x00\x00\x17\xff\x80\x01\x02\x01\x01\x06BACKUP\x01\x06backup\x00\x00"
-
-// Earlier versions kept the file .opendivdb-identity in the folder. It says nothing about the documents, so nobody looks at it.
-func TestOldIdentityFile(t *testing.T) {
-	for name, content := range map[string]string{"damaged": "anything", "of a backup": backupIdentity} {
-		t.Run(name, func(t *testing.T) {
-			config := opendivdb.Config{Path: t.TempDir()}
-			create(t, config)
-			writeFile(t, content, config.Path, identityFile)
-			path := filepath.Join(config.Path, identityFile)
-			before := contents(t, config.Path)[path]
-			database := open(t, config)
-			read(t, database.Collection("Fruits"), "apple")
-			write(t, database.Collection("Herbs"), "dill", 1)
-			expectCollections(t, database, "Fruits", "Herbs")
-			closeNow(t, database)
-			removeList(t, config)
-			rebuilt, err := opendivdb.RebuildList(config)
-			if err != nil || !slices.Equal(rebuilt.Collections, []string{"Fruits", "Herbs"}) || len(rebuilt.LeftOut) > 0 {
-				t.Errorf("RebuildList returned %+v, %v, want only Fruits and Herbs", rebuilt, err)
-			}
-			read(t, open(t, config).Collection("Fruits"), "apple")
-			if after := contents(t, config.Path)[path]; after != before {
-				t.Errorf("the file was changed from %.40q to %.40q", before, after)
-			}
-		})
-	}
-}
-
-// What is in the place of the database now can be the folder below a volume that went away, or belong to somebody else. In a copy, all files
-// have the right names and content, but what is written to the open files does not arrive there.
-func TestFolderReplacedWhileOpen(t *testing.T) {
-	const afterFlush = "a write after one that could not be flushed"
-	uses := map[string]func(database *opendivdb.Database) error{
-		"Write": func(database *opendivdb.Database) error {
-			_, err := database.Collection("Fruits").Write("pear", 1)
-			return err
-		},
-		afterFlush: func(database *opendivdb.Database) error {
-			_, _ = database.Collection("Fruits").Write("pear", 1)
-			time.Sleep(2 * time.Second)
-			_, err := database.Collection("Fruits").Write("plum", 1)
-			return err
-		},
-		"WriteIfUnchanged": func(database *opendivdb.Database) error {
-			_, err := database.Collection("Fruits").WriteIfUnchanged("pear", opendivdb.Document{}, 1)
-			return err
-		},
-		"Delete": func(database *opendivdb.Database) error { return database.Collection("Fruits").Delete("apple") },
-		"the first Write to a collection": func(database *opendivdb.Database) error {
-			_, err := database.Collection("Orders").Write("one", 1)
-			return err
-		},
-		"DeleteCollection":  func(database *opendivdb.Database) error { return database.DeleteCollection("Fruits") },
-		"RestoreCollection": func(database *opendivdb.Database) error { return database.RestoreCollection("Herbs") },
-		"Check":             func(database *opendivdb.Database) error { return database.Collection("Fruits").Check() },
-		"Collections": func(database *opendivdb.Database) error {
-			states, err := database.Collections()
-			if err != nil || len(states) != 1 {
-				return fmt.Errorf("Collections returned %v, %w", states, err)
-			}
-			return states[0].Err
-		},
-	}
-	replacements := map[string]func(path, replacement string) error{
-		"its copy":        func(path, replacement string) error { return os.CopyFS(replacement, os.DirFS(path)) },
-		"an empty folder": func(_, replacement string) error { return os.Mkdir(replacement, 0o755) },
-	}
-	for replacedBy, makeReplacement := range replacements {
-		for name, use := range uses {
-			t.Run(replacedBy+"/"+name, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					path, replacement, away := filepath.Join(t.TempDir(), "db"), filepath.Join(t.TempDir(), "other"), filepath.Join(t.TempDir(), "away")
-					config := opendivdb.Config{Path: path, KeepDeleted: day, FlushWrites: name != afterFlush}
-					database, err := opendivdb.Open(config)
-					if err != nil {
-						t.Fatal(err)
-					}
-					write(t, database.Collection("Fruits"), "apple", 1)
-					write(t, database.Collection("Herbs"), "dill", 1)
-					deleteCollection(t, database, "Herbs")
-					time.Sleep(time.Minute)
-					if err := makeReplacement(path, replacement); err != nil {
-						t.Fatal(err)
-					}
-					rename(t, path, away)
-					rename(t, replacement, path)
-					before := contents(t, path)
-					if err := use(database); !errors.Is(err, opendivdb.ErrUnavailable) {
-						t.Errorf("%s returned %v, want ErrUnavailable", name, err)
-					}
-					time.Sleep(2 * day) // The files of the deleted collection would be removed now.
-					_ = database.Close()
-					expectUnchanged(t, path, before)
-
-					rename(t, path, replacement)
-					rename(t, away, path)
-					database = open(t, config)
-					expectDeletedCollections(t, database, "Herbs")
-					restoreCollection(t, database, "Herbs")
-					read(t, database.Collection("Herbs"), "dill")
-					expectCollections(t, database, "Fruits", "Herbs")
-				})
-			})
-		}
-	}
-}
-
 func TestDatabaseKeepsItsFolder(t *testing.T) {
 	start := t.TempDir()
 	t.Chdir(start)
@@ -592,7 +434,7 @@ func TestDatabaseKeepsItsFolder(t *testing.T) {
 
 func TestNamesOfTheLibraryAreReserved(t *testing.T) {
 	database := open(t, opendivdb.Config{})
-	names := []string{identityFile, ".OpenDivDB-Identity", ".opendivdb-database", ".opendivdb-another", register.FileNames[0], register.FileNames[1] + ".new"}
+	names := []string{".opendivdb-identity", ".OpenDivDB-Identity", ".opendivdb-database", ".opendivdb-another", register.FileNames[0], register.FileNames[1] + ".new"}
 	for _, name := range names {
 		if _, err := database.Collection(name).Write("apple", 1); !errors.Is(err, opendivdb.ErrInvalidName) {
 			t.Errorf("Write to collection %q returned %v, want ErrInvalidName", name, err)

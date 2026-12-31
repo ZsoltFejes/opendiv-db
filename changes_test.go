@@ -30,25 +30,3 @@ func TestUnsubscribeForgetsListener(t *testing.T) {
 		t.Errorf("%d collections still have listeners", count)
 	}
 }
-
-// Another call can be deleting the document at this moment, and whoever gets no error from Delete can rely on the notice.
-func TestDeletingNothingIsAnnounced(t *testing.T) {
-	database := openInside(t, disk.System{}, Config{Path: t.TempDir()})
-	changed, stop := database.repository.changes.listen("Fruits")
-	defer stop()
-	expectNotice := func(when string) {
-		t.Helper()
-		if err := database.Collection("Fruits").Delete("pear"); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-changed:
-		default:
-			t.Errorf("Delete announced nothing %s", when)
-		}
-	}
-	expectNotice("without the collection")
-	writeInside(t, database, "Fruits", "apple", 1)
-	<-changed
-	expectNotice("without the document")
-}

@@ -14,7 +14,7 @@ import (
 //
 //   - Collections that were deleted are in use again if their files are still there.
 //   - Collections whose folder is missing or empty are not in the list, and nobody reports them any more. So compare the names with what you
-//     expect. If a folder is lost, the collection has to come from a backup.
+//     expect.
 //   - Folders whose files belong to a collection with another name or key are left out, judged by the headers that can be read. Without
 //     encryption, nobody can tell a copied or renamed folder from the original, so it is in the list.
 //   - Folders that cannot be read, and links that lead nowhere, are left out if their name begins with a dot or ends in .tmp, because operating
