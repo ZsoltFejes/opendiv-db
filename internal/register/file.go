@@ -48,7 +48,6 @@ type listed struct {
 	Passed    time.Duration `json:",omitzero"`  // nanoseconds
 	ID        string        `json:",omitempty"` // hexadecimal
 
-	FinalDeletedAt time.Time `json:",omitzero"`
 	// Documents is missing if nobody counted them.
 	Documents *int `json:",omitempty"`
 	IsAbsent  bool `json:",omitempty"`
@@ -60,7 +59,7 @@ func encodeEntries(revision uint64, entries map[string]Entry) ([]byte, error) {
 		entry := entries[name]
 		one := listed{
 			Name: name, State: entry.State, IsNew: entry.IsNew, DeletedAt: entry.DeletedAt, Passed: entry.Passed,
-			FinalDeletedAt: entry.FinalDeletedAt, IsAbsent: entry.IsAbsent,
+			IsAbsent: entry.IsAbsent,
 		}
 		if entry.IsCounted {
 			one.Documents = &entry.Documents
@@ -132,7 +131,7 @@ func decode(encoded []byte) (content, error) {
 		}
 		entry := Entry{
 			State: one.State, IsNew: one.IsNew, DeletedAt: one.DeletedAt, Passed: one.Passed,
-			FinalDeletedAt: one.FinalDeletedAt, IsAbsent: one.IsAbsent,
+			IsAbsent: one.IsAbsent,
 		}
 		if one.Documents != nil {
 			entry.Documents, entry.IsCounted = *one.Documents, true
