@@ -1,6 +1,6 @@
 # opendiv-db
 
-A document database in Go. A document is a value in JSON with an ID. A collection is a folder, and each of its files has many documents. Documents can be encrypted.
+A document database for Go programs, on Linux and macOS. A document is a value in JSON with an ID, and a collection is a named group of documents. Everything is in one folder, and can be encrypted.
 
 There are two ways to use it:
 
@@ -9,28 +9,101 @@ There are two ways to use it:
 
 Start with the package if only one program needs the data. The files are the same, so the server can take over the folder later. Decide before the first document whether they should be encrypted: a key cannot be added later, so a folder without encryption stays like that on the server too.
 
-It needs Go 1.27 or newer, and Linux or macOS. [First steps](docs/server.md#first-steps) says how to use the server and the SDK from a checkout of this repository.
+**It fits** if your data divides into many collections of up to a few thousand documents each, for example one for each conversation of a chat, and if programs should hear of changes at once.
 
-More about how it works:
+**It does not fit** if you need large collections with fast queries, changes of several documents that belong together, users with different permissions, or access from other languages than Go. See also [Limits](#limits).
 
-- [Architecture](docs/architecture.md): the parts, the way of a write, a read and a query, and the reasons for the main decisions
-- [Running the database](docs/operations.md): what it needs, what to watch, and what to do when something went wrong
-- [What survives what](docs/durability.md): what is kept after a crash, a power failure or damage, and what can be lost
-- [How data is stored](docs/storage.md): the files, byte by byte
-- [Encryption](docs/encryption.md): how it works, and what it protects from
+## First steps
 
-## Usage
+You need Go 1.27 or newer, and a checkout of this repository in the folder `opendiv-db`. In the folder that contains `opendiv-db`, create one for your program:
 
-With the package:
+```sh
+mkdir fruits
+cd fruits
+```
+
+Save this as `main.go`:
 
 ```go
-database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
-if err != nil {
-	return err
-}
-defer database.Close()
-fruits := database.Collection("Fruits")
+// Command fruits saves two documents and reads them again.
+package main
 
+import (
+	"fmt"
+	"log"
+
+	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+)
+
+type Fruit struct {
+	Name  string
+	Count int
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	database, err := opendivdb.Open(opendivdb.Config{Path: "db"})
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+
+	// The first document creates the collection.
+	fruits := database.Collection("Fruits")
+	if _, err := fruits.Write("apple", Fruit{Name: "Apple", Count: 3}); err != nil {
+		return err
+	}
+	if _, err := fruits.Write("pear", Fruit{Name: "Pear", Count: 1}); err != nil {
+		return err
+	}
+
+	document, err := fruits.Document("apple")
+	if err != nil {
+		return err
+	}
+	var apple Fruit
+	if err := document.DataTo(&apple); err != nil {
+		return err
+	}
+	fmt.Println(apple.Name, apple.Count)
+
+	few, err := fruits.Where("Count", "<", 3).Documents()
+	if err != nil {
+		return err
+	}
+	for _, document := range few {
+		fmt.Println(document.ID, string(document.Data))
+	}
+	return nil
+}
+```
+
+Tell Go where the package is, and start the program:
+
+```sh
+go mod init fruits
+go mod edit -replace github.com/ZsoltFejes/opendiv-db/v4=../opendiv-db
+go mod tidy
+go run .
+```
+
+It prints:
+
+```
+Apple 3
+pear {"Name":"Pear","Count":1}
+```
+
+The documents are in the folder `db` now, and are still there at the next start. [First steps with the server](docs/server.md#first-steps) does the same for the server and the SDK.
+
+## Documents
+
+```go
 // Add creates a random ID. Write uses the given one and replaces an existing document.
 added, err := fruits.Add(Fruit{Name: "Pear", Count: 1})
 written, err := fruits.Write("apple", Fruit{Name: "Apple", Count: 3})
@@ -39,11 +112,33 @@ document, err := fruits.Document("apple") // ErrNotFound if it does not exist
 var apple Fruit
 err = document.DataTo(&apple)
 
-all, err := fruits.Documents()
-err = fruits.Delete("apple")
+all, err := fruits.Documents() // sorted by ID
+err = fruits.Delete("apple")   // no error if it does not exist
 ```
 
-With the SDK, only the first lines differ, and each method that uses the network takes a context:
+A value can be everything that `encoding/json` can convert. A `Document` has the `ID`, the name of the `Collection`, the time `UpdatedAt` and the value as JSON in `Data`.
+
+`Documents` returns everything at once, and only an error if any document is damaged. `All` holds one document in memory at a time, goes on after damaged ones, and has no useful order:
+
+```go
+for document, err := range fruits.All() {
+	if err != nil {
+		log.Print(err) // Damaged documents. After any other error, the loop ends.
+		continue
+	}
+	fmt.Println(document.ID)
+}
+```
+
+- Everything can be used from several goroutines at once.
+- `Documents` and `All` read one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
+- `Close` ends everything that still runs, and brings all changes to the drive. Look at its error: it can be the only sign that some of the latest changes may not be on the drive. A program that ends without it loses nothing that was confirmed, as long as the computer goes on running, but the next `Open` takes longer and [needs free space](docs/durability.md#after-a-crash).
+- A program that stops during a write leaves the old document or the new one, and never a part. A power failure or a crash of the operating system can undo the newest changes, usually those of about the last second, unless `FlushWrites` is on. See [What survives what](docs/durability.md).
+- Damaged documents return `ErrUnreadable`, and so does every query of their collection. See [Damaged documents](docs/operations.md#damaged-documents).
+
+### With the SDK
+
+Only the first lines differ, and each method that uses the network takes a context:
 
 ```go
 database, err := client.Connect(ctx, client.Config{Address: "db.example:7500", Password: password, CAFile: "server.crt"})
@@ -55,33 +150,16 @@ fruits := database.Collection("Fruits")
 added, err := fruits.Add(ctx, Fruit{Name: "Pear", Count: 1})
 ```
 
-The rest of this page is about the package. What it says about documents, filters, sorting and subscriptions is also true for the SDK.
+What this page says about documents, filters, sorting and subscriptions is also true for the SDK, except that it has no `All` and nothing else that needs the files, and that its `Close` only ends the connections. [The SDK](docs/server.md#the-sdk) describes the differences.
 
-- Everything can be used from several goroutines at once.
-- Only one `Database` can use a folder at a time. `Open` returns `ErrInUse` for a second one, also in another program.
-- `Close` ends everything that still runs, and brings all changes to the drive. A program that ends without it loses nothing that was confirmed, as long as the computer goes on running, but the next `Open` takes longer and [needs free space](docs/durability.md#after-a-crash).
-- Do not change, copy or delete files while a program uses the database.
-- The program needs permission to list the folder and to create files in it.
+## Names and IDs
+
 - A document ID can be any text of 1 to 1,024 bytes in UTF-8. IDs that differ in anything, for example in letter case, are different documents.
 - A collection name becomes the name of a folder. It must be UTF-8, cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The name `lost+found` and names that start with `.opendivdb-` are reserved.
 - Collection names are unique, and names that differ only in letter case, or in how Unicode builds the letters, count as the same. The first one that is used is right, and creating another one returns `ErrInvalidName`.
-- Only the database creates collections, and it keeps a [list](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) of them. A folder that is not in the list never becomes a collection by itself, whether it is empty or has the files of a collection. If it is empty, a new collection can be created in it. As long as it has files, creating a collection with its name returns `ErrUnavailable`, so move it away. `database.UnlistedFolders()` returns the folders that `Open` found like that.
-- A collection can be a link to a folder on another volume. Do not give it two names: only one of them can be used.
-- `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
-- A program that stops during a write leaves the old document or the new one, and never a part. A power failure or a crash of the operating system can undo the newest writes and deletes, usually those of about the last second. With `FlushWrites`, a change that was confirmed is on the drive. [What survives what](docs/durability.md) has the details and the limits.
-- Damaged documents return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. Damage to the journal can also make the whole collection `ErrUnavailable`, and in [rare cases](docs/durability.md#what-can-be-lost-without-an-error), changes are lost without an error. If the error names a single document, saving that again repairs it. If it names a part of a collection, see [Damaged documents](docs/operations.md#damaged-documents).
-- Errors can be checked with `errors.Is`:
-
-| Error | Meaning |
-|---|---|
-| `ErrNotFound`, `ErrChanged` | There is no such document or collection. Somebody changed the document |
-| `ErrInvalidName`, `ErrInvalidFilter` | The name or the ID is not allowed. The query does not fit the documents |
-| `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
-| `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, delete the collection. It is also an `ErrUnavailable` |
-| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read or was not created by the database. If the drive could not flush a change, the collection can still be read, but takes changes only after the database was opened again, and [the change can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, the list of the collections can be damaged or missing, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
-| `ErrListReadable` | `RebuildList` has nothing to rebuild, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
-| `ErrUnreadable`, `ErrWrongKey` | Something is damaged. The key is not that of the database |
-| `ErrInUse`, `ErrClosed`, `ErrSubscriptionClosed` | Another `Database` uses the folder. `Close` was called. The subscription is over |
+- Only the database creates collections, and it keeps a [list](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) of them. It does not use other folders, and `UnlistedFolders` returns those that `Open` found. See [A collection cannot be used](docs/operations.md#a-collection-cannot-be-used).
+- `Collections` returns the names of all collections, and for each that cannot be used the reason.
+- A collection can be a link to a folder on [another volume](docs/operations.md#volumes). For a new one, create an empty folder on that volume, and in the folder of the database a link to it with the name of the collection, before the first document is written. Do not link two names to the same folder: only one of them can be used.
 
 ## Filters
 
@@ -96,9 +174,7 @@ documents, err := fruits.Where("Count", ">", 2).Documents()
 | `time.Time` | string in RFC 3339 format | `==` `!=` `<` `<=` `>` `>=` |
 | `bool` | bool | `==` `!=` |
 
-A filter looks at one field at the top level of the document. Documents without the field, or with `null` in it, never match, not even with `!=`. An integer in the filter is compared exactly, even if it is too large for a `float64`. With a float in the filter, both numbers are compared as `float64`. If a document has another type in the field, the query returns `ErrInvalidFilter`.
-
-Every query reads all documents of the collection.
+A filter looks at one field at the top level of the document, by its name in JSON. Documents without the field, or with `null` in it, never match, not even with `!=`. An integer in the filter is compared exactly, even if it is too large for a `float64`. With a float in the filter, both numbers are compared as `float64`. If a document has another type in the field, the query returns `ErrInvalidFilter`.
 
 ## Sorting, limit and paging
 
@@ -123,7 +199,6 @@ if len(documents) > 0 {
 - Documents with the same value are sorted by ID, always ascending.
 - If the field has different types, or an object or a list, the query returns `ErrInvalidFilter`. So does a limit below 1.
 - `After` needs `OrderBy`. It continues behind a document of an earlier result, also if that was changed or deleted since. Don't use a filter by time for paging: it skips or repeats messages with the same time.
-- A limit makes the result smaller, but the query still reads the whole collection.
 
 ## Saving only if nothing changed
 
@@ -187,9 +262,9 @@ for {
 
 The first call of `Next` returns the current result. Later calls wait until the result changes. A slow reader gets the latest result, not every one in between.
 
-Each change of a collection runs the query of each of its subscriptions again, so use few subscriptions to large collections.
+If the query fails, for example with `ErrInvalidFilter` or `ErrUnreadable`, `Next` returns the error. The subscription goes on, and the next call waits for another change.
 
-If the folder of a collection is away, for example with its volume, `Next` returns `ErrCollectionMissing` or `ErrUnavailable` once. When the folder is there again, the subscription only goes on after somebody has used the collection.
+**If the folder of a collection goes away while the database is open**, for example with its volume, `Next` does not tell you and goes on waiting. `Collections` shows the problem. When the folder is there again, it can be necessary to [open the database again](docs/operations.md#a-collection-is-missing). If the folder was away already when the database was opened, `Next` returns `ErrCollectionMissing` or `ErrUnavailable` once, and goes on when the folder is there again and somebody has used the collection.
 
 ## Configuration
 
@@ -203,7 +278,7 @@ If the folder of a collection is away, for example with its volume, `Next` retur
 | `KeepDeleted`, a `time.Duration` or `KeepForever` | `keep_deleted`, in days, or `never` | How long a deleted collection can be restored. At least one day. Default: 90 days. |
 | `CollectionChanged` | none | A function that is called when a collection was deleted, restored or removed for ever, or could not be removed. |
 
-`LoadConfig` reads the settings from a YAML file:
+`LoadConfig` reads the settings from a YAML file. It ignores keys that it does not know, so check the spelling:
 
 ```yaml
 path: "db"
@@ -225,11 +300,49 @@ database, err := opendivdb.Open(config)
 
 IDs, times and content are encrypted with AES-256-GCM. Create the key with `openssl rand -hex 32` and do not invent one, because whoever has the files can try out guesses. **Without the key and the salt, nobody can read the documents any more**, so keep a copy of both in another place. Names of collections are not encrypted, because they are names of folders.
 
-`Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`. A collection whose folder has the files of another one is `ErrUnavailable`. Without encryption, that is not noticed. What is never noticed is an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. The key of an existing database cannot be changed. [encryption.md](docs/encryption.md) has the details.
+`Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`, or `ErrUnavailable` if the whole collection cannot be used because of it. A collection whose folder was exchanged with that of another one is `ErrUnavailable`. Without encryption, somebody can change content or exchange folders without being noticed. Some things are [never noticed](docs/durability.md#what-nobody-notices), for example an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. [Encryption](docs/encryption.md) has the details.
 
-## Containers and Kubernetes
+## Errors
 
-Only one program may use a folder at a time. [Running the database](docs/operations.md#containers) says how to run it in a container and in [Kubernetes](docs/operations.md#kubernetes).
+Compare errors with `errors.Is`. [When something went wrong](docs/operations.md#when-something-went-wrong) says what to do about those of the files.
+
+| Error | Meaning |
+|---|---|
+| `ErrNotFound` | There is no such document or collection |
+| `ErrChanged` | Somebody changed the document, see [Saving only if nothing changed](#saving-only-if-nothing-changed) |
+| `ErrInvalidName` | The name or the ID is not allowed, see [Names and IDs](#names-and-ids) |
+| `ErrInvalidFilter` | The query is wrong or does not fit the documents |
+| `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
+| `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. It is also an `ErrUnavailable` |
+| `ErrUnavailable` | The collection cannot be used, for example because its folder cannot be read, was not created by the database, or has damaged files. Or it can be read but takes no changes until the database is opened again, for example because the drive could not flush one. A change that returned this error [can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, [the list of the collections](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) can be damaged or missing |
+| `ErrUnreadable` | Documents are damaged. The error is a `DamageError`, which says which ones |
+| `ErrWrongKey` | The key or the salt is not that of the database |
+| `ErrInUse` | Another program, or another `Database` of this one, uses the folder. Together with `ErrUnavailable`, it is only about the folder of one collection |
+| `ErrListReadable` | `RebuildList` has nothing to rebuild, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
+| `ErrClosed` | `Close` was called |
+| `ErrSubscriptionClosed` | The subscription is over |
+
+A full drive is an error of the operating system, `no space left on device`. The change was not saved then, unless the error is also `ErrUnavailable`.
+
+## Limits
+
+- **Every query reads the whole collection**, also with a filter or a limit, and holds it in memory. Each change runs the query of every subscription to the collection again. So divide data into many collections. Each one needs [two open files](docs/operations.md#open-files). [Speed and limits](docs/server.md#speed-and-limits) has measured times, and [Memory](docs/operations.md#memory) says what needs how much.
+- **A query has one filter**, for one field. Check other conditions in your program.
+- **There are no transactions** over several documents. `WriteIfUnchanged` protects a single one.
+- **One program at a time** can use the folder. `Open` returns `ErrInUse` for a second one. If several programs need the data, use the server.
+- **One password for everything.** Whoever has the password of the server can read, change and delete all documents.
+- **The encryption key cannot be changed**, and encryption cannot be turned on or off later. Copy the documents to a new database instead.
+- **Sizes:** the JSON of a document can have 1 GiB with the package, and 16 MiB with the server unless its settings allow more.
+- **The files belong to the database.** Do not change, rename or delete them. It needs a local drive, and [all permissions in its folder](docs/operations.md#system-and-drive).
+
+## More documentation
+
+- [opendiv-db as a server](docs/server.md): the program `opendivdb`, its settings, and the SDK
+- [Running the database](docs/operations.md): what it needs, [containers](docs/operations.md#containers) and [Kubernetes](docs/operations.md#kubernetes), what to watch, and what to do when something went wrong
+- [What survives what](docs/durability.md): what is kept after a crash, a power failure or damage, and what can be lost
+- [Encryption](docs/encryption.md): how it works, and what it protects from
+- [Architecture](docs/architecture.md): the parts, the way of a write, a read and a query, and the reasons for the main decisions
+- [How data is stored](docs/storage.md): the files, byte by byte
 
 ## Testing
 
@@ -247,7 +360,7 @@ go test -tags docker -count 1 -timeout 30m ./test/standalone
 ## TODO
 
 - Document version control
-- Document TLS
+- Document TTL
 - Add users support
     - Add user permissions
     - User rules to control access to documents and collections

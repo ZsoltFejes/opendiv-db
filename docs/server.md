@@ -193,7 +193,7 @@ Type something. Then open a third terminal and start `go run . Ben` there: both 
 | One program has the folder | Any number of programs can be connected |
 | `ErrNotFound`, `ErrChanged`, `ErrInvalidFilter` and so on | The same errors of the package `opendivdb`, and `client.ErrWrongPassword`, `client.ErrTooLarge`, `client.ErrTooManySubscriptions` and `client.ErrClosed` |
 | `DeleteCollection`, `RestoreCollection`, `DeletedCollections` | The same, with a context. The setting `database.keep_deleted` of the server says how long a collection can be restored |
-| `All`, `Check` | Not there. They need the files |
+| `All`, `Check`, `UnlistedFolders`, `RebuildList` | Not there. They need the files |
 
 Create one `client.Database` for the whole program and share it. All requests and subscriptions use a few connections together, and everything can be used from several goroutines at once.
 
@@ -459,7 +459,7 @@ Compare with `errors.Is` and not with the text. The errors of the program are in
 | `no connection to the server within 1m0s` | The server cannot be reached. The error has the reason of the last attempt |
 | `opendivdb.ErrNotFound` | There is no document with this ID, or no such collection |
 | `opendivdb.ErrChanged` | Somebody changed, created or deleted the document. Read it again and repeat |
-| `opendivdb.ErrInvalidName` | See the [README](../README.md#usage) for the names that are allowed |
+| `opendivdb.ErrInvalidName` | See the [README](../README.md#names-and-ids) for the names that are allowed |
 | `opendivdb.ErrInvalidFilter` | The text names the document that has another type in the field, or what is wrong with the query |
 | `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](operations.md#damaged-documents). The collection cannot be queried as long as anything in it is damaged, but its other documents can be read one by one |
 | `opendivdb.ErrCollectionDeleted` | Somebody deleted the collection. [Restore it](#deleting-and-restoring-collections), or correct the program |
