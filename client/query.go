@@ -76,8 +76,8 @@ func (q *Query) documents(ctx context.Context) ([]opendivdb.Document, error) {
 }
 
 // Subscribe returns a Subscription to the documents that match, as soon as the server has accepted it. ctx is only for that: the
-// subscription goes on until Unsubscribe or Database.Close is called. If the server has as many subscriptions as it allows,
-// Subscribe returns ErrTooManySubscriptions.
+// subscription goes on until Unsubscribe or Database.Close is called, or until trying again cannot help, see Subscription.Next. If
+// the server has as many subscriptions as it allows, Subscribe returns ErrTooManySubscriptions.
 func (q *Query) Subscribe(ctx context.Context) (*Subscription, error) {
 	subscription, err := q.subscribe(ctx)
 	if err != nil {

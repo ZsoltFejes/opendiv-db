@@ -223,7 +223,7 @@ if len(documents) > 0 {
 
 **The next request** connects again by itself. `Connect` is not needed again. A request without a time limit in its context gives up after a minute without a connection, or when the server does not react for 45 seconds.
 
-**A subscription** connects again by itself, after 1 second at first and then at most every 10 seconds. `Next` waits meanwhile **and does not tell you**. After that, it returns the current result if it is another one than before. If you need to know whether the server can be reached, send another request, for example `database.Collections(ctx)`.
+**A subscription** connects again by itself, after 1 second at first, and then after longer pauses of up to 10 seconds. `Next` waits meanwhile **and does not tell you**. After that, it returns the current result if it is another one than before. If you need to know whether the server can be reached, send another request, for example `database.Collections(ctx)`.
 
 **If an error of `Next` is `opendivdb.ErrSubscriptionClosed`, the subscription is over**, and every later call returns the same. Compare with `errors.Is`, because the text starts with the reason. That happens
 
@@ -237,7 +237,7 @@ After every other error, call `Next` again. The subscription goes on, and `Next`
 
 If the context of `Next` has ended, it returns the error of the context. `show` in the example above treats all three cases.
 
-The context of `Subscribe` is only for starting. The subscription lasts until `Unsubscribe` or `Close`. After `Unsubscribe`, it takes a moment until its place on the server is free.
+The context of `Subscribe` is only for starting. The subscription lasts until `Unsubscribe` or `Close`, or until something is refused as described above. After `Unsubscribe`, it takes a moment until its place on the server is free.
 
 ### Moving from the package to the server
 
@@ -289,15 +289,15 @@ For the default of a number, leave out its line. 0 is an error.
 
 | Key | Meaning |
 |---|---|
-| `address` | Where clients connect. `":7500"` is every address of this computer, `"localhost:7500"` only programs on it. Needed by `serve`. |
-| `password_file` | File with the password, at least 16 characters and at most 1,024 bytes. Needed by `serve`. |
+| `address` | Where clients connect. `":7500"` is every address of this computer, `"localhost:7500"` only programs on it. Needed by all commands except `rebuild-list`. |
+| `password_file` | File with the password, at least 16 characters and at most 1,024 bytes. Needed by all commands except `rebuild-list`. |
 | `certificate`, `certificate_key` | Your own certificate and its key, see [Certificates](#certificates). |
 | `self_signed_folder` | Folder for a certificate that `serve` creates. Used if the two above are missing. It must not be inside the folder of the database. |
 | `server_names` | More names and IP addresses for that certificate. |
 | `max_document_size` | Size of the largest document that clients can save, in bytes. Default: 16777216 (16 MiB). |
 | `max_connections` | Default: 1000. One program with the SDK needs one connection for 100 requests and subscriptions at the same time. |
 | `max_subscriptions` | For all clients together. Default: 1000. |
-| `database.path` | Folder of the database. Needed by all commands. If it does not exist, `serve` creates an empty database there. Only one program can use it at a time. A second one ends with an error. |
+| `database.path` | Folder of the database. Needed by `serve` and `rebuild-list`. If it does not exist, `serve` creates an empty database there. Only one program can use it at a time. A second one ends with an error. |
 | `database.encryption_key_file`, `database.salt_file` | Files with the encryption key, at least 26 characters, and the salt. |
 | `database.encrypted` | Write `false` if the documents should not be encrypted. Otherwise, nothing starts without an encryption key, because a key cannot be added later. |
 | `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot undo it. Default: `false`, which is faster, but a power failure can undo the newest changes, usually those of about the last second. See [What survives what](durability.md). Recommended for a server, because several programs rely on it. |
@@ -326,7 +326,7 @@ Only the user of the program can read the files that it creates, except `server.
 
 The server uses only TLS 1.3, and a client always checks the certificate. Neither can be switched off. The name in `client.Config.Address` must be in the certificate.
 
-**Self-signed:** With `self_signed_folder`, the first start creates `server.crt` and `server.key` in it, valid for 10 years. The certificate is for `localhost`, `127.0.0.1`, `::1`, the name of the computer, and what `server_names` has. So write the name that clients use into `server_names` before the first start. Copy `server.crt` to the clients and name it in `CAFile`. It is not secret. `server.key` is, and only the system of the server has it.
+**Self-signed:** With `self_signed_folder`, the first start creates `server.crt` and `server.key` in it, valid for 10 years. The certificate is for `localhost`, `127.0.0.1`, `::1`, the name of the computer, if a certificate can have it (for example not with a space), and what `server_names` has. So write the name that clients use into `server_names` before the first start. Copy `server.crt` to the clients and name it in `CAFile`. It is not secret. `server.key` is, and only the system of the server has it.
 
 If you add a name later, `serve` does not start until you delete both files. It creates others then, and every client needs the other `server.crt`.
 
@@ -389,7 +389,7 @@ If the name begins with `-`, write `--` in front of it, for example `-- -x`. Pro
 - **Nothing removes a collection earlier.** If you need its space at once, you have to wait, or choose a shorter time for the whole database.
 - **Never delete the folder of a collection.** The database then takes it for lost.
 
-The commands connect to the server like any program. With an address without a host, such as `":7500"`, they connect to `localhost`, and otherwise to the one in `address`. The certificate must be valid for that. A [self-signed one](#certificates) always is for `localhost`.
+The commands connect to the server like any program. With an address for all addresses of this computer, such as `":7500"` or `"0.0.0.0:7500"`, they connect to `localhost`, and otherwise to the one in `address`. The certificate must be valid for that. A [self-signed one](#certificates) always is for `localhost`.
 
 ## Offering the database of a Go program
 

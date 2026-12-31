@@ -33,7 +33,7 @@ Data files and journals share one sequence of numbers, which can have gaps. New 
 - **Data files** have the documents. Each document belongs to exactly one of them, which depends on the hash of its ID.
 - **The journal** has the latest changes once more, and the list of the data files. While a new journal takes the place of an old one, there are two, and after crashes there can be more.
 - **The lock file** is empty. It makes sure that only one program uses the collection at a time.
-- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. After a crash, there can be data files that the collection does not need. They are deleted when it is opened, but if one cannot be read completely, or if anything in the collection is damaged, they get this name instead. So does a data file that others took the place of, if it cannot be opened when it should be deleted, or if it turns out to belong to another collection.
+- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. After a crash, there can be data files that the collection does not need. They are deleted when it is opened, but if one cannot be read completely, or if anything in the collection is damaged, they get this name instead. So does a data file that others took the place of, if its header cannot be read when it should be deleted, or if it turns out to belong to another collection.
 
 Do not copy, change or delete single files of a collection while a program uses it.
 
@@ -87,7 +87,7 @@ Before a removal, the state becomes `removing` on the drive. From then on, nobod
 
 - The folder of the database is still the one that was opened.
 - The files in the folder have the ID that the list has. If the list has none, only a folder without documents is removed.
-- No other program uses the collection, and no other name of the database that is in use or can be restored leads to the same folder.
+- No other program uses the collection, and no other name in the folder of the database leads to the same folder, except one whose files are being removed too.
 - The folder is not empty, because then its volume can be away. If there is no folder at all, there is nothing to remove, and the state becomes `gone`.
 
 Only files that the library made are removed, and the folder only if nothing else is in it. When the files are gone, the state becomes `gone`, and the lock file of the collection goes last. If something is in the way, the database tries it again, at first after a second and later once a minute.
@@ -247,4 +247,4 @@ This is how the current state is found if nothing is damaged and no program uses
 1. Read all journals. After a crash, there can be several, and the same record can be in more than one of them. One without a complete header has nothing.
 2. Take the data files of the last list, or the `Files` of the start if there is no list. Each later record of kind 5 takes one away and adds others. After a crash, its new files can be in the list already.
 3. In each data file, read the records up to `Length`. For each ID, the record with the highest write number counts.
-4. Go through the writes in the journals in the order of their numbers, and stop where a number is missing. For each data file, those that belong to its part and have a higher number than its `Last` count too.
+4. Go through the writes in the journals, and after a crash also through those behind `Length` in the data files, in the order of their numbers, and stop where a number is missing. For each data file, those that belong to its part and have a higher number than its `Last` count too.

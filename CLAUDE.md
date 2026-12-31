@@ -108,7 +108,7 @@ The only part that prints, exits, or knows about settings, signals and environme
 
 `docs/storage.md` has the format byte by byte. Each file has its version. A newer data file or journal is `record.ErrNewerVersion`, and a newer list `register.ErrNewerVersion`: the file is left alone, because it is not damaged. The messages between server and client have a type of their own, `protocol.Document`.
 
-`testdata/` is for databases in the formats of version 4 and later, which prove that existing files stay readable. Never regenerate or edit one. If the format changes, add a new one.
+`testdata/` is for databases in the formats of version 4 and later, which prove that existing files stay readable. There is none yet. Never regenerate or edit one. If the format changes, add a new one.
 
 ## Tests
 

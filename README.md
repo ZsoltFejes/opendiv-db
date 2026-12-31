@@ -158,7 +158,7 @@ What this page says about documents, filters, sorting and subscriptions is also 
 - A collection name becomes the name of a folder. It must be UTF-8, cannot be empty, `.` or `..`, contain `/`, `\` or a zero byte, or be longer than the disk allows. The name `lost+found` and names that start with `.opendivdb-` are reserved.
 - Collection names are unique, and names that differ only in letter case, or in how Unicode builds the letters, count as the same. The first one that is used is right, and creating another one returns `ErrInvalidName`.
 - Only the database creates collections, and it keeps a [list](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) of them. It does not use other folders, and `UnlistedFolders` returns those that `Open` found. See [A collection cannot be used](docs/operations.md#a-collection-cannot-be-used).
-- `Collections` returns the names of all collections, and for each that cannot be used the reason.
+- `Collections` returns the names of all collections, and for each that cannot be used the reason. Damaged documents do not show there.
 - A collection can be a link to a folder on [another volume](docs/operations.md#volumes). For a new one, create an empty folder on that volume, and in the folder of the database a link to it with the name of the collection, before the first document is written. Do not link two names to the same folder: only one of them can be used.
 
 ## Filters
@@ -241,7 +241,7 @@ err = database.RestoreCollection("Fruits")
 - Until then, everybody who uses the collection gets `ErrCollectionDeleted`, and nobody can create another one with the name. After that, the name is free, and the next write creates a new collection.
 - Nothing removes a collection at once, only `KeepDeleted` decides when. [The reasons](docs/adr/0001-collection-names-are-unique.md)
 - If the files cannot be removed, for example because the volume is away, the database tries it again and again. The name stays taken meanwhile. `Config.CollectionChanged` tells the program about that, and about each collection that was deleted, restored or removed. It must not use the database, because the collection is locked meanwhile.
-- Always delete a collection with `DeleteCollection` and never by deleting its folder. Without the folder, the collection is missing, and using it returns `ErrCollectionMissing`.
+- Always delete a collection with `DeleteCollection` and never by deleting its folder. Without the folder, the collection is missing, and using it returns `ErrCollectionMissing`. If the database is open meanwhile, that error can come late, and changes until then can be lost.
 
 ## Subscriptions
 
@@ -300,7 +300,7 @@ database, err := opendivdb.Open(config)
 
 IDs, times and content are encrypted with AES-256-GCM. Create the key with `openssl rand -hex 32` and do not invent one, because whoever has the files can try out guesses. **Without the key and the salt, nobody can read the documents any more**, so keep a copy of both in another place. Names of collections are not encrypted, because they are names of folders.
 
-`Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`, or `ErrUnavailable` if the whole collection cannot be used because of it. A collection whose folder was exchanged with that of another one is `ErrUnavailable`. Without encryption, somebody can change content or exchange folders without being noticed. Some things are [never noticed](docs/durability.md#what-nobody-notices), for example an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. [Encryption](docs/encryption.md) has the details.
+`Open` returns `ErrWrongKey` if the key does not fit. Changed content is never returned. What cannot be read any more because of it is `ErrUnreadable`, or `ErrUnavailable` if the whole collection cannot be used. A collection whose folder was exchanged with that of another one is `ErrUnavailable`. Without encryption, somebody can change content or exchange folders without being noticed. Some things are [never noticed](docs/durability.md#what-nobody-notices), for example an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. [Encryption](docs/encryption.md) has the details.
 
 ## Errors
 
@@ -315,8 +315,8 @@ Compare errors with `errors.Is`. [When something went wrong](docs/operations.md#
 | `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
 | `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. It is also an `ErrUnavailable` |
 | `ErrUnavailable` | The collection cannot be used, for example because its folder cannot be read, was not created by the database, or has damaged files. Or it can be read but takes no changes until the database is opened again, for example because the drive could not flush one. A change that returned this error [can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, [the list of the collections](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) can be damaged or missing |
-| `ErrUnreadable` | Documents are damaged. The error is a `DamageError`, which says which ones |
-| `ErrWrongKey` | The key or the salt is not that of the database |
+| `ErrUnreadable` | Documents are damaged. The error is a `DamageError`, which says which ones. With the SDK, only the text says it |
+| `ErrWrongKey` | The key or the salt is not that of the database. Together with `ErrUnavailable`, it is only about one collection |
 | `ErrInUse` | Another program, or another `Database` of this one, uses the folder. Together with `ErrUnavailable`, it is only about the folder of one collection |
 | `ErrListReadable` | `RebuildList` has nothing to rebuild, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
 | `ErrClosed` | `Close` was called |

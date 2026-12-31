@@ -41,8 +41,10 @@ func newSubscription(query *Query) (*Subscription, error) {
 // Next returns the error of ctx when ctx ends, ErrSubscriptionClosed after Unsubscribe, and ErrClosed after the database was
 // closed. If the query fails, Next returns that error, and the next call waits for another change.
 //
-// A collection that is away, for example because its volume is not mounted, is only opened again when somebody uses it, for example with
-// Database.Collections. Until then, a subscription does not learn that the collection is back.
+// If the folder of the collection was away when the database was opened, for example because its volume is not mounted, Next returns the
+// error once. The collection is only opened when somebody uses it, for example with Database.Collections. Until then, the subscription does
+// not learn that the folder is back. If the folder goes away while the database is open, Next does not tell and goes on waiting.
+// Database.Collections shows the problem. When the folder is there again, it can be necessary to open the database again.
 func (s *Subscription) Next(ctx context.Context) ([]Document, error) {
 	select {
 	case s.turn <- struct{}{}:

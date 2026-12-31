@@ -13,10 +13,11 @@ type CollectionState struct {
 	Err  error
 }
 
-// Collections returns all collections in alphabetical order, also those that cannot be used, for example because their files are damaged or
-// nobody may read them, or because they are missing although nobody deleted them. Their error is ErrUnavailable. Deleted collections are not
-// returned, see DeletedCollections, and neither are folders that the database did not create, see UnlistedFolders. Collections tries to open
-// those that could not be opened before, so the volume of a collection that is there again is noticed.
+// Collections returns all collections in alphabetical order, also those that cannot be used, for example because nobody may read their files,
+// or because they are missing although nobody deleted them. Their error is ErrUnavailable. Damaged documents do not show here, only when they
+// are read. Deleted collections are not returned, see DeletedCollections, and neither are folders that the database did not create, see
+// UnlistedFolders. Collections tries to open those that could not be opened before, so the volume of a collection that is there again is
+// noticed.
 func (d *Database) Collections() ([]CollectionState, error) {
 	end, err := d.repository.lifetime.begin()
 	if err != nil {
@@ -53,8 +54,8 @@ func (d *Database) UnlistedFolders() ([]string, error) {
 	return d.repository.folder.Unlisted(), nil
 }
 
-// Check returns nil if there is a collection with exactly this name and its folder is in its place. Otherwise it returns ErrNotFound or
-// ErrUnavailable.
+// Check returns nil if there is a collection with exactly this name and its folder is in its place. Otherwise it returns ErrNotFound,
+// ErrCollectionDeleted or ErrUnavailable, or ErrInvalidName if no collection can have this name.
 func (c *Collection) Check() error {
 	end, err := c.repository.lifetime.begin()
 	if err != nil {

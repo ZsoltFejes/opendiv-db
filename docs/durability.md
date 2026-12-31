@@ -10,7 +10,7 @@ A change is an `Add`, `Write`, `WriteIfUnchanged` or `Delete`. It is confirmed w
 |---|---|---|
 | The program is killed, panics, or ends without `Close` | Every confirmed change is kept | The same |
 | The operating system crashes, or the power fails | Every confirmed change is kept | The newest changes can be lost, usually those of about the last second |
-| The drive is full | The change returns an error and is not saved. Nothing that was confirmed is lost. Some file systems report it [only when they flush](#after-an-error-of-the-drive), and then the next row is true | The same |
+| The drive is full | The change returns an error and is not saved. Nothing that was confirmed is lost. On some file systems, for example on a Mac, the failed change [sometimes cannot be taken back](#after-an-error-of-the-drive), or only the flush fails. Then the next row is true | The same |
 | The drive cannot flush | The change returns `ErrUnavailable`, and the collection takes no more changes | The next change returns `ErrUnavailable`. Confirmed changes since the last flush can be lost, also without a crash |
 | A data file is damaged | The documents in the damaged place are unreadable, and that is reported when somebody reads them. What the journal still has is [repaired](#what-repairs-it), often only later | The same |
 | The journal is damaged | Usually nothing is lost, because the data files have everything too. If its beginning, its list or the record of a split or cleaned data file cannot be read, the whole collection can be [unavailable](#what-makes-a-whole-collection-unavailable) | The same |
@@ -45,7 +45,7 @@ With the SDK, an error of the connection, a context that ended, and `Close` duri
 
 Without `FlushWrites`, the flush happens in the background, and nobody is told of its error. The next change of the collection returns it, or `Close`. If the program ends without either, nobody hears of it, although confirmed changes can be lost.
 
-**A full drive** is not such a case, as long as only writing fails. The change returns the error, reading goes on, and changes work again when there is space. New journals and splitting and cleaning of data files wait for space too, and are tried again at least once a minute. Nobody is told of that either, until the journal is too long and changes fail. Some file systems report a full drive only when they flush. Then it is an error of a flush.
+**A full drive** is not such a case, as long as only writing fails. The change returns the error, reading goes on, and changes work again when there is space. New journals and splitting and cleaning of data files wait for space too, and are tried again at least once a minute. Nobody is told of that either, until the journal is too long and changes fail. But some file systems report a full drive only when they flush, and some, such as APFS on a Mac, sometimes cannot take back the failed change when they are full. Then the collection refuses changes as described above.
 
 **If the folder of a collection goes away** while the program runs, for example with its volume, or because somebody renames it, the next flush notices it. Until then, changes are still confirmed without `FlushWrites`. They are in the files that went away, and are lost if these are deleted. After that, the collection refuses changes, also when the folder is back, until the database is opened again. If nobody writes, `Collections` and `Check` notice it.
 
@@ -56,7 +56,7 @@ A collection that was not closed is recovered when it is opened:
 1. The journals and the ends of the data files say which changes there are.
 2. Everything that counts goes into a new journal. That is every change up to the first one that is missing. Then the old journals are removed.
 3. Each data file gets the changes that it does not have, and what was not written completely is cut off.
-4. Data files that nobody needs are removed, or get a name that ends in `.damaged` if anything is damaged.
+4. Data files that nobody needs are removed. If one cannot be read completely, or if anything is damaged, it gets a name that ends in `.damaged` instead.
 5. If this is interrupted, it starts from the beginning the next time, because everything is in at least one place on the drive at each moment.
 
 This needs time, and memory for [several times the size of the journals](architecture.md#after-a-crash). **It also needs free space.** On a full drive, the collection is `ErrUnavailable` and cannot even be read until there is space. A collection that was closed without an error opens and can be read on a full drive.
