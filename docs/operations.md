@@ -25,7 +25,7 @@ A collection takes up more space than its documents:
 
 - About twice as much if they change often, and up to three times as much for documents of more than about 4 MB.
 - Up to about 8 MB more for each data file, and up to about 150 MB for journals.
-- Data files that were replaced stay until the next journal is finished. If nobody writes any more, that is when the database is closed.
+- Data files that were replaced stay until the next journal is finished. If nobody writes any more, that is usually when the database is closed, and otherwise after later changes.
 - Damaged data files stay for ever.
 
 **Leave some space free.** Opening a collection after a crash writes a new journal before the old ones are removed, which can take up to about 150 MB for each collection. Without that space, the collection cannot even be read.
@@ -130,7 +130,7 @@ What to look out for:
     opendivdb rebuild-list --config /etc/opendivdb/opendivdb.yml
   ```
 
-- **Always use `--stop-timeout 15`**, or `stop_grace_period: 15s` in Compose. `serve` needs up to 9 seconds to stop. Docker usually waits for 10, but Docker Desktop kills a container after 3. Then the last line of the log is `stopping`, the exit code is 137, and the next start can take longer.
+- **Always use `--stop-timeout 15`**, or `stop_grace_period: 15s` in Compose. `serve` needs up to 9 seconds to stop, and longer only while it still opens the database after a crash. If it is killed then, nothing is lost, and the next start begins with that again. Docker usually waits for 10, but Docker Desktop kills a container after 3. Then the last line of the log is `stopping`, the exit code is 137, and the next start can take longer.
 - **Always give the volume a name.** Without `--volume NAME:/data`, Docker creates a volume with a random name. The next container does not find it and starts with an empty database, and `--rm` or `docker rm -v` deletes it together with the documents. While the container exists, this shows the name: `docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' CONTAINER`
 - **Only one container may use a volume**, see `database.path` under [Settings](server.md#settings).
 - **`address` must be `":7500"`.** With `"localhost:7500"`, nobody outside the container can connect. Limit it with `--publish 127.0.0.1:7500:7500` instead.
@@ -171,7 +171,7 @@ The repository has neither a manifest nor a test for Kubernetes. This list says 
 | `Config.CollectionChanged` | The log | A collection was deleted, restored or removed, or its files could not be removed |
 | The errors of all methods | The log, at most once a minute for each kind, and the errors at the clients | Everything else |
 
-The log leaves out paths and names of files. `opendivdb collections` shows them.
+In errors of the operating system, such as `permission denied`, the log leaves out which file it is. `opendivdb collections` shows it.
 
 **Nobody is told of these**, so do not take silence for health:
 

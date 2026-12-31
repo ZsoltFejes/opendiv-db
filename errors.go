@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	// ErrNotFound reports that a document does not exist. A document that was damaged is never reported as this.
+	// ErrNotFound reports that a document or a collection does not exist. A document that was damaged is never reported as this.
 	ErrNotFound = shelf.ErrNotFound
 	// ErrChanged reports that a document is not the version any more that WriteIfUnchanged was given.
 	ErrChanged = errors.New("document was changed in the meantime")
@@ -22,6 +22,7 @@ var (
 	// ErrUnreadable reports documents whose content is damaged. The error is a DamageError, which says which ones.
 	ErrUnreadable = shelf.ErrUnreadable
 	// ErrWrongKey reports that a database has documents and none of its collections can be opened with the given key.
+	// Together with ErrUnavailable, it is only about one collection.
 	ErrWrongKey = record.ErrWrongKey
 	// ErrInvalidFilter reports a filter, order, limit or start of a query that cannot be applied to a document or at all.
 	ErrInvalidFilter = errors.New("invalid filter")

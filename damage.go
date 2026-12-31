@@ -12,7 +12,9 @@ import (
 // DamageError reports documents that cannot be read: the one called ID, or if that is empty, all whose ID has a hash from First to Last and
 // that are not returned in another way. Nobody knows then which documents these are, or whether there are any. It is an ErrUnreadable.
 //
-// Writing a document again, or deleting it, repairs it.
+// If ID is set, writing the document again, or deleting it, repairs it. If ID is empty, that part of the collection stays damaged: a document
+// in it can be read after it was written again, but queries of the collection go on returning this error. Collection.All returns the other
+// documents.
 type DamageError struct {
 	Collection, ID string
 	First, Last    uint64
