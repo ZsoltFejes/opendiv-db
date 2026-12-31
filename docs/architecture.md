@@ -62,7 +62,7 @@ Each part knows only those below it. The packages `client` and `server` do not k
 5. The index of the data file points to the new version. From now on, everybody reads it, and those who wait for changes are told.
 6. With `FlushWrites`, the writer waits until the journal is on the drive. One flush counts for everybody who waits at that time.
 
-Without `FlushWrites`, a goroutine flushes the journal at most a second later.
+Without `FlushWrites`, a goroutine begins to flush the journal at most about a second later.
 
 A delete goes the same way, with a record that says that the document is gone.
 
@@ -92,11 +92,11 @@ A collection that is in the list as in use, but whose folder is not there, is mi
 
 ## Work in the background
 
-An open database has two goroutines of its own. One sees to it that journals are flushed. Each flush has a goroutine for itself, so a drive that does not answer usually keeps no other collection waiting. The exception is a database with more data files in use than it may have open: to open one, it can have to close one on that drive, and waits for it. The other one starts new journals, splits and cleans data files, and removes the files of deleted collections. It does one collection after another, so if a drive does not answer, this work stops for all of them. No confirmed write is at risk then. If something fails, for example because the drive is full, the second one tries again after a second, and then after twice as long each time, up to a minute.
+An open database has two goroutines of its own. One sees to it that journals are flushed. Each flush has a goroutine for itself, so a drive that does not answer usually keeps no other collection waiting. The exception is a database with more data files in use than it may have open: to open one, it can have to close one on that drive, and waits for it. The other one starts new journals, splits and cleans data files, and removes the files of deleted collections. It does one collection after another, so if a drive does not answer, this work stops for all of them. No confirmed write is at risk then. If something fails, for example because the drive is full, the second one tries again after a second, and then after twice as long each time, up to a minute. A flush that failed is not tried again. Nobody is told of either error, but the next change after a failed flush returns it.
 
-If writers are faster than this work, they do a part of it themselves, so that journals cannot grow without limit.
+If writers are faster than this work, they do a part of it themselves, so that journals cannot grow without limit. If that fails because the drive is full, their changes return the error until there is space.
 
-`Close` ends the calls that wait and the queries that run, waits for all others, brings everything to the drive and lets go of the locks. After it, opening needs no recovery. A database that nobody closes is not damaged, it only takes longer to open.
+`Close` ends the calls that wait and the queries that run, waits for all others, brings everything to the drive and lets go of the locks. If it returns no error, opening needs no recovery. A database that nobody closes is not damaged, but opening it takes longer and needs free space.
 
 ## After a crash
 
@@ -104,13 +104,13 @@ Opening a collection that was not closed compares the journal with the data file
 
 This needs memory for the changes in the journals, several times as much as their size. For a journal of 67 MB, it was 200 to 250 MB. Up to 8 collections are opened at the same time, and `MemoryLimit` does not count that.
 
-If something is missing that no crash can explain, a file was damaged. Then the documents that can be affected are reported as unreadable. The storage never shows an older version of a document as if it were the current one when it can know that a newer one is missing. Damage in one data file leaves the documents in all others usable. But a query or a subscription needs the whole collection, so it returns the error until the damage is repaired.
+If something is missing that no crash can explain, a file was damaged. Then the documents that can be affected are reported as unreadable, or the whole collection is unavailable if nobody can say which ones these are. The storage never shows an older version of a document as if it were the current one when it can know that a newer one is missing. Damage in one data file leaves the documents in all others usable. But a query or a subscription needs the whole collection, so it returns an error. A single document is repaired by writing it again, but a damaged part of a collection stays damaged. [What survives what](durability.md) says what can be lost, and when that is reported.
 
 ## Reasons for the main decisions
 
 **Many documents in one file, and not one file for each document.** A file for each document needs at least one block of the drive, and several operations for each write. Listing a collection has to open every file. With many documents per file, small documents need little more than their own size, and a query reads few files from beginning to end.
 
-**New versions are appended.** Nothing that was confirmed is ever overwritten in place, so an interrupted write can only damage itself. The price is that files have old versions in them for a while.
+**New versions are appended.** Nothing that was confirmed is ever overwritten in place, so an interrupted write can only damage itself, if the drive [leaves alone what is next to it](durability.md#what-is-assumed). The price is that files have old versions in them for a while.
 
 **Data files are split by the hash of the ID.** The hash alone says where a document is, so there is no index that could become wrong. All data files grow at the same speed, whatever the IDs look like.
 

@@ -302,7 +302,7 @@ For the default of a number, leave out its line. 0 is an error.
 | `database.path` | Folder of the database. Needed by all commands. If it does not exist, `serve` creates an empty database there. Only one program can use it at a time. A second one ends with an error. |
 | `database.encryption_key_file`, `database.salt_file` | Files with the encryption key, at least 26 characters, and the salt. |
 | `database.encrypted` | Write `false` if the documents should not be encrypted. Otherwise, nothing starts without an encryption key, because a key cannot be added later. |
-| `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot undo it. Default: `false`, which is faster, but a power failure can undo about the last second. Recommended for a server, because several programs rely on it. |
+| `database.flush_writes` | `true`: saving waits until the document is on the drive, so that a power failure cannot undo it. Default: `false`, which is faster, but a power failure can undo the newest changes, usually those of about the last second. See [What survives what](durability.md). Recommended for a server, because several programs rely on it. |
 | `database.memory_limit` | Memory for finding documents quickly, in MB. Default: 64. With less than all documents need, reading becomes slower. Queries, and starting after a crash, need more on top of it, see [Speed and limits](#speed-and-limits). |
 | `database.keep_deleted` | How long a deleted collection can be restored: whole days, at least 1, or `never` to keep it for ever. Default: 90. Only the time counts in which the database runs. See [Deleting and restoring collections](#deleting-and-restoring-collections). |
 
@@ -638,14 +638,14 @@ Compare with `errors.Is` and not with the text.
 | `opendivdb.ErrChanged` | Somebody changed, created or deleted the document. Read it again and repeat |
 | `opendivdb.ErrInvalidName` | See the [README](../README.md#usage) for the names that are allowed |
 | `opendivdb.ErrInvalidFilter` | The text names the document that has another type in the field, or what is wrong with the query |
-| `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](#damaged-documents). The whole collection cannot be queried until then, but its other documents can be read one by one |
+| `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](#damaged-documents). The collection cannot be queried as long as anything in it is damaged, but its other documents can be read one by one |
 | `opendivdb.ErrCollectionDeleted` | Somebody deleted the collection. [Restore it](#deleting-and-restoring-collections), or correct the program |
 | `opendivdb.ErrCollectionMissing` | The folder of the collection is gone on the server, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, [delete the collection](#deleting-and-restoring-collections) |
-| `opendivdb.ErrUnavailable` | The collection cannot be used on the server at the moment. The text says why, for example because its folder cannot be read or its drive had an error. After an error of the drive, `serve` has to be started again |
+| `opendivdb.ErrUnavailable` | The collection cannot be used on the server at the moment. The text says why, for example because its folder cannot be read or its drive had an error. After an error of the drive, `serve` has to be started again, and [the change can count](durability.md#when-a-change-returned-an-error) |
 | `permission denied` | The user who runs the server may not read or write the folder or the file that the text names |
 | `client.ErrTooLarge` | Make the document smaller, or raise `max_document_size` |
 | `client.ErrTooManySubscriptions` | Unsubscribe from what nobody looks at, or raise `max_subscriptions` |
 | `client.ErrClosed` | `Close` was called |
 | `opendivdb.ErrSubscriptionClosed`: `subscription is closed` at the end | The subscription is over. The text before it is the reason, and the error is that reason too, for example `client.ErrWrongPassword`. Without one, `Unsubscribe` was called. See [When the connection breaks](#when-the-connection-breaks) |
 | `this is not an answer of an opendiv-db server`, `the server does not offer HTTP/2` | Something else is at the address, or in between |
-| `no space left on device` | The drive of the server is full. The change was not saved |
+| `no space left on device` | The drive of the server is full. The change was not saved. Only if the error is also `opendivdb.ErrUnavailable`, it can have been saved |
