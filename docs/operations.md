@@ -94,7 +94,7 @@ The other collections work. Nothing is changed in a collection that cannot be op
 | `permission denied` | Give the user of the program the right to read and write the file or folder |
 | `… is in the folder, but it was not found when it was opened`, `no such file or directory` | A file is a link that leads nowhere. Bring back what it leads to |
 | `too many open files` | Raise [the limit](#open-files), and restart the program |
-| `its folder was not created by this database, so it is not used` | If somebody renamed the folder of your own collection, which is reported as missing then, give it its old name back. Otherwise, move the folder away, or use another name. Only if the list was written again while the folder was away, see [The list of the collections is damaged or missing](#the-list-of-the-collections-is-damaged-or-missing) |
+| `its folder was not created by this database, so it is not used` | If somebody renamed the folder of your own collection, which is reported as missing then, give it its old name back, see [A collection is missing](#a-collection-is-missing). Otherwise, move the folder away, or use another name. Only if the list was written again while the folder was away, see [The list of the collections is damaged or missing](#the-list-of-the-collections-is-damaged-or-missing) |
 | `the files belong to a collection with another name` | Somebody exchanged or renamed folders. Stop the program, and give each its old name back. The text says which one it is. Without encryption, nobody notices such an exchange |
 | `there are files of 2 collections in the folder` | See below |
 | `the file was written by a newer version of the library` | Run the newer version |
@@ -112,9 +112,9 @@ there are files of 2 collections in the folder: 030275b6… has 0000000004.journ
 ```
 
 1. Stop the program.
-2. Find the right ID: `strings .opendivdb-collections-1` in the folder of the database shows it as `ID` after the name of the collection. Do not change this file.
+2. Find the right ID: `tail -c +49 .opendivdb-collections-1` in the folder of the database shows it as `ID` after the name of the collection. Do not change this file.
 3. Move the files with the other ID out of the folder of the database, and keep their names.
-4. If one of them had taken the place of a file of this collection, put that one back now. Once the database was opened without it, that [does not help any more](#damaged-documents).
+4. If one of them had taken the place of a file of this collection, put that one back now. For a data file, that [usually does not help any more](#damaged-documents) once the database was opened without it.
 5. Start the program.
 
 ### A collection is missing
@@ -122,7 +122,7 @@ there are files of 2 collections in the folder: 030275b6… has 0000000004.journ
 Its folder is gone, is empty, or has no files of a collection, usually because a volume is away or somebody renamed the folder. Nothing is created in its place.
 
 - **Bring the folder back**, for example by connecting the volume, or give it its old name. The next use finds it.
-- **If the volume went away while the program ran**, it can also be necessary to close and open the database again, or to restart `serve`. The text is then `… It is there again, but the collection takes no changes until the database is opened again`. Reading works before that, and `Collections` shows no problem. Try it with a change.
+- **If the folder went away while the program ran**, with its volume or because somebody renamed it, it can also be necessary to close and open the database again, or to restart `serve`. The text is then `… It is there again, but the collection takes no changes until the database is opened again`. Reading works before that, and `Collections` shows no problem. Try it with a change.
 - **If the collection is lost**, [delete it](server.md#deleting-and-restoring-collections). Until then, it is reported as missing.
 
 If it is the folder of the whole database that is no longer in its place, bring it back and restart the program.
@@ -131,11 +131,11 @@ If it is the folder of the whole database that is no longer in its place, bring 
 
 A change that returned `no space left on device` was not saved. Only if the error is also `ErrUnavailable`, with the text `collection is unavailable`, it [can count or not](durability.md#when-a-change-returned-an-error). Reading goes on. Deleting can fail too, because it is also written.
 
-**Do not restart the program before there is space.** After that, collections that could not be closed completely cannot even be read.
+**Do not restart the program before there is space.** After that, it can be impossible even to read collections that could not be closed completely.
 
 1. Free space on the drive, or enlarge the volume. **Do not delete files of the database.** Deleting documents or collections does not help [quickly](#space-on-the-drive).
-2. Try a change in each collection that had the error. The log does not name them, but the errors at the clients do. If the change is saved, nothing else is necessary.
-3. If the error is `collection is unavailable` with `flushing` or `cutting`, the collection refuses changes until the program is restarted. On macOS, this is usual after a full drive. Go on with [the next section](#the-drive-had-an-error).
+2. Try a change in each collection that was written to while the drive was full. If it is saved, nothing else is necessary for this collection. If you cannot try them all, restart the program now that there is space.
+3. If the error is `collection is unavailable` with `flushing` or `cutting`, the collection refuses changes until the program is restarted. On macOS, this is common after a full drive. Go on with [the next section](#the-drive-had-an-error).
 
 If the program crashed or was stopped while the drive was full, collections can be unavailable at the next start. When there is space, the next use opens them.
 
