@@ -12,8 +12,7 @@ import (
 
 var allErrors = []error{
 	opendivdb.ErrNotFound, opendivdb.ErrChanged, opendivdb.ErrInvalidName, opendivdb.ErrUnreadable, opendivdb.ErrWrongKey,
-	opendivdb.ErrInvalidFilter, opendivdb.ErrReplica, opendivdb.ErrNotReplica, opendivdb.ErrReadOnly, opendivdb.ErrUnavailable,
-	opendivdb.ErrIdentity, opendivdb.ErrSubscriptionClosed, opendivdb.ErrInUse, opendivdb.ErrClosed,
+	opendivdb.ErrInvalidFilter, opendivdb.ErrUnavailable, opendivdb.ErrSubscriptionClosed, opendivdb.ErrInUse, opendivdb.ErrClosed,
 	protocol.ErrTooLarge, protocol.ErrTooManySubscriptions, protocol.ErrWrongPassword, protocol.ErrInvalidMessage,
 	protocol.ErrIncompleteMessage, opendivdb.ErrCollectionDeleted,
 }
@@ -34,7 +33,6 @@ func TestProblemKeepsError(t *testing.T) {
 		opendivdb.ErrInvalidName:         http.StatusBadRequest,
 		opendivdb.ErrUnreadable:          http.StatusInternalServerError,
 		opendivdb.ErrInvalidFilter:       http.StatusBadRequest,
-		opendivdb.ErrReadOnly:            http.StatusForbidden,
 		opendivdb.ErrUnavailable:         http.StatusServiceUnavailable,
 		opendivdb.ErrCollectionDeleted:   http.StatusGone,
 		protocol.ErrTooLarge:             http.StatusRequestEntityTooLarge,

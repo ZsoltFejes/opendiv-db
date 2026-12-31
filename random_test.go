@@ -18,10 +18,12 @@ import (
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
+type documentName struct{ Collection, ID string }
+
 // expectContents compares everything in a database with what it must have: the data of each document by collection and ID.
-func expectContents(t *testing.T, database *opendivdb.Database, want map[opendivdb.DocumentName]string) {
+func expectContents(t *testing.T, database *opendivdb.Database, want map[documentName]string) {
 	t.Helper()
-	got := map[opendivdb.DocumentName]string{}
+	got := map[documentName]string{}
 	states, err := database.Collections()
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +41,7 @@ func expectContents(t *testing.T, database *opendivdb.Database, want map[opendiv
 			if err != nil {
 				t.Fatal(err)
 			}
-			got[opendivdb.DocumentName{Collection: state.Name, ID: document.ID}] = string(document.Data)
+			got[documentName{Collection: state.Name, ID: document.ID}] = string(document.Data)
 			count++
 		}
 		if count != len(documents) {
@@ -59,15 +61,15 @@ func TestRandomOperations(t *testing.T) {
 			random := rand.New(rand.NewPCG(seed, 1))
 			config.Path = t.TempDir()
 			database := open(t, config)
-			want := map[opendivdb.DocumentName]string{}
+			want := map[documentName]string{}
 			for operation := range 50_000 { // in each of the two configurations
-				name := opendivdb.DocumentName{Collection: []string{"Fruits", "Vegetables", "Herbs"}[random.IntN(3)], ID: fmt.Sprint(random.IntN(300))}
+				name := documentName{Collection: []string{"Fruits", "Vegetables", "Herbs"}[random.IntN(3)], ID: fmt.Sprint(random.IntN(300))}
 				collection := database.Collection(name.Collection)
 				current, isThere := want[name]
 				value := fmt.Sprint(operation, strings.Repeat("x", random.IntN(1000)))
 				if random.IntN(2000) == 0 {
 					before := maps.Clone(want)
-					maps.DeleteFunc(before, func(one opendivdb.DocumentName, _ string) bool { return one.Collection != name.Collection })
+					maps.DeleteFunc(before, func(one documentName, _ string) bool { return one.Collection != name.Collection })
 					err := database.DeleteCollection(name.Collection)
 					if err != nil && (len(before) > 0 || !errors.Is(err, opendivdb.ErrNotFound)) {
 						t.Fatalf("operation %d: DeleteCollection returned %v", operation, err)
@@ -78,7 +80,7 @@ func TestRandomOperations(t *testing.T) {
 					if _, err := collection.Write(name.ID, value); !errors.Is(err, opendivdb.ErrCollectionDeleted) {
 						t.Fatalf("operation %d: Write to a deleted collection returned %v", operation, err)
 					}
-					maps.DeleteFunc(want, func(one opendivdb.DocumentName, _ string) bool { return one.Collection == name.Collection })
+					maps.DeleteFunc(want, func(one documentName, _ string) bool { return one.Collection == name.Collection })
 					if random.IntN(2) == 0 {
 						database = openAgain(t, database, config)
 					}

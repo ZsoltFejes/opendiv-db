@@ -9,8 +9,8 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
-// DamageError reports documents that cannot be read: the one called ID, or if that is empty, all whose Place has a Hash from First to Last
-// and that are not returned in another way. Nobody knows then which documents these are, or whether there are any. It is an ErrUnreadable.
+// DamageError reports documents that cannot be read: the one called ID, or if that is empty, all whose ID has a hash from First to Last and
+// that are not returned in another way. Nobody knows then which documents these are, or whether there are any. It is an ErrUnreadable.
 //
 // Writing a document again, or deleting it, repairs it.
 type DamageError struct {
@@ -19,8 +19,6 @@ type DamageError struct {
 
 	// files are the numbers of the damaged files, if more than one document is affected.
 	files []uint64
-	// isInUse says that no other file has taken the place of the last of the damaged files yet.
-	isInUse bool
 	// reason can be nil.
 	reason error
 }
@@ -29,13 +27,8 @@ type DamageError struct {
 func newDamageError(collection string, damage *shelf.DamageError) *DamageError {
 	return &DamageError{
 		Collection: collection, ID: damage.ID, First: damage.First, Last: damage.Last,
-		files: damage.Files, isInUse: damage.IsInUse, reason: damage.Reason,
+		files: damage.Files, reason: damage.Reason,
 	}
-}
-
-// stored returns the error of the storage from which this one was made.
-func (e *DamageError) stored() *shelf.DamageError {
-	return &shelf.DamageError{ID: e.ID, First: e.First, Last: e.Last, Files: e.files, IsInUse: e.isInUse, Reason: e.reason}
 }
 
 func (e *DamageError) Error() string {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 )
 
 type fruit struct {
@@ -58,6 +59,16 @@ func TestWriteAndRead(t *testing.T) {
 				t.Errorf("data after writing again is %s, want 5", got)
 			}
 		})
+	}
+}
+
+func TestTimesFromDiskAreInUTC(t *testing.T) {
+	config := opendivdb.Config{Path: t.TempDir()}
+	database := open(t, config)
+	written := write(t, database.Collection("Fruits"), "apple", 1)
+	got := read(t, openAgain(t, database, config).Collection("Fruits"), "apple").UpdatedAt
+	if got.Location() != time.UTC || !got.Equal(written.UpdatedAt) {
+		t.Errorf("UpdatedAt is %v, want %v", got, written.UpdatedAt)
 	}
 }
 
@@ -205,6 +216,10 @@ func TestSimilarIDs(t *testing.T) {
 		config := opendivdb.Config{Path: t.TempDir()}
 		database := open(t, config)
 		first := write(t, database.Collection("Fruits"), names[0], "first")
+		if err := database.Collection("Fruits").Delete(names[1]); err != nil {
+			t.Fatal(err)
+		}
+		expectDocument(t, database, first)
 		second := write(t, database.Collection("Fruits"), names[1], "second")
 		for range 2 {
 			expectDocument(t, database, first)
@@ -332,6 +347,34 @@ func TestDocumentsReportsUnreadableDocument(t *testing.T) {
 	}
 }
 
+// A document that cannot be read is known again as soon as it is written or deleted, but only the one with exactly this ID.
+func TestUnreadableDocumentIsRepaired(t *testing.T) {
+	for name, config := range configurations {
+		t.Run(name, func(t *testing.T) {
+			config.Path = t.TempDir()
+			database := open(t, config)
+			fruits := database.Collection("Fruits")
+			for _, id := range []string{"Apple", "pear"} {
+				write(t, fruits, id, 1)
+				damaged(config, "Fruits").Document(t, id)
+			}
+			remove := func(id string) {
+				t.Helper()
+				if err := fruits.Delete(id); err != nil {
+					t.Fatalf("Delete(%s): %v", id, err)
+				}
+			}
+			remove("apple")
+			if _, err := fruits.Document("Apple"); !errors.Is(err, opendivdb.ErrUnreadable) {
+				t.Errorf("after Delete(apple), Document(Apple) returned %v, want ErrUnreadable", err)
+			}
+			remove("Apple")
+			expectMissing(t, database, "Fruits", "Apple")
+			expectDocument(t, database, write(t, fruits, "pear", 1))
+		})
+	}
+}
+
 // Nobody knows which documents the damaged file had.
 func TestDamagedFile(t *testing.T) {
 	for name, config := range configurations {
@@ -350,7 +393,7 @@ func TestDamagedFile(t *testing.T) {
 					if !errors.As(err, &damage) || !errors.Is(err, opendivdb.ErrUnreadable) || errors.Is(err, opendivdb.ErrNotFound) {
 						t.Fatalf("Document(%s) returned %v, want a DamageError", id, err)
 					}
-					if place := opendivdb.PlaceOf(id); damage.Collection != "Fruits" || damage.ID != "" || damage.First > place.Hash || damage.Last < place.Hash {
+					if hash := part.Hash(id); damage.Collection != "Fruits" || damage.ID != "" || damage.First > hash || damage.Last < hash {
 						t.Errorf("the damage is %+v, and the document is not in it", damage)
 					}
 				}
@@ -364,9 +407,12 @@ func TestDamagedFile(t *testing.T) {
 			if err := fruits.Delete("never written"); err != nil {
 				t.Errorf("Delete: %v", err)
 			}
-			expectMissing(t, database, "Fruits", "never written")
-			write(t, fruits, "apple", 2)
-			read(t, fruits, "apple")
+			apple := write(t, fruits, "apple", 2)
+			for range 2 {
+				expectMissing(t, database, "Fruits", "never written")
+				expectDocument(t, database, apple)
+				database = openAgain(t, database, config)
+			}
 		})
 	}
 }
@@ -401,6 +447,34 @@ func TestDeletedDocumentDoesNotComeBack(t *testing.T) {
 		workers.Wait()
 		if _, err := fruits.Document("apple"); !errors.Is(err, opendivdb.ErrNotFound) {
 			t.Fatalf("Document after Delete returned %v, want ErrNotFound", err)
+		}
+	}
+}
+
+func TestReplacedDocumentDoesNotComeBack(t *testing.T) {
+	database := open(t, opendivdb.Config{MemoryLimit: 1})
+	fruits := database.Collection("Fruits")
+	for round := range 500 {
+		useMemory(t, database) // So the readers have to find the apple in the file.
+		var workers sync.WaitGroup
+		for range 4 {
+			workers.Go(func() {
+				if _, err := fruits.Document("apple"); err != nil && !errors.Is(err, opendivdb.ErrNotFound) {
+					t.Errorf("Document: %v", err)
+				}
+			})
+		}
+		var written opendivdb.Document
+		workers.Go(func() {
+			var err error
+			if written, err = fruits.Write("apple", round); err != nil {
+				t.Errorf("Write: %v", err)
+			}
+		})
+		workers.Wait()
+		expectDocument(t, database, written)
+		if t.Failed() {
+			t.Fatalf("in round %d", round)
 		}
 	}
 }

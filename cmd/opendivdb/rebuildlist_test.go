@@ -1,10 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
-	"crypto/sha256"
-	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -172,17 +169,6 @@ func TestRebuildListCannotPrint(t *testing.T) {
 	checkError(t, err, "the list of the collections was written", register.FileNames[0], register.FileNames[1], io.ErrClosedPipe.Error())
 }
 
-// newerIdentity is an identity file with a format that this version does not know.
-func newerIdentity(t testing.TB) string {
-	t.Helper()
-	const placeOfChecksum = 8192
-	var body bytes.Buffer
-	if err := gob.NewEncoder(&body).Encode(struct{ Version int }{1000}); err != nil {
-		t.Fatal(err)
-	}
-	return fmt.Sprintf("%s%x%s", make([]byte, placeOfChecksum), sha256.Sum256(body.Bytes()), body.Bytes())
-}
-
 func TestRebuildListRefuses(t *testing.T) {
 	t.Parallel()
 	for name, test := range map[string]struct {
@@ -206,10 +192,6 @@ func TestRebuildListRefuses(t *testing.T) {
 			block:  func(s *system) error { return os.Rename(s.data(), s.data()+" moved") },
 			undo:   func(s *system) error { return os.Rename(s.data()+" moved", s.data()) },
 			wanted: []string{"cannot be used", "finding database folder", "no such file"},
-		},
-		"a newer version wrote the identity file": {
-			prepare: func(s *system) error { writeFile(s.T, newerIdentity(s.T), s.data(), ".opendivdb-identity"); return nil },
-			wanted:  []string{"cannot be used", opendivdb.ErrIdentity.Error(), "newer version"},
 		},
 		"a link leads nowhere": {
 			block: func(s *system) error {
