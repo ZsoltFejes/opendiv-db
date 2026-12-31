@@ -66,7 +66,7 @@ A data file is only looked at after more than 5,000 records or 4 MB were added t
 
 Neither changes the old file. The new files are written and flushed, and then one record in the journal puts them in the place of the old one. Reading goes on during that time, and only writes to this one part wait. At the end, all writes wait for one flush of the journal. The old file is deleted together with the journal, because until then it has the second copy of what is in the journal.
 
-**New journal.** A journal has changes of up to a quarter of the size that the data files had when it started, but at least 4 MB and at most 64 MB. Then a new one starts, and all later changes go there. Closing the collection starts a new one too if there were changes. The data files that were changed since the last list are flushed and read once completely, to check them. So with random changes in a large collection, much more is read than written. The operating system can answer this from its memory, so it finds mistakes of programs and not every mistake of the drive. If only the content of some documents is damaged, and the journal has one of them, a new file takes the place of the damaged one, which is deleted like every replaced file. If more is damaged, a new file with what the journal has takes all later writes. The damaged one stays in the folder then, because it can have something that no other file has. After that, the new journal gets the list of data files, and the old journal is deleted. Writers that are faster than this wait when a journal is a quarter over its limit, so the journals do not grow without limit.
+**New journal.** A journal has changes of up to a quarter of the size that the data files had when it started, but at least 4 MB and at most 64 MB. Then a new one starts, and all later changes go there. Closing the collection starts a new one too if there were changes. The data files that were changed since the last list are flushed and checked: the heads of all records, and the content of those that were written since the last check. So with random changes in a large collection, much more is read than written. The operating system can answer this from its memory, so it finds mistakes of programs and not every mistake of the drive. If only the content of some documents is damaged, and this check finds one that the journal has, a new file takes the place of the damaged one, which is deleted like every replaced file. If more is damaged, a new file with what the journal has takes all later writes. The damaged one stays in the folder then, because it can have something that no other file has. After that, the new journal gets the list of data files, and the old journal is deleted. Writers that are faster than this wait when a journal is a quarter over its limit, so the journals do not grow without limit.
 
 A collection can therefore take up more space than its documents: about twice as much if they change often, up to about 8 MB more for each data file, up to about 150 MB for journals, and the replaced data files until the next journal.
 
@@ -114,7 +114,7 @@ Each file begins with 88 bytes:
 | 76–83 | A value that shows whether the name of the collection is right. Zero if the file is not encrypted |
 | 84–87 | Checksum of bytes 0–83 |
 
-The ID of the collection is random and the same in all its files. So a file that somebody moved here from another collection under the same name is noticed and not read. The collection does not open until that file is gone, and the error names the files of each collection. With another number in its name, it counts as a damaged file of this collection, and a journal is removed then. So never move single files. A copy of a whole folder has the same ID. If the files are encrypted, their key depends on the name of the collection too, so such a copy can be read only under the same name.
+The ID of the collection is random and the same in all its files. So a file that somebody moved here from another collection under the same name is noticed and not read. The collection does not open until that file is gone, and the error names the files of each collection. Without encryption, there is [an exception](durability.md#what-can-be-lost-without-an-error) if the header of the own data file is damaged at the same time. With another number in its name, it counts as a damaged file of this collection, and a journal is removed then. So never move single files. A copy of a whole folder has the same ID. If the files are encrypted, their key depends on the name of the collection too, so such a copy can be read only under the same name.
 
 In a data file, the first record follows at 88. The salt is also in the list of data files, so the file can be read if its header is damaged.
 
@@ -143,7 +143,7 @@ The head is a sequence of fields in ascending order. Each has its number (1 byte
 | 5 | Time of the write: seconds since 1970 (8 bytes, signed) and nanoseconds (4 bytes) |
 | 6 | Checksum of `D` or `J`, the number of the file, the position of the record, the ID of the collection, and the body before encryption |
 
-Field 3 is how a crash is told from damage: if a write is missing although a later record says that it was on the drive, something was damaged.
+Field 3 is how a crash is told from damage: if a write is missing although a later record says that it was on the drive, something was damaged. The last writes have no later record, so [nobody notices](durability.md#what-can-be-lost-without-an-error) if they are damaged in the journal and a power failure took them from the data files.
 
 | Kind | Meaning | Where |
 |---|---|---|
@@ -213,7 +213,7 @@ The library refuses names that it does not know, because they come from a newer 
 
 ### The list of the collections
 
-`.opendivdb-collections-1` and `.opendivdb-collections-2` have the same content. For each change, both are written anew under a name that ends in `.new`, flushed, and renamed one after the other. So one of them is complete at any time. If they differ, the one with the higher number counts.
+`.opendivdb-collections-1` and `.opendivdb-collections-2` have the same content. For each change, both are written anew under a name that ends in `.new`, flushed, and renamed one after the other. So one of them is complete at any time, if the drive and the file system do [what is assumed](durability.md#what-is-assumed). If they differ, the one with the higher number counts.
 
 A new database gets an empty list when it is opened, before it can have a collection. So if there are collections and neither file, the list was lost. Then the database does not open until [the list is written again](../README.md#rebuilding-the-list-of-the-collections) from the folders that are there. The same is true if both files are damaged, also without collections. If neither file is there and a folder cannot be read, it can be a collection, for example on a volume that is away. Then the database does not open and the list cannot be written again until the folder is back or was moved away. The README says [which names are an exception](../README.md#rebuilding-the-list-of-the-collections).
 

@@ -14,6 +14,7 @@ It needs Go 1.27 or newer, and Linux or macOS. [First steps](docs/server.md#firs
 More about how it works:
 
 - [Architecture](docs/architecture.md): the parts, the way of a write, a read and a query, and the reasons for the main decisions
+- [What survives what](docs/durability.md): what is kept after a crash, a power failure or damage, and what can be lost
 - [How data is stored](docs/storage.md): the files, byte by byte
 - [Encryption](docs/encryption.md): how it works, and what it protects from
 
@@ -57,7 +58,7 @@ The rest of this page is about the package. What it says about documents, filter
 
 - Everything can be used from several goroutines at once.
 - Only one `Database` can use a folder at a time. `Open` returns `ErrInUse` for a second one, also in another program.
-- `Close` ends everything that still runs, and brings all changes to the drive. A program that ends without it loses nothing that was confirmed, as long as the computer goes on running, but the next `Open` takes longer.
+- `Close` ends everything that still runs, and brings all changes to the drive. A program that ends without it loses nothing that was confirmed, as long as the computer goes on running, but the next `Open` takes longer and [needs free space](docs/durability.md#after-a-crash).
 - Do not change, copy or delete files while a program uses the database.
 - The program needs permission to list the folder and to create files in it.
 - A document ID can be any text of 1 to 1,024 bytes in UTF-8. IDs that differ in anything, for example in letter case, are different documents.
@@ -66,8 +67,8 @@ The rest of this page is about the package. What it says about documents, filter
 - Only the database creates collections, and it keeps a [list](#rebuilding-the-list-of-the-collections) of them. A folder that is not in the list never becomes a collection by itself, whether it is empty or has the files of a collection. If it is empty, a new collection can be created in it. As long as it has files, creating a collection with its name returns `ErrUnavailable`, so move it away. `database.UnlistedFolders()` returns the folders that `Open` found like that.
 - A collection can be a link to a folder on another volume. Do not give it two names: only one of them can be used.
 - `Documents` reads one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
-- A program that stops during a write leaves the old document intact. A power failure can undo the writes and deletes of about the last second. With `FlushWrites`, a change that was confirmed is on the drive.
-- Damage never gives you a wrong document. The documents that are affected return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. If the error names a single document, saving that again repairs it. If it names a part of a collection, see [Damaged documents](docs/server.md#damaged-documents).
+- A program that stops during a write leaves the old document intact. A power failure or a crash of the operating system can undo the newest writes and deletes, usually those of about the last second. With `FlushWrites`, a change that was confirmed is on the drive. [What survives what](docs/durability.md) has the details and the limits.
+- Damaged documents return `ErrUnreadable`, and so does every query of their collection. The others can still be read one by one. After a power failure, damage can also make the whole collection `ErrUnavailable`, and in [rare cases](docs/durability.md#what-can-be-lost-without-an-error), changes are lost without an error. If the error names a single document, saving that again repairs it. If it names a part of a collection, see [Damaged documents](docs/server.md#damaged-documents).
 - Errors can be checked with `errors.Is`:
 
 | Error | Meaning |
@@ -76,7 +77,7 @@ The rest of this page is about the package. What it says about documents, filter
 | `ErrInvalidName`, `ErrInvalidFilter` | The name or the ID is not allowed. The query does not fit the documents |
 | `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
 | `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. Bring it back, for example by connecting its volume. If it is lost, delete the collection. It is also an `ErrUnavailable` |
-| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read or was not created by the database. After an error of the drive, it can still be read, but takes changes only after the database was opened again. If `Open` returns it, the list of the collections can be damaged or missing, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
+| `ErrUnavailable` | The collection cannot be used at the moment, for example because its folder cannot be read or was not created by the database. If the drive could not flush a change, the collection can still be read, but takes changes only after the database was opened again, and [the change can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, the list of the collections can be damaged or missing, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
 | `ErrListReadable` | There is nothing to rebuild, see [Rebuilding the list of the collections](#rebuilding-the-list-of-the-collections) |
 | `ErrUnreadable`, `ErrWrongKey` | Something is damaged. The key is not that of the database |
 | `ErrInUse`, `ErrClosed`, `ErrSubscriptionClosed` | Another `Database` uses the folder. `Close` was called. The subscription is over |
