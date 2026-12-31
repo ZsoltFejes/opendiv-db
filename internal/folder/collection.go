@@ -75,7 +75,7 @@ func (c *collection) setDeleted() bool {
 	if entry.State != register.Deleted && entry.State != register.Removing {
 		return false
 	}
-	deleted := c.folder.newDeletion(entry)
+	deleted := newDeletion(entry)
 	c.latest.Store(&attempt{err: deletedErrorOf(c.name, deleted), deletion: deleted})
 	return true
 }
@@ -145,15 +145,6 @@ func (c *collection) tryAgain() *attempt {
 	return c.open(unfinished)
 }
 
-// tryNow tries to open the collection again, also if the last attempt was just now.
-func (c *collection) tryNow() {
-	c.opening.Lock()
-	defer c.opening.Unlock()
-	if latest := c.latest.Load(); latest.shelf == nil && latest.deletion == nil && !c.folder.isClosed.Load() {
-		c.open(unfinished)
-	}
-}
-
 // try opens the collection if its folder has at least this content.
 func (c *collection) try(least content) {
 	c.opening.Lock()
@@ -208,12 +199,8 @@ func (c *collection) open(least content) *attempt {
 		result.err = unavailableError(c.name, err)
 	}
 	result.endedAt = time.Now()
-	isUsable := result.shelf != nil && c.folder.isOpened()
-	if arrived := c.folder.arrived; arrived != nil && isUsable && result.found > nothing {
-		arrived(c.name)
-	}
 	c.latest.Store(result)
-	if isUsable {
+	if result.shelf != nil && c.folder.isOpened() {
 		c.folder.notifyChange(c.name)
 	}
 	return result
@@ -280,7 +267,7 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	if found < withoutJournal {
 		// The files are about to be created. If the program ends before the collection can be used, the list says whose they are, and that nobody
 		// wrote to them.
-		begun := f.liveEntry(c.name, record.CollectionID{})
+		begun := liveEntry(record.CollectionID{})
 		begun.IsNew = true
 		if err := f.setEntry(c.name, begun); err != nil {
 			return nil, err
@@ -301,7 +288,7 @@ func (c *collection) openShelf(least content, result *attempt) (*shelf.Shelf, er
 	if !f.isOpened() {
 		return opened, nil
 	}
-	listed, current := f.list.Entry(c.name), f.liveEntry(c.name, opened.ID())
+	listed, current := f.list.Entry(c.name), liveEntry(opened.ID())
 	if listed == current {
 		return opened, nil
 	}

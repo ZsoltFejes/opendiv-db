@@ -13,7 +13,6 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/datafile"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk/simulated"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/journal"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
@@ -23,7 +22,7 @@ type damages struct {
 	replacements
 	noEffect, partly, everything, unreadable, documents, powerFailures, silent atomic.Uint64
 	interruptedBefore, interruptedAfter, compared, returned, again, failing    atomic.Uint64
-	unnoticed, settled, unsettled                                              atomic.Uint64
+	unnoticed                                                                  atomic.Uint64
 }
 
 // hit is what damaged one place on the drive.
@@ -299,15 +298,12 @@ func TestDamage(t *testing.T) {
 		"in %d rounds the power failed at the same time, and then a confirmed write was missing without an error %d times; "+
 		"recovery was interrupted before the damage in %d rounds and after it in %d, of which %d could be compared with one that was not; "+
 		"a file came back %d times, and there was a second damage %d times; the drive failed or was full while a program used a "+
-		"damaged file %d times; %d programs went on without looking for damage; %d damages were settled, and %d were not; %v",
+		"damaged file %d times; %d programs went on without looking for damage; %v",
 		rounds, count.noEffect.Load(), count.partly.Load(), count.unreadable.Load(), count.documents.Load(), count.everything.Load(),
 		count.powerFailures.Load(), count.silent.Load(), count.interruptedBefore.Load(), count.interruptedAfter.Load(), count.compared.Load(),
 		count.returned.Load(), count.again.Load(), count.failing.Load(), count.unnoticed.Load(),
-		count.settled.Load(), count.unsettled.Load(), &count.replacements)
+		&count.replacements)
 	count.expectSome(t, rounds)
-	if rounds >= 500 && count.settled.Load() == 0 {
-		t.Errorf("in %d rounds, no damage was settled", rounds)
-	}
 }
 
 func damageRound(seed uint64, count *damages) error {
@@ -361,7 +357,7 @@ func damageRound(seed uint64, count *damages) error {
 		// Drives replace a bad sector when it is written.
 		w.disk.FailReads(damage.path, 0, 0)
 		known.damaged = []string{damage.path}
-		if err = w.goOn(count, known, 1+w.random.IntN(3)); err == nil {
+		if err = w.goOn(known, 1+w.random.IntN(3)); err == nil {
 			err = w.damageAgain(seed, count, known, damage)
 		}
 	}
@@ -504,7 +500,7 @@ func (w *world) damageAgain(seed uint64, count *damages, o *opened, first hit) e
 	if err == nil && known != nil {
 		w.disk.FailReads(second.path, 0, 0)
 		known.damaged = append(slices.Clone(o.damaged), second.path)
-		err = w.goOn(count, known, 1)
+		err = w.goOn(known, 1)
 	}
 	if err != nil {
 		return fmt.Errorf("the file is back: %t, and then %s in %s, %+v: %w", isBack, second.what, second.path, last, err)
@@ -699,18 +695,13 @@ func (w *world) reopen(o *opened) (err error) {
 }
 
 // goOn uses the collection with new journals and crashes. What was known must stay known.
-func (w *world) goOn(count *damages, o *opened, times int) error {
+func (w *world) goOn(o *opened, times int) error {
 	for range times {
 		if w.random.IntN(3) == 0 {
 			w.disk.StopAfter(w.random.IntN(200))
 		}
 		if err := w.use(o.shelf, w.random.IntN(40)); err != nil {
 			return fmt.Errorf("later: %w", err)
-		}
-		if w.random.IntN(2) == 0 {
-			if err := w.repair(count, o); err != nil {
-				return fmt.Errorf("repairing: %w", err)
-			}
 		}
 		w.history.observe(o.shelf)
 		isPowerFailure := w.random.IntN(2) == 0
@@ -749,68 +740,6 @@ func (w *world) goOn(count *damages, o *opened, times int) error {
 		}
 		w.history.goOnFrom(index)
 		o.known = later
-	}
-	return nil
-}
-
-// repair does what a live backup does: it stores everything again that the user knows and that cannot be read, and settles the damage. From then
-// on, every document must be readable. The program can be stopped at any time meanwhile, and the user can go on.
-func (w *world) repair(count *damages, o *opened) error {
-	var damagedParts []*shelf.DamageError
-	readable := map[string]bool{}
-	for document, err := range o.shelf.After(0, "") {
-		var damage *shelf.DamageError
-		switch {
-		case err == nil:
-			readable[document.ID] = true
-		case !errors.As(err, &damage):
-			if errors.Is(err, simulated.ErrStopped) {
-				return nil
-			}
-			return err
-		case damage.ID == "":
-			damagedParts = append(damagedParts, damage)
-		}
-	}
-	for number := range documentCount {
-		id := documentID(number)
-		if readable[id] {
-			continue
-		}
-		data, exists := w.history.last()[id]
-		var err error
-		if exists {
-			err = o.shelf.Store(shelf.Document{ID: id, Data: []byte(data)})
-		} else if err = o.shelf.Delete(id); errors.Is(err, shelf.ErrNotFound) {
-			err = nil
-		}
-		if isExpected(err) {
-			return nil // The next comparison would try again.
-		}
-		if err != nil {
-			return err
-		}
-		if w.random.IntN(8) == 0 {
-			if err := w.use(o.shelf, 1+w.random.IntN(3)); err != nil {
-				return err
-			}
-		}
-	}
-	for _, damage := range damagedParts {
-		switch err := o.shelf.Settle(damage); {
-		case isExpected(err) || errors.Is(err, shelf.ErrUnreadable):
-			count.unsettled.Add(1)
-		case err != nil:
-			return err
-		default:
-			count.settled.Add(1)
-			w.history.observe(o.shelf)
-			for number := range documentCount {
-				if id := documentID(number); damage.First <= part.Hash(id) && part.Hash(id) <= damage.Last {
-					delete(o.known.unreadable, id)
-				}
-			}
-		}
 	}
 	return nil
 }

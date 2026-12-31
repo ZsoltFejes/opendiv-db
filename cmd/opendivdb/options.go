@@ -21,19 +21,6 @@ type serveOptions struct {
 	server   hidden[server.Config]
 	// selfSignedFile is the certificate that clients have to trust. It is empty if there is an own one.
 	selfSignedFile string
-	// backupAddress is where the program waits for backups. It is empty if there are none.
-	backupAddress string
-	backupKey     hidden[string]
-	// warnings are for the log. They contain no secrets.
-	warnings []string
-}
-
-// backupOptions is what the command backup needs.
-type backupOptions struct {
-	database hidden[opendivdb.Config]
-	// mainAddress is where the main copy waits for backups.
-	mainAddress string
-	key         hidden[string]
 	// warnings are for the log. They contain no secrets.
 	warnings []string
 }
@@ -64,13 +51,6 @@ func (s settings) serveOptions(environment func(string) (string, bool)) (serveOp
 		return serveOptions{}, err
 	}
 	warnings := append(s.databaseWarnings(), passwordSource.fileWarnings(s.passwordFile)...)
-	backupKey := ""
-	if s.backup.listen != "" {
-		warnings = append(warnings, backupKeySource.fileWarnings(s.backup.keyFile)...)
-		if backupKey, err = s.backupKey(environment); err != nil {
-			return serveOptions{}, err
-		}
-	}
 	certificate, selfSignedFile, err := s.serverCertificate()
 	if err != nil {
 		return serveOptions{}, err
@@ -86,48 +66,8 @@ func (s settings) serveOptions(environment func(string) (string, bool)) (serveOp
 			MaxSubscriptions: s.maxSubscriptions,
 		}),
 		selfSignedFile: selfSignedFile,
-		backupAddress:  s.backup.listen,
-		backupKey:      hide(backupKey),
 		warnings:       append(warnings, s.certificateWarnings(certificate)...),
 	}, nil
-}
-
-// forBackup returns the options for backup. environment looks up a variable like os.LookupEnv.
-func (s settings) forBackup(environment func(string) (string, bool)) (backupOptions, error) {
-	options, err := s.backupOptions(environment)
-	if err != nil {
-		return backupOptions{}, s.problem(err)
-	}
-	return options, nil
-}
-
-func (s settings) backupOptions(environment func(string) (string, bool)) (backupOptions, error) {
-	database, err := s.databaseConfig(environment)
-	if err != nil {
-		return backupOptions{}, err
-	}
-	if s.backup.main == "" {
-		return backupOptions{}, fmt.Errorf(`%s is missing. It is the address of the main copy, for example "db.example:7400"`, below("backup.main"))
-	}
-	key, err := s.backupKey(environment)
-	if err != nil {
-		return backupOptions{}, err
-	}
-	return backupOptions{
-		database:    hide(database),
-		mainAddress: s.backup.main,
-		key:         hide(key),
-		warnings:    append(s.databaseWarnings(), backupKeySource.fileWarnings(s.backup.keyFile)...),
-	}, nil
-}
-
-// forPromote returns the folder of the database, which is all that promote needs.
-func (s settings) forPromote() (string, error) {
-	path, err := s.databasePath()
-	if err != nil {
-		return "", s.problem(err)
-	}
-	return path, nil
 }
 
 // forRebuildList returns the database, which is all that rebuild-list needs. environment looks up a variable like os.LookupEnv.
@@ -196,25 +136,8 @@ func (s settings) password(environment func(string) (string, bool)) (string, err
 	return password, err
 }
 
-func (s settings) backupKey(environment func(string) (string, bool)) (string, error) {
-	key, err := backupKeySource.read(s.backup.keyFile, environment)
-	switch {
-	case err != nil:
-		return "", err
-	case key == "":
-		return "", backupKeySource.missing()
-	case len(key) < shortestBackupKey:
-		return "", fmt.Errorf("the key of the backup from %s has %d characters and needs at least %d, because somebody could guess a shorter one",
-			backupKeySource.origin(), len(key), shortestBackupKey)
-	}
-	return key, nil
-}
-
-// These are what the packages opendivdb and replication ask for. The checks here can say where the key comes from.
-const (
-	shortestEncryptionKey = 26
-	shortestBackupKey     = 26
-)
+// shortestEncryptionKey is what the package opendivdb asks for. The check here can say where the key comes from.
+const shortestEncryptionKey = 26
 
 func (s settings) databaseWarnings() []string {
 	return append(encryptionKeySource.fileWarnings(s.database.encryptionKeyFile), saltSource.fileWarnings(s.database.saltFile)...)

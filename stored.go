@@ -4,7 +4,6 @@ import (
 	"errors"
 	"iter"
 
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
@@ -56,27 +55,11 @@ func (r *repository) check(collection string) error {
 	return explain(collection, r.use(collection, r.folder.Collection, (*shelf.Shelf).CheckFolder))
 }
 
-// Place is where All returns a document: in the order of Hash, and of ID if two documents have the same Hash.
-type Place struct {
-	Hash uint64
-	ID   string
-}
-
-// PlaceOf returns the place of a document. It does not have to exist.
-func PlaceOf(id string) Place {
-	return Place{Hash: part.Hash(id), ID: id}
-}
-
-// All goes through the documents in the order of their places. Unlike Documents, it holds only one of them in memory and goes on after
+// All goes through the documents in the order of the hashes of their IDs. Unlike Documents, it holds only one of them in memory and goes on after
 // documents that cannot be read. These come as a DamageError, with a Document that has only Collection. Any other error is the last thing
 // that comes, for example ErrCollectionDeleted if the collection is deleted meanwhile. Documents that change meanwhile can come in their earlier
 // or later state. A collection that does not exist has none.
 func (c *Collection) All() iter.Seq2[Document, error] {
-	return c.AllAfter(Place{})
-}
-
-// AllAfter does the same as All for the documents behind a place.
-func (c *Collection) AllAfter(place Place) iter.Seq2[Document, error] {
 	return func(yield func(Document, error) bool) {
 		opened, err := c.repository.find(c.name)
 		if errors.Is(err, ErrNotFound) {
@@ -87,7 +70,7 @@ func (c *Collection) AllAfter(place Place) iter.Seq2[Document, error] {
 			return
 		}
 		// The caller can take long for each document, so Close does not wait for it. The shelf returns an error after that.
-		for stored, err := range opened.After(place.Hash, place.ID) {
+		for stored, err := range opened.After(0, "") {
 			document := Document{Collection: c.name}
 			if err == nil {
 				document = documentFrom(c.name, stored)

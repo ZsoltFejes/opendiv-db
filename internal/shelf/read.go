@@ -21,8 +21,6 @@ type DamageError struct {
 	First, Last uint64
 	// Files are the numbers of the damaged files, if it is known that the damage is in more than one document.
 	Files []uint64
-	// IsInUse says that no other file has taken the place of the last one of Files yet, so new versions of the documents can still go there.
-	IsInUse bool
 	// Reason can be nil.
 	Reason error
 }
@@ -61,7 +59,7 @@ func (s *Shelf) explain(from *member, id string, err error) error {
 		return &DamageError{ID: id, Reason: err}
 	case errors.Is(err, record.ErrDamaged):
 		damage = from.rangeDamage(err)
-		damage.Files, damage.IsInUse = append(slices.Clone(damage.Files), from.file.Header().Number), true
+		damage.Files = append(slices.Clone(damage.Files), from.file.Header().Number)
 		return damage
 	}
 	return err

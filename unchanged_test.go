@@ -1,7 +1,6 @@
 package opendivdb_test
 
 import (
-	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -111,28 +110,19 @@ func TestWriteIfUnchangedAfterChange(t *testing.T) {
 		time.Sleep(time.Second)
 		subscription := subscribe(t, fruits)
 		expectResult(t, subscription, "apple")
-		changes := database.WatchChanges()
-		defer changes.Stop()
 
 		expectRefused(t, folder, fruits, "apple", first, opendivdb.ErrChanged)
 		expectRefused(t, folder, fruits, "apple", opendivdb.Document{}, opendivdb.ErrChanged)
 		expectDocument(t, database, second)
 		expectNoResult(t, subscription)
-		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-		defer cancel()
-		if names, err := changes.Next(ctx); !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Next returned %v, %v, want no change", names, err)
-		}
 
 		// The same data was written again, so only the time tells these two apart.
 		third := write(t, fruits, "apple", 2)
-		expectNames(t, changes, "Fruits/apple")
 		expectResult(t, subscription, "apple")
 		expectRefused(t, folder, fruits, "apple", second, opendivdb.ErrChanged)
 		expectNoResult(t, subscription)
 
 		writeIfUnchanged(t, fruits, "apple", third, 3)
-		expectNames(t, changes, "Fruits/apple")
 		if documents := expectResult(t, subscription, "apple"); string(documents[0].Data) != "3" {
 			t.Errorf("the subscription returned %s, want 3", documents[0].Data)
 		}
@@ -227,16 +217,6 @@ func TestWriteIfUnchangedCounts(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestWriteIfUnchangedInReplica(t *testing.T) {
-	folder := t.TempDir()
-	replica := openReplica(t, opendivdb.Config{Path: folder})
-	apple := newDocument("Fruits", "apple", `1`)
-	store(t, replica, apple)
-	fruits := replica.Database().Collection("Fruits")
-	expectRefused(t, folder, fruits, "apple", apple, opendivdb.ErrReadOnly)
-	expectRefused(t, folder, fruits, "pear", opendivdb.Document{}, opendivdb.ErrReadOnly)
 }
 
 // Time stands still in the bubble, so these documents differ in nothing but their names.

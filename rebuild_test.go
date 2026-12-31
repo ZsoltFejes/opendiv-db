@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,55 +30,55 @@ func removeList(t testing.TB, config opendivdb.Config) {
 	}
 }
 
+// expectOnlyChanged expects that nothing but these files is different in the folder of a database. The time of the folder itself does not count,
+// because whoever locks it creates a file there for a moment.
+func expectOnlyChanged(t testing.TB, folder string, before map[string]string, names ...string) {
+	t.Helper()
+	after := contents(t, folder)
+	for _, name := range append([]string{"."}, names...) {
+		path := filepath.Join(folder, name)
+		delete(before, path)
+		delete(after, path)
+	}
+	if !maps.Equal(before, after) {
+		t.Errorf("more than %q was changed in the folder", names)
+	}
+}
+
 func TestRebuildList(t *testing.T) {
 	names := []string{"Fruits", "Orders", "Vegetables"}
 	for kind, config := range configurations {
-		for _, isReplica := range []bool{false, true} {
-			for _, isGone := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s, replica %t, gone %t", kind, isReplica, isGone), func(t *testing.T) {
-					config.Path = t.TempDir()
-					if isReplica {
-						replica := openReplica(t, config)
-						for _, name := range names {
-							store(t, replica, newDocument(name, "apple", "1"))
-						}
-						closeNow(t, replica)
-					} else {
-						database := open(t, config)
-						for _, name := range names {
-							write(t, database.Collection(name), "apple", 1)
-						}
-						closeNow(t, database)
-					}
-					damageList(t, config)
-					if isGone {
-						removeList(t, config)
-					}
-					before := contents(t, config.Path)
-					rebuilt, err := opendivdb.RebuildList(config)
-					if err != nil || !slices.Equal(rebuilt.Collections, names) || len(rebuilt.LeftOut) > 0 {
-						t.Fatalf("RebuildList returned %+v, %v, want only %q", rebuilt, err, names)
-					}
-					expectOnlyChanged(t, config.Path, before, register.FileNames[:]...)
+		for _, isGone := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, gone %t", kind, isGone), func(t *testing.T) {
+				config.Path = t.TempDir()
+				database := open(t, config)
+				for _, name := range names {
+					write(t, database.Collection(name), "apple", 1)
+				}
+				closeNow(t, database)
+				damageList(t, config)
+				if isGone {
+					removeList(t, config)
+				}
+				before := contents(t, config.Path)
+				rebuilt, err := opendivdb.RebuildList(config)
+				if err != nil || !slices.Equal(rebuilt.Collections, names) || len(rebuilt.LeftOut) > 0 {
+					t.Fatalf("RebuildList returned %+v, %v, want only %q", rebuilt, err, names)
+				}
+				expectOnlyChanged(t, config.Path, before, register.FileNames[:]...)
 
-					var database *opendivdb.Database
-					if isReplica {
-						database = openReplica(t, config).Database()
-					} else {
-						database = open(t, config)
+				database = open(t, config)
+				states, err := database.Collections()
+				if err != nil || len(states) != len(names) {
+					t.Errorf("Collections returned %v, %v, want %q", states, err, names)
+				}
+				for _, state := range states {
+					if state.Err != nil {
+						t.Errorf("%s cannot be used: %v", state.Name, state.Err)
 					}
-					states, err := database.Collections()
-					if err != nil || len(states) != len(names) {
-						t.Errorf("Collections returned %v, %v, want %q", states, err, names)
-					}
-					for _, state := range states {
-						if state.Err != nil {
-							t.Errorf("%s cannot be used: %v", state.Name, state.Err)
-						}
-						read(t, database.Collection(state.Name), "apple")
-					}
-				})
-			}
+					read(t, database.Collection(state.Name), "apple")
+				}
+			})
 		}
 	}
 }

@@ -58,6 +58,17 @@ func expectDeletions(t testing.TB, f *folder.Folder, wanted ...string) {
 	}
 }
 
+func deletionOf(t testing.TB, f *folder.Folder, name string) folder.Deletion {
+	t.Helper()
+	for _, deleted := range f.Deletions() {
+		if deleted.Name == name {
+			return deleted
+		}
+	}
+	t.Fatalf("%s is not deleted", name)
+	return folder.Deletion{}
+}
+
 // plainFor returns settings without encryption for one collection, and with it for all others.
 func plainFor(name string, keys record.Keys) func(string) shelf.Settings {
 	return func(collection string) shelf.Settings {
@@ -75,36 +86,38 @@ func reopen(t testing.TB, d disk.Disk, before *folder.Folder, path string) *fold
 }
 
 func TestDeleteAndRestore(t *testing.T) {
-	d := newDisk(1)
-	f := open(t, d, "db", plain)
-	used := create(t, f, "Fruits")
-	create(t, f, "Orders")
-	for round := range 3 {
-		check(t, f.Delete("Fruits"))
-		check(t, f.Delete("Fruits"))
-		if _, err := used.Write("pear", []byte("1")); !errors.Is(err, shelf.ErrClosed) {
-			t.Errorf("a write after the deletion returned %v, want ErrClosed", err)
-		}
-		for range 2 {
-			expectDeleted(t, f, "Fruits")
-			expectDeletions(t, f, "Fruits")
-			expectStates(t, f, "Orders")
-			expectCollection(t, f, "Orders")
-			f.LookAgain()
-			f.LookNow()
-			if round > 0 {
-				f = reopen(t, d, f, "db")
+	synctest.Test(t, func(t *testing.T) {
+		d := newDisk(1)
+		f := open(t, d, "db", plain)
+		used := create(t, f, "Fruits")
+		create(t, f, "Orders")
+		for round := range 3 {
+			check(t, f.Delete("Fruits"))
+			check(t, f.Delete("Fruits"))
+			if _, err := used.Write("pear", []byte("1")); !errors.Is(err, shelf.ErrClosed) {
+				t.Errorf("a write after the deletion returned %v, want ErrClosed", err)
 			}
+			for range 2 {
+				expectDeleted(t, f, "Fruits")
+				expectDeletions(t, f, "Fruits")
+				expectStates(t, f, "Orders")
+				expectCollection(t, f, "Orders")
+				time.Sleep(time.Second)
+				f.LookAgain()
+				if round > 0 {
+					f = reopen(t, d, f, "db")
+				}
+			}
+			check(t, f.Restore("Fruits"))
+			check(t, f.Restore("Fruits"))
+			expectCollection(t, f, "Fruits")
+			expectDeletions(t, f)
+			expectStates(t, f, "Fruits", "Orders")
+			f = reopen(t, d, f, "db")
+			expectCollection(t, f, "Fruits")
+			used, _ = f.Collection("Fruits")
 		}
-		check(t, f.Restore("Fruits"))
-		check(t, f.Restore("Fruits"))
-		expectCollection(t, f, "Fruits")
-		expectDeletions(t, f)
-		expectStates(t, f, "Fruits", "Orders")
-		f = reopen(t, d, f, "db")
-		expectCollection(t, f, "Fruits")
-		used, _ = f.Collection("Fruits")
-	}
+	})
 }
 
 func TestDeleteWhatIsNotThere(t *testing.T) {
@@ -145,6 +158,9 @@ func TestDeleteUnusable(t *testing.T) {
 	expectStates(t, f, "!Fruits", "Orders")
 	check(t, f.Delete("Fruits"))
 	expectDeleted(t, f, "Fruits")
+	if deleted := deletionOf(t, f, "Fruits"); deleted.IsAbsent || deleted.IsCounted {
+		t.Errorf("the deletion is %+v, but there are files, and nobody can count the documents", deleted)
+	}
 	check(t, f.Restore("Fruits"))
 	expectStates(t, f, "!Fruits", "Orders")
 	expectError(t, f, "Fruits", shelf.ErrUnavailable)
@@ -573,6 +589,52 @@ func TestListOfReplacedDatabaseStays(t *testing.T) {
 	}
 }
 
+func TestDeletionHasNumberOfDocuments(t *testing.T) {
+	path := t.TempDir()
+	f := open(t, disk.System{}, path, plain)
+	for _, id := range []string{"pear", "plum"} {
+		_, err := create(t, f, "Fruits").Write(id, []byte("1"))
+		check(t, err)
+	}
+	create(t, f, "Moved")
+	create(t, f, "Away")
+	create(t, f, "Damaged")
+	f = reopen(t, disk.System{}, f, path)
+	check(t, os.RemoveAll(filepath.Join(path, "Moved")))
+	check(t, f.Delete("Moved"))
+	check(t, f.Close())
+	check(t, os.RemoveAll(filepath.Join(path, "Away")))
+	files, err := filepath.Glob(filepath.Join(path, "Damaged", "*.data"))
+	check(t, err)
+	content, err := os.ReadFile(files[0])
+	check(t, err)
+	for index := 100; index < len(content); index++ { // Behind the header, so that the collection can be opened.
+		content[index] ^= 0x55
+	}
+	check(t, os.WriteFile(files[0], content, 0o644))
+	f = open(t, disk.System{}, path, plain)
+	if opened, err := f.Collection("Damaged"); err == nil {
+		_, _ = opened.Read("apple")
+		if _, err := opened.Count(func() error { return nil }); err == nil {
+			t.Fatal("the damage was not noticed")
+		}
+	}
+	for _, name := range []string{"Fruits", "Away", "Damaged"} {
+		check(t, f.Delete(name))
+	}
+	for range 2 {
+		for name, want := range map[string]folder.Deletion{
+			"Fruits": {Documents: 3, IsCounted: true}, "Moved": {IsAbsent: true}, "Away": {IsAbsent: true}, "Damaged": {},
+		} {
+			got := deletionOf(t, f, name)
+			if got.Documents != want.Documents || got.IsCounted != want.IsCounted || got.IsAbsent != want.IsAbsent {
+				t.Errorf("the deletion of %s is %+v, want %+v", name, got, want)
+			}
+		}
+		f = reopen(t, disk.System{}, f, path)
+	}
+}
+
 func TestPassedTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := newDisk(1)
@@ -622,32 +684,6 @@ func TestPassedTime(t *testing.T) {
 	})
 }
 
-// A backup has the list, but its own clock decides nothing.
-func TestReplicaCountsNoTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		d := newDisk(1)
-		f := open(t, d, "db", plain)
-		create(t, f, "Fruits")
-		check(t, f.Delete("Fruits"))
-		time.Sleep(time.Hour)
-		check(t, f.Close())
-		f = lock(t, d, "db")
-		f.SetReplica()
-		check(t, f.OpenCollections(plain))
-		time.Sleep(time.Hour)
-		check(t, f.NoteTime())
-		if passed := f.Deletions()[0].Passed; passed != time.Hour {
-			t.Errorf("%v has passed, want 1h", passed)
-		}
-		check(t, f.Close())
-		f = open(t, d, "db", plain)
-		if passed := f.Deletions()[0].Passed; passed != time.Hour {
-			t.Errorf("after opening it as the main copy, %v has passed, want 1h", passed)
-		}
-		check(t, f.Close())
-	})
-}
-
 func TestUnreadableList(t *testing.T) {
 	path := t.TempDir()
 	f := open(t, disk.System{}, path, plain)
@@ -674,11 +710,8 @@ func TestNewerList(t *testing.T) {
 	check(t, register.Create(disk.System{}, path, map[string]register.Entry{"Fruits": {State: "a state of a newer version"}}))
 	f := lock(t, disk.System{}, path)
 	before := everythingIn(t, path)
-	_, listedErr := f.Listed()
-	for _, err := range []error{listedErr, f.OpenCollections(plain)} {
-		if !errors.Is(err, register.ErrNewerVersion) || errors.Is(err, shelf.ErrUnavailable) {
-			t.Errorf("the error is %v, want ErrNewerVersion and not ErrUnavailable", err)
-		}
+	if err := f.OpenCollections(plain); !errors.Is(err, register.ErrNewerVersion) || errors.Is(err, shelf.ErrUnavailable) {
+		t.Errorf("OpenCollections returned %v, want ErrNewerVersion and not ErrUnavailable", err)
 	}
 	check(t, f.Close())
 	expectUnchanged(t, path, before)
@@ -689,7 +722,6 @@ func TestChangesAreAnnounced(t *testing.T) {
 	d := newDisk(1)
 	f := lock(t, d, "db")
 	var told []string
-	f.NotifyArrivals(func(name string) { told = append(told, "arrived "+name) })
 	f.NotifyChanges(func(name string) {
 		_, err := f.Collection(name)
 		switch {
@@ -716,7 +748,7 @@ func TestChangesAreAnnounced(t *testing.T) {
 	check(t, f.Delete("Fruits"))
 	expectTold("after another one")
 	check(t, f.Restore("Fruits"))
-	expectTold("after the restoration", "arrived Fruits", "usable Fruits")
+	expectTold("after the restoration", "usable Fruits")
 	check(t, f.Restore("Fruits"))
 	expectTold("after another one")
 	check(t, f.Delete("Fruits"))
@@ -750,6 +782,13 @@ func TestDeleteOnFullDrive(t *testing.T) {
 	d.SetSpace(-1)
 	f = reopen(t, d, f, "db")
 	expectDeletions(t, f, "Fruits")
+	d.SetSpace(0)
+	if err := f.Restore("Fruits"); !errors.Is(err, syscall.ENOSPC) {
+		t.Errorf("Restore returned %v, want ENOSPC", err)
+	}
+	expectDeleted(t, f, "Fruits")
+	expectDeletions(t, f, "Fruits")
+	d.SetSpace(-1)
 	check(t, f.Restore("Fruits"))
 	expectCollection(t, f, "Fruits")
 }

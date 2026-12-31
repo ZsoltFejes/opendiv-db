@@ -83,8 +83,8 @@ func (s *setup) start(t testing.TB) {
 	s.serve(t, s.database)
 }
 
-// closeAtEnd closes a database or a replica at the end of a test, after everything that is started later has ended.
-func closeAtEnd(t testing.TB, database io.Closer) {
+// closeAtEnd closes a database at the end of a test, after everything that is started later has ended.
+func closeAtEnd(t testing.TB, database *opendivdb.Database) {
 	t.Helper()
 	t.Cleanup(func() {
 		if err := database.Close(); err != nil {

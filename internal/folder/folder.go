@@ -41,14 +41,12 @@ type Folder struct {
 	path     string
 	lock     disk.Lock
 	isClosed atomic.Bool
-	// arrived and changed can be nil, see NotifyArrivals and NotifyChanges.
-	arrived, changed func(collection string)
+	// changed can be nil, see NotifyChanges.
+	changed func(collection string)
 	// unsettled can be nil, see NotifyUnsettled.
 	unsettled func()
 	// deletionChanged can be nil, see NotifyDeletions.
 	deletionChanged func(collection string, state register.State, reason error)
-	// isReplica is explained at SetReplica.
-	isReplica bool
 	// list is set by OpenCollections before there is any collection.
 	list *register.Register
 
@@ -119,41 +117,6 @@ func createFolders(d disk.Disk, path string) error {
 		return fmt.Errorf("flushing the folder above: %w", err)
 	}
 	return nil
-}
-
-// ForgetCollections removes the list of the collections, so that the folder is like one that never had any. It must be called before
-// OpenCollections.
-func (f *Folder) ForgetCollections() error {
-	return register.Remove(placeDisk{Disk: f.disk, checkPlace: f.CheckPlace}, f.path)
-}
-
-// Absent returns the collections in use that are ErrMissing if OpenCollections is called now, in alphabetical order. It can be called before
-// OpenCollections, and changes nothing. A folder that cannot be read is not absent, because nobody knows what is in it. Its errors are also those
-// of Listed.
-func (f *Folder) Absent() ([]string, error) {
-	listed, err := f.Listed()
-	if err != nil {
-		return nil, err
-	}
-	entries, err := f.disk.Entries(f.path)
-	if err != nil {
-		return nil, fmt.Errorf("listing collections: %w", err)
-	}
-	var absent []string
-	for _, name := range slices.Sorted(maps.Keys(listed)) {
-		if !listed[name].IsExpected() || CheckCollection(name) != nil {
-			continue
-		}
-		// On some disks, the path of a folder that is gone leads to one with a similar name.
-		if !hasName(entries, name) || isAbsent(inspect(f.disk, filepath.Join(f.path, name))) {
-			absent = append(absent, name)
-		}
-	}
-	// What is in another folder says nothing about these collections.
-	if err := f.CheckPlace(); err != nil {
-		return nil, err
-	}
-	return absent, nil
 }
 
 // OpenCollections opens all collections, several at the same time, and must be called once, before the other methods except Close. It calls
@@ -256,15 +219,14 @@ func (f *Folder) removeLeftovers(collections []*collection) {
 }
 
 // listCollections adds all collections to the list that are there and that nobody deleted. Somebody can have copied their folders into the
-// database, or the program ended while it created them. In a replica, those that cannot be opened are left out, because nobody knows whether
-// they are copies, and with their IDs in the list, their files could be removed later. The same is true everywhere for those whose creation was
-// interrupted, because nothing is lost if they go missing. It is called with creating held.
+// database, or the program ended while it created them. Those that cannot be opened are added too, except if their creation was interrupted,
+// because nothing is lost if they go missing. It is called with creating held.
 func (f *Folder) listCollections() error {
 	var found []*collection
 	f.mutex.RLock()
 	for name, one := range f.collections {
 		latest := one.latest.Load()
-		isThere := latest.shelf != nil || !f.isReplica && latest.found >= withoutJournal && !f.list.Entry(name).IsNew
+		isThere := latest.shelf != nil || latest.found >= withoutJournal && !f.list.Entry(name).IsNew
 		if latest.deletion == nil && CheckCollection(name) == nil && isThere {
 			found = append(found, one)
 		}
@@ -272,15 +234,15 @@ func (f *Folder) listCollections() error {
 	f.mutex.RUnlock()
 	listed := make(map[string]register.Entry, len(found))
 	for _, one := range found {
-		listed[one.name] = f.liveEntry(one.name, one.id())
+		listed[one.name] = liveEntry(one.id())
 	}
 	return f.changeList(func(entries map[string]register.Entry) { maps.Copy(entries, listed) })
 }
 
-// NotifyArrivals lets the Folder call arrived with the name of each collection that is opened after OpenCollections and had files already, for
-// example because a volume came back. Nobody has announced the documents in it. The call comes before anybody can use the collection, and
-// must not use the Folder. NotifyArrivals must be called before OpenCollections.
-func (f *Folder) NotifyArrivals(arrived func(collection string)) { f.arrived = arrived }
+// liveEntry returns the entry of a collection in use.
+func liveEntry(id record.CollectionID) register.Entry {
+	return register.Entry{State: register.Live, ID: id}
+}
 
 // NotifyChanges lets the Folder call changed with the name of each collection that became usable, was deleted, or can be created again
 // after its files were removed. The call comes when Collection returns the new state already. It must not wait for anybody who uses the
@@ -293,15 +255,11 @@ func (f *Folder) NotifyChanges(changed func(collection string)) { f.changed = ch
 func (f *Folder) NotifyUnsettled(unsettled func()) { f.unsettled = unsettled }
 
 // NotifyDeletions lets the Folder call changed after Delete, Restore or Remove has changed the state of a collection, and after each Remove
-// that failed, with the state Removing and the reason. It does not tell what TakeOver does. The caller of changed holds locks of the Folder, so
-// it must not use that. NotifyDeletions must be called before OpenCollections.
+// that failed, with the state Removing and the reason. The caller of changed holds locks of the Folder, so it must not use that.
+// NotifyDeletions must be called before OpenCollections.
 func (f *Folder) NotifyDeletions(changed func(collection string, state register.State, reason error)) {
 	f.deletionChanged = changed
 }
-
-// SetReplica says that the folder has a copy of another database. Then no time passes for collections that are deleted, and only those
-// that can be opened are added to the list. SetReplica must be called before OpenCollections.
-func (f *Folder) SetReplica() { f.isReplica = true }
 
 // isOpened reports whether OpenCollections is done.
 func (f *Folder) isOpened() bool {
@@ -576,23 +534,6 @@ func (f *Folder) LookAgain() {
 	f.mutex.RUnlock()
 	for _, name := range missing {
 		_, _ = f.Collection(name) // States says what became of it.
-	}
-}
-
-// LookNow tries to open all collections that are not open, whatever the reason is and however short ago the last attempt was. When it
-// returns, everything that could be used when it was called is open. Like LookAgain, it does not notice folders that were created since
-// OpenCollections.
-func (f *Folder) LookNow() {
-	var unopened []*collection
-	f.mutex.RLock()
-	for name, one := range f.collections {
-		if latest := one.latest.Load(); latest.shelf == nil && latest.deletion == nil && CheckCollection(name) == nil {
-			unopened = append(unopened, one)
-		}
-	}
-	f.mutex.RUnlock()
-	for _, one := range unopened {
-		one.tryNow()
 	}
 }
 

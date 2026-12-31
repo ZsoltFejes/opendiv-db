@@ -407,37 +407,7 @@ func TestLookAgain(t *testing.T) {
 	})
 }
 
-func TestLookNow(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		top := t.TempDir()
-		original, path := filepath.Join(top, "original"), filepath.Join(top, "db")
-		used := open(t, disk.System{}, original, plain)
-		create(t, used, "Empty")
-		create(t, used, "Link")
-		check(t, used.Close())
-		check(t, os.MkdirAll(filepath.Join(path, "Empty"), 0o755))
-		check(t, os.Symlink("nowhere", filepath.Join(path, "Link")))
-		testdamage.List(t, disk.System{}, path, "Empty", testdamage.Begun)
-		testdamage.List(t, disk.System{}, path, "Link", testdamage.Begun)
-		opened := open(t, disk.System{}, path, plain)
-		// No time passes, so both were just tried.
-		for _, name := range []string{"Empty", "Link"} {
-			check(t, errors.Join(os.Remove(filepath.Join(path, name)), os.Rename(filepath.Join(original, name), filepath.Join(path, name))))
-		}
-		opened.LookAgain()
-		if _, err := opened.Collection("Empty"); err == nil {
-			t.Error("the collection was tried again at once, so this test shows nothing")
-		}
-		opened.LookNow()
-		expectStates(t, opened, "Empty", "Link")
-		expectCollection(t, opened, "Empty")
-		expectCollection(t, opened, "Link")
-		check(t, opened.Close())
-		opened.LookNow() // It must not open anything after Close.
-	})
-}
-
-// Whoever copies the database must hear of documents that nobody announced, and only of those.
+// Whoever waits for a change must hear of documents that nobody announced, once for each collection, and not of those that were there.
 func TestArrivalsAreAnnounced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		top := t.TempDir()
@@ -461,18 +431,17 @@ func TestArrivalsAreAnnounced(t *testing.T) {
 		check(t, os.Mkdir(filepath.Join(path, "Written"), 0o755))
 		check(t, os.Symlink("nowhere", filepath.Join(path, "Link")))
 
-		var arrived []string
+		var changed []string
 		opened := lock(t, disk.System{}, path)
-		opened.NotifyArrivals(func(name string) { arrived = append(arrived, name) })
+		opened.NotifyChanges(func(name string) { changed = append(changed, name) })
 		check(t, opened.OpenCollections(plain))
-		create(t, opened, "New")
 		expect := func(when string, wanted ...string) {
 			t.Helper()
-			if !slices.Equal(arrived, wanted) {
-				t.Errorf("%s, %q were announced, want %q", when, arrived, wanted)
+			if !slices.Equal(changed, wanted) {
+				t.Errorf("%s, %q were announced, want %q", when, changed, wanted)
 			}
 		}
-		expect("after opening the folder and creating a collection")
+		expect("after opening the folder")
 		arrive("Empty")
 		opened.LookAgain()
 		opened.LookAgain()
@@ -484,7 +453,7 @@ func TestArrivalsAreAnnounced(t *testing.T) {
 		create(t, opened, "Written") // A write is the first to find it.
 		expect("after a write", "Empty", "Link", "Written")
 		time.Sleep(time.Minute)
-		for _, name := range append(names, "New") {
+		for _, name := range names {
 			expectCollection(t, opened, name)
 		}
 		expect("later", "Empty", "Link", "Written")

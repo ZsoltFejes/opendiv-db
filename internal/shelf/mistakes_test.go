@@ -116,7 +116,6 @@ func TestFailedFlushRefusesChanges(t *testing.T) {
 	hook.before = nil // Another flush would succeed, but it proves nothing.
 	for name, change := range map[string]func() error{
 		"Write":             func() error { _, err := s.Write("pear", []byte("1")); return err },
-		"Store":             func() error { return s.Store(shelf.Document{ID: "pear", Data: []byte("1")}) },
 		"Delete":            func() error { return s.Delete("apple") },
 		"Delete of nothing": func() error { return s.Delete("plum") },
 		"Flush":             s.Flush,

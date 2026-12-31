@@ -13,10 +13,11 @@ import (
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/part"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
-// found collects what All or AllAfter returns: the IDs of the documents, those of unreadable ones with a question mark, and only a question
+// found collects what All returns: the IDs of the documents, those of unreadable ones with a question mark, and only a question
 // mark for a part of the collection.
 func found(t testing.TB, documents iter.Seq2[opendivdb.Document, error]) []string {
 	t.Helper()
@@ -41,8 +42,7 @@ func found(t testing.TB, documents iter.Seq2[opendivdb.Document, error]) []strin
 // inOrder sorts IDs as All returns them.
 func inOrder(ids ...string) []string {
 	return slices.SortedFunc(slices.Values(ids), func(one, other string) int {
-		first, second := opendivdb.PlaceOf(one), opendivdb.PlaceOf(other)
-		return cmp.Or(cmp.Compare(first.Hash, second.Hash), cmp.Compare(first.ID, second.ID))
+		return cmp.Or(cmp.Compare(part.Hash(one), part.Hash(other)), cmp.Compare(one, other))
 	})
 }
 
@@ -101,31 +101,6 @@ func TestAllWithDamagedFile(t *testing.T) {
 	}
 }
 
-func TestAllAfter(t *testing.T) {
-	fruits := open(t, opendivdb.Config{}).Collection("Fruits")
-	all := inOrder("apple", "cherry", "pear", "banana", "plum")
-	for _, id := range all {
-		if id != "banana" {
-			write(t, fruits, id, 1)
-		}
-	}
-	missing := slices.Index(all, "banana") // The place to start after does not have to be that of a document.
-	for index, after := range all {
-		want := slices.DeleteFunc(slices.Clone(all[index+1:]), func(id string) bool { return id == all[missing] })
-		if got := found(t, fruits.AllAfter(opendivdb.PlaceOf(after))); !slices.Equal(got, want) {
-			t.Errorf("AllAfter(%q) returned %v, want %v", after, got, want)
-		}
-	}
-	if got := found(t, fruits.AllAfter(opendivdb.Place{})); len(got) != len(all)-1 {
-		t.Errorf("AllAfter from the beginning returned %v", got)
-	}
-	place := opendivdb.PlaceOf("apple")
-	place.ID = "" // before every ID with this hash
-	if got := found(t, fruits.AllAfter(place)); len(got) == 0 || got[0] != "apple" {
-		t.Errorf("AllAfter of the place before the apple returned %v", got)
-	}
-}
-
 func link(t testing.TB, target, path string) {
 	t.Helper()
 	if err := os.Symlink(target, path); err != nil {
@@ -140,15 +115,6 @@ func rename(t testing.TB, from, to string) {
 	}
 }
 
-func openSource(t testing.TB, database *opendivdb.Database) *opendivdb.Source {
-	t.Helper()
-	source, err := database.Source()
-	if err != nil {
-		t.Fatalf("Source: %v", err)
-	}
-	return source
-}
-
 func TestStoredTellsReasonsApart(t *testing.T) {
 	config := opendivdb.Config{Path: t.TempDir()}
 	database := open(t, config)
@@ -157,7 +123,7 @@ func TestStoredTellsReasonsApart(t *testing.T) {
 	}
 	damaged(config, "Fruits").Document(t, "banana")
 	reasons := []error{opendivdb.ErrNotFound, opendivdb.ErrUnreadable, opendivdb.ErrInvalidName, opendivdb.ErrUnavailable, opendivdb.ErrClosed}
-	for name, want := range map[opendivdb.DocumentName]error{
+	for name, want := range map[documentName]error{
 		{Collection: "Fruits", ID: "apple"}:    nil,
 		{Collection: "Fruits", ID: "banana"}:   opendivdb.ErrUnreadable,
 		{Collection: "Fruits", ID: "nothing"}:  opendivdb.ErrNotFound,
@@ -187,7 +153,6 @@ func TestCollections(t *testing.T) {
 	link(t, filepath.Join(folder, "a file"), filepath.Join(folder, "link to a file"))
 	testdamage.List(t, disk.System{}, folder, "Herbs", testdamage.Begun)
 	database = open(t, config)
-	openSource(t, database)
 	expectCollections(t, database, "Fruits", "!Herbs", "Vegetables")
 }
 
@@ -216,7 +181,7 @@ func expectCollections(t testing.TB, database *opendivdb.Database, want ...strin
 	}
 }
 
-// Whoever lists the collections must notice it when a volume is there again, or a backup would never copy it.
+// Whoever lists the collections must notice it when a volume is there again.
 func TestCollectionsFindsVolumeAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := opendivdb.Config{Path: t.TempDir()}
@@ -260,8 +225,6 @@ func testArrival(t *testing.T, isInUse bool) {
 		} else {
 			expectCollections(t, database)
 		}
-		changes := database.WatchChanges()
-		defer changes.Stop()
 		subscription, err := database.Collection("Fruits").Subscribe()
 		if err != nil {
 			t.Fatal(err)
@@ -277,11 +240,7 @@ func testArrival(t *testing.T, isInUse bool) {
 		rename(t, volume, folder)
 		expectCollections(t, database, "Fruits")
 		read(t, database.Collection("Fruits"), "apple")
-		// Nobody announced the documents in it.
-		expectNames(t, changes, "Fruits/")
-		if documents, err := subscription.Next(t.Context()); err != nil || len(documents) == 0 {
-			t.Errorf("with the volume, the subscription returned %v, %v", documents, err)
-		}
+		expectResult(t, subscription, "apple") // Nobody announced the documents in it.
 	})
 }
 
@@ -328,38 +287,30 @@ func TestFolderWithoutPermission(t *testing.T) {
 	expectCollections(t, database, "!Fruits")
 }
 
-func TestSource(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	database := open(t, config)
-	source := openSource(t, database)
-	if again := openSource(t, database); again != source {
-		t.Error("a database has two sources")
+// Without permission to list the folder of an open collection, its documents can still be read, written and deleted.
+func TestChangesInFolderThatCannotBeListed(t *testing.T) {
+	folder := t.TempDir()
+	fruits := open(t, opendivdb.Config{Path: folder}).Collection("Fruits")
+	write(t, fruits, "apple", 1)
+	write(t, fruits, "pear", 1)
+	path := filepath.Join(folder, "Fruits")
+	if err := os.Chmod(path, 0o300); err != nil {
+		t.Fatal(err)
 	}
-	id := source.ID()
-	source = openSource(t, openAgain(t, database, config))
-	if id == "" || source.ID() != id {
-		t.Error("the ID is empty or changed when the database was opened again")
+	defer os.Chmod(path, 0o755)
+	if _, err := os.ReadDir(path); err == nil {
+		t.Skip("this user can read everything")
 	}
-	if other := openSource(t, open(t, opendivdb.Config{})); other.ID() == id {
-		t.Error("two databases have the same ID")
+	if err := fruits.Delete("pear"); err != nil {
+		t.Errorf("deleting: %v", err)
 	}
-	if err := source.Check(); err != nil {
-		t.Errorf("Check: %v", err)
+	write(t, fruits, "apple", 2)
+	documents, err := fruits.Documents()
+	if err != nil {
+		t.Fatal(err)
 	}
-	rename(t, filepath.Join(config.Path, identityFile), filepath.Join(t.TempDir(), "elsewhere"))
-	if err := source.Check(); !errors.Is(err, opendivdb.ErrIdentity) {
-		t.Errorf("Check without the file returned %v, want ErrIdentity", err)
-	}
-}
-
-func TestSourceOfOtherFolders(t *testing.T) {
-	if _, err := openReplica(t, opendivdb.Config{}).Database().Source(); !errors.Is(err, opendivdb.ErrReplica) {
-		t.Errorf("Source of a replica returned %v, want ErrReplica", err)
-	}
-	damaged := opendivdb.Config{Path: t.TempDir()}
-	writeFile(t, "damaged", damaged.Path, identityFile)
-	if _, err := open(t, damaged).Source(); !errors.Is(err, opendivdb.ErrIdentity) {
-		t.Errorf("Source with a damaged identity file returned %v, want ErrIdentity", err)
+	if len(documents) != 1 || documents[0].ID != "apple" || string(documents[0].Data) != "2" {
+		t.Errorf("the collection has %+v, want only the changed apple", documents)
 	}
 }
 

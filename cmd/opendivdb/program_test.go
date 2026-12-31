@@ -147,7 +147,7 @@ func startWith(t *testing.T, printed *output, change func(command *exec.Cmd), ar
 	t.Cleanup(func() {
 		_ = started.process.Kill() // Usually it has ended already.
 		<-started.ended
-		for _, secret := range []string{testPassword, testKey, testBackupKey, testContent} {
+		for _, secret := range []string{testPassword, testKey, testContent} {
 			if strings.Contains(printed.String(), secret) {
 				t.Errorf("the program printed %q", secret)
 			}
@@ -220,18 +220,13 @@ func (p *program) stop() {
 	}
 }
 
-// mainSettings is for a main copy that a backup can follow. The system chooses the ports.
-const mainSettings = `
+// testSettings is for a database whose port the system chooses.
+const testSettings = `
 address: "127.0.0.1:0"
 self_signed_folder: "certificate"
 database:
   path: "data"
-backup:
-  listen: "127.0.0.1:0"
 `
-
-// withoutBackup is for a database without a backup.
-var withoutBackup = strings.Replace(mainSettings, "listen", "# listen", 1)
 
 // system is a computer on which the program runs, with a settings file for all commands.
 type system struct {
@@ -259,12 +254,6 @@ func (s *system) serve() *program {
 	serving := s.start("serve")
 	serving.waitFor("clients can connect")
 	return serving
-}
-
-// followed returns a system for a backup of a main copy that runs.
-func followed(t *testing.T, serving *program) *system {
-	t.Helper()
-	return newSystem(t, mainSettings+fmt.Sprintf("  main: %q\n", serving.address("backups can connect")))
 }
 
 var addressPattern = regexp.MustCompile(` address=(\S+)`)
@@ -298,6 +287,32 @@ func (s *system) connectWith(serving *program, certificateFolder string) *client
 	}
 	s.Cleanup(func() { database.Close() })
 	return database
+}
+
+func (s *system) write(database *client.Database, collection, id string) {
+	s.Helper()
+	if _, err := database.Collection(collection).Write(s.Context(), id, testContent); err != nil {
+		s.Fatal(err)
+	}
+}
+
+// allFiles returns the paths and the content of all files below a folder.
+func allFiles(t testing.TB, folder string) map[string]string {
+	t.Helper()
+	found := make(map[string]string)
+	err := filepath.WalkDir(folder, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			found[path] = "folder"
+			return err
+		}
+		content, err := os.ReadFile(path)
+		found[path] = string(content)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
 }
 
 // occupy listens at an address of this computer until the test ends.

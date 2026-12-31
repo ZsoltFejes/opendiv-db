@@ -1,4 +1,4 @@
-// Command opendivdb offers a database to other programs, and keeps a live backup of it on another system.
+// Command opendivdb offers a database to other programs.
 package main
 
 import (
@@ -15,8 +15,6 @@ var version = "development"
 
 const usage = `Usage:
   opendivdb serve         --config FILE    runs the database
-  opendivdb backup        --config FILE    runs a live backup of a database on another system
-  opendivdb promote       --config FILE    makes the backup an ordinary database; the backup must be stopped
   opendivdb rebuild-list  --config FILE    writes a damaged or missing list of the collections again; the program that uses the database must be stopped
   opendivdb version
 
@@ -26,8 +24,8 @@ While serve runs, these commands work with its database, on the same system and 
   opendivdb restore-collection  --config FILE NAME    brings a deleted collection back
 If NAME begins with "-", write "-- NAME".
 
-serve and backup run until SIGTERM or SIGINT (Ctrl+C). They can take 10 seconds to stop then, because serve completes requests and
-waits for the backup, and both close the database. A second signal ends the program at once.
+serve runs until SIGTERM or SIGINT (Ctrl+C). It can take 10 seconds to stop then, because it completes requests and closes the
+database. A second signal ends the program at once.
 The exit code is 0 after a signal, and 1 after an error or a second signal.
 `
 
@@ -44,8 +42,6 @@ func main() {
 // commands are those that need the settings, which are in file. They print their result to output.
 var commands = map[string]func(file string, output io.Writer) error{
 	"serve":        serveCommand,
-	"backup":       backupCommand,
-	"promote":      promoteCommand,
 	"rebuild-list": rebuildListCommand,
 	"collections":  collectionsCommand,
 }
@@ -114,17 +110,16 @@ func parseOptions(options []string, needsName bool) (file, collection string, er
 	return file, flags.Arg(0), nil
 }
 
-// newLog returns the log of the commands that keep running.
+// newLog returns the log of serve.
 func newLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, nil))
 }
 
 // logStop writes why the program stops, which is an error unless somebody sent a signal.
-func logStop(log *slog.Logger, reason error, attributes ...any) {
-	attributes = append([]any{"reason", reason}, attributes...)
+func logStop(log *slog.Logger, reason error) {
 	if errors.Is(reason, errSignal) {
-		log.Info("stopping", attributes...)
+		log.Info("stopping", "reason", reason)
 	} else {
-		log.Error("stopping", attributes...)
+		log.Error("stopping", "reason", reason)
 	}
 }

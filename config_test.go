@@ -79,9 +79,6 @@ func TestKeepDeletedIsTooShort(t *testing.T) {
 		if _, err := opendivdb.Open(config); err == nil {
 			t.Errorf("Open accepted %v", tooShort)
 		}
-		if _, err := opendivdb.OpenReplica(config); err == nil {
-			t.Errorf("OpenReplica accepted %v", tooShort)
-		}
 		if _, err := os.Stat(config.Path); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("a folder was created with %v", tooShort)
 		}
