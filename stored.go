@@ -55,7 +55,7 @@ func (d *Database) UnlistedFolders() ([]string, error) {
 }
 
 // Check returns nil if there is a collection with exactly this name and its folder is in its place. Otherwise it returns ErrNotFound,
-// ErrCollectionDeleted or ErrUnavailable.
+// ErrCollectionDeleted or ErrUnavailable, or ErrInvalidName if no collection can have this name.
 func (c *Collection) Check() error {
 	end, err := c.repository.lifetime.begin()
 	if err != nil {

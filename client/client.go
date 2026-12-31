@@ -2,9 +2,10 @@
 // opendivdb. The methods that use the network take a context first. Several programs can use the same database at the same
 // time.
 //
-// For an error of the server, errors.Is finds the same as in the package, for example opendivdb.ErrNotFound. errors.As finds no
-// opendivdb.DamageError and no opendivdb.OccupiedError, only the text has their details. If the connection breaks or does not come
-// in time, the methods return an error and do not try again. A change can have been saved then or not. To repeat adding safely,
+// For an error of the server, errors.Is finds the same as in the package, for example opendivdb.ErrNotFound. Only a collection that
+// has another key, or whose folder another program uses, is just opendivdb.ErrUnavailable here. errors.As finds no
+// opendivdb.DamageError and no opendivdb.OccupiedError. The text has the details of all these. If the connection breaks or does not
+// come in time, the methods return an error and do not try again. A change can have been saved then or not. To repeat adding safely,
 // choose the ID yourself and use Write.
 //
 // A Subscription returns the result of a query each time it changes, whoever changes it. It survives broken connections and

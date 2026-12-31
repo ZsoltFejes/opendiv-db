@@ -300,7 +300,7 @@ database, err := opendivdb.Open(config)
 
 IDs, times and content are encrypted with AES-256-GCM. Create the key with `openssl rand -hex 32` and do not invent one, because whoever has the files can try out guesses. **Without the key and the salt, nobody can read the documents any more**, so keep a copy of both in another place. Names of collections are not encrypted, because they are names of folders.
 
-`Open` returns `ErrWrongKey` if the key does not fit. Changed content is noticed and returns `ErrUnreadable`, or `ErrUnavailable` if the whole collection cannot be used because of it. A collection whose folder was exchanged with that of another one is `ErrUnavailable`. Without encryption, somebody can change content or exchange folders without being noticed. Some things are [never noticed](docs/durability.md#what-nobody-notices), for example an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. [Encryption](docs/encryption.md) has the details.
+`Open` returns `ErrWrongKey` if the key does not fit. Changed content is never returned. What cannot be read any more because of it is `ErrUnreadable`, or `ErrUnavailable` if the whole collection cannot be used. A collection whose folder was exchanged with that of another one is `ErrUnavailable`. Without encryption, somebody can change content or exchange folders without being noticed. Some things are [never noticed](docs/durability.md#what-nobody-notices), for example an older copy of a whole collection. The folder of an encrypted collection cannot be renamed, because its name is a part of the key. [Encryption](docs/encryption.md) has the details.
 
 ## Errors
 

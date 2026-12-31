@@ -25,7 +25,7 @@ A collection takes up more space than its documents:
 
 - About twice as much if they change often, and up to three times as much for documents of more than about 4 MB.
 - Up to about 8 MB more for each data file, and up to about 150 MB for journals.
-- Data files that were replaced stay until the next journal is finished. If nobody writes any more, that is usually when the database is closed, and otherwise after later changes.
+- Data files that were replaced stay until the next journal is finished. If nobody writes any more, that is usually when the database is closed. Sometimes they stay until there are new changes.
 - Damaged data files stay for ever.
 
 **Leave some space free.** Opening a collection after a crash writes a new journal before the old ones are removed, which can take up to about 150 MB for each collection. Without that space, the collection cannot even be read.

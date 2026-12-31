@@ -42,7 +42,7 @@ These are the inputs of HKDF-SHA-256:
 ## What it protects from
 
 - **Somebody reads the files**, for example on a stolen drive or a copy of a volume. IDs, times and data are encrypted.
-- **Somebody changes the files.** Changed records are damage to the library, and it never returns the changed content. What cannot be read any more is `ErrUnreadable`, or the whole collection is `ErrUnavailable`. Nobody may be told of a change in the journal, because the data files usually have the same documents. See [Damage](durability.md#damage).
+- **Somebody changes the files.** Changed records are damage to the library, and it never returns the changed content. What cannot be read any more is `ErrUnreadable`, or the whole collection is `ErrUnavailable`. A change in the journal can go unreported, because the data files usually have the same documents. See [Damage](durability.md#damage).
 - **Somebody puts a file without encryption into the database.** It is refused.
 - **Somebody exchanges the folders of two collections**, or puts a copy of one in the place of another. A collection with the files of another one is `ErrUnavailable`, and the error names the other one if the list of the collections has it. Everything can be read again when the right folders are back in their places. Without encryption, nobody notices: the documents are read under the other name. So if the collection decides what somebody may do, use encryption or protect the folder from being changed.
 
