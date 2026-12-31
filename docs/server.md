@@ -193,7 +193,7 @@ Type something. Then open a third terminal and start `go run . Ben` there: both 
 | One program has the folder | Any number of programs can be connected |
 | `ErrNotFound`, `ErrChanged`, `ErrInvalidFilter` and so on | The same errors of the package `opendivdb`, and `client.ErrWrongPassword`, `client.ErrTooLarge`, `client.ErrTooManySubscriptions` and `client.ErrClosed` |
 | `DeleteCollection`, `RestoreCollection`, `DeletedCollections` | The same, with a context. The setting `database.keep_deleted` of the server says how long a collection can be restored |
-| `All`, `Check` | Not there. They need the files |
+| `All`, `Check`, `UnlistedFolders`, `RebuildList` | Not there. They need the files |
 
 Create one `client.Database` for the whole program and share it. All requests and subscriptions use a few connections together, and everything can be used from several goroutines at once.
 

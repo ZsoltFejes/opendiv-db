@@ -11,11 +11,11 @@ Start with the package if only one program needs the data. The files are the sam
 
 **It fits** if your data divides into many collections of up to a few thousand documents each, for example one for each conversation of a chat, and if programs should hear of changes at once.
 
-**It does not fit** if you need large collections with fast queries, changes of several documents that belong together, users with different permissions, or access from other languages than Go. [Limits](#limits) says more.
+**It does not fit** if you need large collections with fast queries, changes of several documents that belong together, users with different permissions, or access from other languages than Go. See also [Limits](#limits).
 
 ## First steps
 
-You need Go 1.27 or newer, and a checkout of this repository in the folder `opendiv-db`. Create a folder for your program next to it:
+You need Go 1.27 or newer, and a checkout of this repository in the folder `opendiv-db`. In the folder that contains `opendiv-db`, create one for your program:
 
 ```sh
 mkdir fruits
@@ -118,7 +118,7 @@ err = fruits.Delete("apple")   // no error if it does not exist
 
 A value can be everything that `encoding/json` can convert. A `Document` has the `ID`, the name of the `Collection`, the time `UpdatedAt` and the value as JSON in `Data`.
 
-`Documents` returns everything at once, and only an error if any document is damaged. `All` holds one document in memory at a time, and goes on after damaged ones:
+`Documents` returns everything at once, and only an error if any document is damaged. `All` holds one document in memory at a time, goes on after damaged ones, and has no useful order:
 
 ```go
 for document, err := range fruits.All() {
@@ -132,7 +132,7 @@ for document, err := range fruits.All() {
 
 - Everything can be used from several goroutines at once.
 - `Documents` and `All` read one document after the other. If others are written in the meantime, the result can contain some of the new ones and not others.
-- `Close` ends everything that still runs, and brings all changes to the drive. A program that ends without it loses nothing that was confirmed, as long as the computer goes on running, but the next `Open` takes longer and [needs free space](docs/durability.md#after-a-crash).
+- `Close` ends everything that still runs, and brings all changes to the drive. Look at its error: it can be the only sign that some of the latest changes may not be on the drive. A program that ends without it loses nothing that was confirmed, as long as the computer goes on running, but the next `Open` takes longer and [needs free space](docs/durability.md#after-a-crash).
 - A program that stops during a write leaves the old document or the new one, and never a part. A power failure or a crash of the operating system can undo the newest changes, usually those of about the last second, unless `FlushWrites` is on. See [What survives what](docs/durability.md).
 - Damaged documents return `ErrUnreadable`, and so does every query of their collection. See [Damaged documents](docs/operations.md#damaged-documents).
 
@@ -150,7 +150,7 @@ fruits := database.Collection("Fruits")
 added, err := fruits.Add(ctx, Fruit{Name: "Pear", Count: 1})
 ```
 
-What this page says about documents, filters, sorting and subscriptions is also true for the SDK, except that it has no `All`. [The SDK](docs/server.md#the-sdk) lists all differences.
+What this page says about documents, filters, sorting and subscriptions is also true for the SDK, except that it has no `All` and nothing else that needs the files, and that its `Close` only ends the connections. [The SDK](docs/server.md#the-sdk) describes the differences.
 
 ## Names and IDs
 
@@ -159,7 +159,7 @@ What this page says about documents, filters, sorting and subscriptions is also 
 - Collection names are unique, and names that differ only in letter case, or in how Unicode builds the letters, count as the same. The first one that is used is right, and creating another one returns `ErrInvalidName`.
 - Only the database creates collections, and it keeps a [list](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) of them. It does not use other folders, and `UnlistedFolders` returns those that `Open` found. See [A collection cannot be used](docs/operations.md#a-collection-cannot-be-used).
 - `Collections` returns the names of all collections, and for each that cannot be used the reason.
-- A collection can be a link to a folder on [another volume](docs/operations.md#volumes). Do not give it two names: only one of them can be used.
+- A collection can be a link to a folder on [another volume](docs/operations.md#volumes). For a new one, create an empty folder on that volume, and in the folder of the database a link to it with the name of the collection, before the first document is written. Do not link two names to the same folder: only one of them can be used.
 
 ## Filters
 
@@ -262,7 +262,9 @@ for {
 
 The first call of `Next` returns the current result. Later calls wait until the result changes. A slow reader gets the latest result, not every one in between.
 
-If the folder of a collection is away, for example with its volume, `Next` returns `ErrCollectionMissing` or `ErrUnavailable` once. When the folder is there again, the subscription only goes on after somebody has used the collection.
+If the query fails, for example with `ErrInvalidFilter` or `ErrUnreadable`, `Next` returns the error. The subscription goes on, and the next call waits for another change.
+
+**If the folder of a collection goes away while the database is open**, for example with its volume, `Next` does not tell you and goes on waiting. `Collections` shows the problem. When the folder is there again, it can be necessary to [open the database again](docs/operations.md#a-collection-is-missing). If the folder was away already when the database was opened, `Next` returns `ErrCollectionMissing` or `ErrUnavailable` once, and goes on when the folder is there again and somebody has used the collection.
 
 ## Configuration
 
@@ -276,7 +278,7 @@ If the folder of a collection is away, for example with its volume, `Next` retur
 | `KeepDeleted`, a `time.Duration` or `KeepForever` | `keep_deleted`, in days, or `never` | How long a deleted collection can be restored. At least one day. Default: 90 days. |
 | `CollectionChanged` | none | A function that is called when a collection was deleted, restored or removed for ever, or could not be removed. |
 
-`LoadConfig` reads the settings from a YAML file:
+`LoadConfig` reads the settings from a YAML file. It ignores keys that it does not know, so check the spelling:
 
 ```yaml
 path: "db"
@@ -312,11 +314,11 @@ Compare errors with `errors.Is`. [When something went wrong](docs/operations.md#
 | `ErrInvalidFilter` | The query is wrong or does not fit the documents |
 | `ErrCollectionDeleted` | The collection was deleted, see [Deleting a collection](#deleting-a-collection) |
 | `ErrCollectionMissing` | The folder of the collection is gone, although nobody deleted the collection. It is also an `ErrUnavailable` |
-| `ErrUnavailable` | The collection cannot be used, for example because its folder cannot be read, was not created by the database, or has damaged files. Or it can be read but takes no changes until the database is opened again, for example because the drive could not flush one. A change that returned this error [can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, the list of the collections can be damaged or missing |
+| `ErrUnavailable` | The collection cannot be used, for example because its folder cannot be read, was not created by the database, or has damaged files. Or it can be read but takes no changes until the database is opened again, for example because the drive could not flush one. A change that returned this error [can count](docs/durability.md#when-a-change-returned-an-error). If `Open` returns it, [the list of the collections](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) can be damaged or missing |
 | `ErrUnreadable` | Documents are damaged. The error is a `DamageError`, which says which ones |
 | `ErrWrongKey` | The key or the salt is not that of the database |
 | `ErrInUse` | Another program, or another `Database` of this one, uses the folder. Together with `ErrUnavailable`, it is only about the folder of one collection |
-| `ErrListReadable` | `RebuildList` has nothing to rebuild |
+| `ErrListReadable` | `RebuildList` has nothing to rebuild, see [The list of the collections is damaged or missing](docs/operations.md#the-list-of-the-collections-is-damaged-or-missing) |
 | `ErrClosed` | `Close` was called |
 | `ErrSubscriptionClosed` | The subscription is over |
 
@@ -324,13 +326,14 @@ A full drive is an error of the operating system, `no space left on device`. The
 
 ## Limits
 
-- **Every query reads the whole collection**, also with a filter or a limit, and holds it in memory. Each change runs the query of every subscription to the collection again. So divide data into many collections. [Speed and limits](docs/server.md#speed-and-limits) has measured times, and [Memory](docs/operations.md#memory) says what needs how much.
+- **Every query reads the whole collection**, also with a filter or a limit, and holds it in memory. Each change runs the query of every subscription to the collection again. So divide data into many collections. Each one needs [two open files](docs/operations.md#open-files). [Speed and limits](docs/server.md#speed-and-limits) has measured times, and [Memory](docs/operations.md#memory) says what needs how much.
+- **A query has one filter**, for one field. Check other conditions in your program.
 - **There are no transactions** over several documents. `WriteIfUnchanged` protects a single one.
 - **One program at a time** can use the folder. `Open` returns `ErrInUse` for a second one. If several programs need the data, use the server.
 - **One password for everything.** Whoever has the password of the server can read, change and delete all documents.
 - **The encryption key cannot be changed**, and encryption cannot be turned on or off later. Copy the documents to a new database instead.
 - **Sizes:** the JSON of a document can have 1 GiB with the package, and 16 MiB with the server unless its settings allow more.
-- **The files belong to the database.** Do not change, copy or delete them while a program uses it. It needs a local drive, and [all permissions in its folder](docs/operations.md#system-and-drive).
+- **The files belong to the database.** Do not change, rename or delete them. It needs a local drive, and [all permissions in its folder](docs/operations.md#system-and-drive).
 
 ## More documentation
 
