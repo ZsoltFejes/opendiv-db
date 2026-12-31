@@ -7,16 +7,15 @@ This page describes the files of a database, byte by byte, and how they change. 
 ```
 data/
     .opendivdb-database        held by the program that uses the database
-    .opendivdb-identity        which database this is, and whether it is a backup
     .opendivdb-collections-1   the list of the collections
     .opendivdb-collections-2   a copy of it
     Orders/                    a collection
     Customers/
 ```
 
-A collection can also be a link to a folder on another volume. The files that begin with `.opendivdb-` belong to the whole database, so copy them with the collections.
+A collection can also be a link to a folder on another volume. The files that begin with `.opendivdb-` belong to the whole database.
 
-[The list of the collections](#the-list-of-the-collections) and [the identity file](#the-identity-file) are described below. The lock file is empty.
+[The list of the collections](#the-list-of-the-collections) is described below. The lock file is empty.
 
 ## The folder of a collection
 
@@ -34,7 +33,7 @@ Data files and journals share one sequence of numbers, which can have gaps. New 
 - **Data files** have the documents. Each document belongs to exactly one of them, which depends on the hash of its ID.
 - **The journal** has the latest changes once more, and the list of the data files. While a new journal takes the place of an old one, there are two, and after crashes there can be more.
 - **The lock file** is empty. It makes sure that only one program uses the collection at a time.
-- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. After a crash, there can be data files that the collection does not need. They are deleted when it is opened, but if one cannot be read completely, or if anything in the collection is damaged, they get this name instead. So does a data file that others took the place of, if it cannot be opened when it should be deleted, or if it turns out to belong to another collection. In a live backup, they are also the damaged files that it has repaired.
+- **Files that end in `.damaged`** are kept in case that they have something that is missing elsewhere. The library never reads them. After a crash, there can be data files that the collection does not need. They are deleted when it is opened, but if one cannot be read completely, or if anything in the collection is damaged, they get this name instead. So does a data file that others took the place of, if it cannot be opened when it should be deleted, or if it turns out to belong to another collection.
 
 Do not copy, change or delete single files of a collection while a program uses it.
 
@@ -92,8 +91,6 @@ Before a removal, the state becomes `removing` on the drive. From then on, nobod
 - The folder is not empty, because then its volume can be away. If there is no folder at all, there is nothing to remove, and the state becomes `gone`.
 
 Only files that the library made are removed, and the folder only if nothing else is in it. When the files are gone, the state becomes `gone`, and the lock file of the collection goes last. If something is in the way, the database tries it again, at first after a second and later once a minute.
-
-**If you put an older list back,** collections that were deleted since then are in use again, and restored ones can be deleted again. Those that were created since then are not in it, so they are not used until the list is [written again](../README.md#rebuilding-the-list-of-the-collections). Look at `DeletedCollections` at once then, because their time goes on.
 
 ## Files
 
@@ -232,33 +229,16 @@ A new database gets an empty list when it is opened, before it can have a collec
 | Name | Content |
 |---|---|
 | `Name`, `State` | The collection, and its state, see [above](#what-happens-to-a-deleted-collection) |
-| `IsNew` | `true` if its creation has begun and nobody could write to it yet. A main copy keeps it if the collection is deleted then |
-| `DeletedAt` | When it was deleted, by the clock of the main copy |
+| `IsNew` | `true` if its creation has begun and nobody could write to it yet. It stays if the collection is deleted then |
+| `DeletedAt` | When it was deleted, by the clock of the computer |
 | `Passed` | How much of the time for restoring has passed, in nanoseconds |
 | `ID` | The ID of the collection in hexadecimal, if it is known |
-| `FinalDeletedAt` | `DeletedAt` of the last deletion with this name for which the removal of the files began. A new collection with the name keeps it, so that a backup does not take one for the other |
 | `Documents` | How many documents it had when it was deleted. It is missing if nobody knows |
 | `IsAbsent` | `true` if there were no files when it was deleted |
 
 The list is written twice while a collection is created: with `IsNew` before the collection has its first file, and with its ID and without `IsNew` before the first document is written. If the program ends in between, nothing is lost. If the folder has files of the collection by then, the creation is finished when the collection is opened or created the next time. If it has none, there is no collection until somebody creates it.
 
 The list is not encrypted, and the key does not protect it from being changed. The names of the folders are not encrypted either.
-
-### The identity file
-
-`.opendivdb-identity` has two slots of 40 bytes for the counter of the last of the `Runs`, at 0 and at 4,096. Each has the number (8 bytes, the most significant byte first) and the SHA-256 hash of these 8 bytes. A change overwrites the older slot, so the other one is complete at any time. The higher one counts, and not the counter in `Runs`. At 8,192 follow the SHA-256 hash of the rest in hexadecimal (64 bytes), and the rest in the format of Go's `encoding/gob`: `Version`, which is 1, and `State` with these fields:
-
-| Name | Content |
-|---|---|
-| `ID` | The random ID of this folder |
-| `Role` | `main` or `backup` |
-| `Source` | In a backup: the `ID` of its main copy |
-| `Runs` | The times for which the main copy was open and sent something to a backup, each with a random ID and a counter. A backup has only the last one that it heard of |
-| `Kept` | In a backup: collections in which it keeps documents that the main copy may have lost |
-| `Missing` | In a backup: collections that the main copy misses although nobody deleted them |
-| `LastContact` | In a backup: when the main copy last answered, at most an hour too early |
-
-[replication.md](replication.md) says what they are for. The file is made when a database first needs it, so one that never had to do with a backup has none.
 
 ### Reading a collection
 

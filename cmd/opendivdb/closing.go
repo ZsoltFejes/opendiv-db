@@ -13,13 +13,9 @@ import (
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 )
 
-const (
-	// stoppingTime is for everything that a command does after the signal. Whatever stops the program, for example Docker, must give it 10
-	// seconds before it kills it.
-	stoppingTime = 9 * time.Second
-	// shortestClose is what is left of it for closing the database, whatever else needs time.
-	shortestClose = 500 * time.Millisecond
-)
+// stoppingTime is for everything that serve does after the signal. Whatever stops the program, for example Docker, must give it 10 seconds
+// before it kills it.
+const stoppingTime = 9 * time.Second
 
 // stopClock counts stoppingTime.
 type stopClock struct {
@@ -73,7 +69,7 @@ func (p *part) endsWithin(limit time.Duration) bool {
 	}
 }
 
-// loggedError is an error that the log has already. Nothing prints it again, because people decide by the last line of the log.
+// loggedError is an error that the log has already, so nothing prints it again.
 type loggedError struct{ error }
 
 func (e loggedError) Unwrap() error { return e.error }
@@ -86,7 +82,7 @@ type databaseFolder struct {
 
 // close lets other programs use the folder of a database, and leaves nothing to do for the next start. It waits for that until limit at most,
 // because whoever ends the program does not wait for long either. The program can then end without it: everything that was confirmed is in the
-// files already. It begins when all users of the database have ended. Its error is a loggedError.
+// files already. Closing begins when all users of the database have ended, and limit is for waiting for them too. The error is a loggedError.
 func (d databaseFolder) close(limit time.Duration, log *slog.Logger, users ...*part) error {
 	closing := startPart(func() error {
 		for _, user := range users {
@@ -141,4 +137,13 @@ func (d databaseFolder) logUnusable(database *opendivdb.Database, log *slog.Logg
 		log.Warn("a folder is not in the list of the collections, so it is not used", "folder", folder)
 	}
 	return nil
+}
+
+// levelFor returns the level of a line that names a collection that cannot be used because of err. A missing one is an error, because all of its
+// files are gone although nobody deleted it, so its documents can be lost.
+func levelFor(err error) slog.Level {
+	if errors.Is(err, opendivdb.ErrCollectionMissing) {
+		return slog.LevelError
+	}
+	return slog.LevelWarn
 }

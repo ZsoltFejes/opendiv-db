@@ -193,36 +193,38 @@ func TestStatesWhileCreating(t *testing.T) {
 func TestDeletedStaysDeletedWithFolderPutBack(t *testing.T) {
 	for _, hasJournal := range []bool{false, true} {
 		t.Run(fmt.Sprintf("journal %t", hasJournal), func(t *testing.T) {
-			path, copied := t.TempDir(), filepath.Join(t.TempDir(), "copied")
-			f := open(t, disk.System{}, path, plain)
-			create(t, f, "Fruits")
-			check(t, f.Delete("Fruits"))
-			copyTo(t, copied, filepath.Join(path, "Fruits"))
-			if !hasJournal {
-				check(t, os.Remove(filesOf(t, copied, ".journal")[0]))
-			}
-			check(t, f.Remove("Fruits", always))
-			check(t, f.Close())
-			copyTo(t, filepath.Join(path, "Fruits"), copied)
-			before := everythingIn(t, filepath.Join(path, "Fruits"))
-			for range 2 {
-				f = open(t, disk.System{}, path, plain)
-				expectUnlisted(t, f, "Fruits")
-				expectNamedUnlisted(t, f, "Fruits")
-				expectStates(t, f)
-				expectDeletions(t, f)
-				check(t, f.Close())
-				if state := listOf(t, path)["Fruits"].State; state != register.Gone {
-					t.Errorf("the list says that the collection is %q", state)
+			synctest.Test(t, func(t *testing.T) {
+				path, copied := t.TempDir(), filepath.Join(t.TempDir(), "copied")
+				f := open(t, disk.System{}, path, plain)
+				create(t, f, "Fruits")
+				check(t, f.Delete("Fruits"))
+				copyTo(t, copied, filepath.Join(path, "Fruits"))
+				if !hasJournal {
+					check(t, os.Remove(filesOf(t, copied, ".journal")[0]))
 				}
-			}
-			expectUnchanged(t, filepath.Join(path, "Fruits"), before)
-			f = open(t, disk.System{}, path, plain)
-			check(t, os.RemoveAll(filepath.Join(path, "Fruits")))
-			f.LookNow()
-			create(t, f, "Fruits")
-			check(t, errors.Join(f.Delete("Fruits"), f.Remove("Fruits", always)))
-			expectNamedUnlisted(t, f) // It is gone again, but that folder was from this database.
+				check(t, f.Remove("Fruits", always))
+				check(t, f.Close())
+				copyTo(t, filepath.Join(path, "Fruits"), copied)
+				before := everythingIn(t, filepath.Join(path, "Fruits"))
+				for range 2 {
+					f = open(t, disk.System{}, path, plain)
+					expectUnlisted(t, f, "Fruits")
+					expectNamedUnlisted(t, f, "Fruits")
+					expectStates(t, f)
+					expectDeletions(t, f)
+					check(t, f.Close())
+					if state := listOf(t, path)["Fruits"].State; state != register.Gone {
+						t.Errorf("the list says that the collection is %q", state)
+					}
+				}
+				expectUnchanged(t, filepath.Join(path, "Fruits"), before)
+				f = open(t, disk.System{}, path, plain)
+				check(t, os.RemoveAll(filepath.Join(path, "Fruits")))
+				time.Sleep(time.Second)
+				create(t, f, "Fruits")
+				check(t, errors.Join(f.Delete("Fruits"), f.Remove("Fruits", always)))
+				expectNamedUnlisted(t, f) // It is gone again, but that folder was from this database.
+			})
 		})
 	}
 }

@@ -2,11 +2,11 @@ package opendivdb
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 )
 
 const (
@@ -21,6 +21,20 @@ const (
 	// deletedCollections stands for all deleted collections, and for the list of the collections, in the requests to the maintainer. No
 	// collection can have this name.
 	deletedCollections = ""
+)
+
+// MarkState says what became of a collection.
+type MarkState string
+
+const (
+	// MarkLive says that nobody deleted the collection. It can be missing nevertheless, or its creation has not ended yet.
+	MarkLive = MarkState(register.Live)
+	// MarkDeleted says that the collection was deleted and can be restored.
+	MarkDeleted = MarkState(register.Deleted)
+	// MarkRemoving says that the time is over in which the collection can be restored, and that its files are being removed.
+	MarkRemoving = MarkState(register.Removing)
+	// MarkGone says that the collection was removed for ever, and that there is no other one with this name.
+	MarkGone = MarkState(register.Gone)
 )
 
 // DeletedCollection is a collection that somebody deleted, and that can be restored.
@@ -52,16 +66,16 @@ func documentsOf(count int, isCounted bool) int {
 //
 // DeleteCollection returns ErrNotFound if there is no such collection, and nil if it is deleted already, which does not start the time again. A
 // collection that is unavailable or missing can be deleted too. If the error is ErrCollectionDeleted, the collection was deleted, but its
-// latest writes may not be on the drive. DeleteCollection returns ErrReadOnly for the database of a replica.
+// latest writes may not be on the drive.
 func (d *Database) DeleteCollection(name string) error {
-	return d.repository.changeCollection(name, "deleting", d.repository.folder.Delete)
+	return d.repository.changeCollection(name, d.repository.folder.Delete)
 }
 
 // RestoreCollection brings a deleted collection back, with all documents. It returns nil if the collection is not deleted, and ErrNotFound if
 // there is none or if the time of Config.KeepDeleted is over. A collection that could not be used when it was deleted comes back like that:
-// Collections says why. RestoreCollection returns ErrReadOnly for the database of a replica.
+// Collections says why.
 func (d *Database) RestoreCollection(name string) error {
-	return d.repository.changeCollection(name, "restoring", d.repository.folder.Restore)
+	return d.repository.changeCollection(name, d.repository.folder.Restore)
 }
 
 // DeletedCollections returns the collections that RestoreCollection can bring back, in alphabetical order.
@@ -85,15 +99,12 @@ func (d *Database) DeletedCollections() ([]DeletedCollection, error) {
 }
 
 // changeCollection calls change, which deletes or restores a collection.
-func (r *repository) changeCollection(name, doing string, change func(name string) error) error {
+func (r *repository) changeCollection(name string, change func(name string) error) error {
 	end, err := r.lifetime.begin()
 	if err != nil {
 		return err
 	}
 	defer end()
-	if err := r.checkWritable(); err != nil {
-		return fmt.Errorf("%s collection %q: %w", doing, name, err)
-	}
 	err = change(name)
 	r.maintainer.request(deletedCollections) // Also after an error, because the collection can be deleted nevertheless.
 	return explain(name, err)
@@ -112,7 +123,7 @@ func (r *repository) timeLeft(deleted folder.Deletion) time.Duration {
 func (r *repository) maintainDeleted() error {
 	problems := []error{r.folder.SettleList()}
 	deletions := r.folder.Deletions()
-	if len(deletions) == 0 || r.isReadOnly { // The clock of a replica decides nothing.
+	if len(deletions) == 0 {
 		return errors.Join(problems...)
 	}
 	isOver := func(deleted folder.Deletion) bool { return r.timeLeft(deleted) <= 0 }

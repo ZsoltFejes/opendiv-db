@@ -78,7 +78,10 @@ func TestEveryUseFindsDamage(t *testing.T) {
 	for name, use := range map[string]func(s *shelf.Shelf) error{
 		"Read":   func(s *shelf.Shelf) error { _, err := s.Read("old"); return err },
 		"Delete": func(s *shelf.Shelf) error { return s.Delete("old") },
-		"Store":  func(s *shelf.Shelf) error { return s.Store(shelf.Document{ID: "old", Data: []byte("1")}) },
+		"WriteIf": func(s *shelf.Shelf) error {
+			_, err := s.WriteIf("old", []byte("1"), func(shelf.Document) error { return nil })
+			return err
+		},
 		"Scan": func(s *shelf.Shelf) error {
 			return s.Scan(func() error { return nil }, func(shelf.Document) error { return nil })
 		},
@@ -98,8 +101,8 @@ func TestEveryUseFindsDamage(t *testing.T) {
 			d := damaged(t)
 			s := open(t, d, plain())
 			err := use(s)
-			if name == "Delete" || name == "Store" {
-				check(t, err) // The new version or the deletion is known from now on.
+			if name == "Delete" {
+				check(t, err) // The deletion is known from now on.
 			} else {
 				var damage *shelf.DamageError
 				if !errors.As(err, &damage) || damage.ID != "" || damage.First != 0 || damage.Last != 1<<64-1 || !slices.Equal(damage.Files, []uint64{1}) {
@@ -317,10 +320,8 @@ func TestManyFindTheSameDamage(t *testing.T) {
 		group.Go(func() {
 			id := fmt.Sprint(user)
 			switch user % 4 {
-			case 0:
-				write(t, s, id, "1")
-			case 1:
-				if err := s.Store(shelf.Document{ID: id, Data: []byte("1")}); err != nil {
+			case 0, 1:
+				if _, err := s.Write(id, []byte("1")); err != nil {
 					t.Error(err)
 				}
 			case 2:

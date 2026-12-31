@@ -159,31 +159,6 @@ func TestDeletedCollectionKeepsItsName(t *testing.T) {
 	}
 }
 
-// The backup decides nothing itself, and what was deleted before stays deleted.
-func TestReplicaCannotDelete(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	replica := openReplica(t, config)
-	store(t, replica, newDocument("Fruits", "apple", "1"))
-	store(t, replica, newDocument("Herbs", "dill", "1"))
-	for name, change := range map[string]func(string) error{
-		"DeleteCollection": replica.Database().DeleteCollection, "RestoreCollection": replica.Database().RestoreCollection,
-	} {
-		for _, collection := range []string{"Fruits", "Unknown"} {
-			if err := change(collection); !errors.Is(err, opendivdb.ErrReadOnly) {
-				t.Errorf("%s(%q) returned %v, want ErrReadOnly", name, collection, err)
-			}
-		}
-	}
-	expectDeletedCollections(t, replica.Database())
-	expectCollections(t, replica.Database(), "Fruits", "Herbs")
-	promote(t, replica, config.Path)
-	database := open(t, config)
-	deleteCollection(t, database, "Fruits")
-	database = openAgain(t, database, config)
-	expectDeletedCollections(t, database, "Fruits")
-	expectCollections(t, database, "Herbs")
-}
-
 func TestSubscriptionToDeletedCollection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config := opendivdb.Config{Path: t.TempDir(), KeepDeleted: day}
@@ -192,8 +167,6 @@ func TestSubscriptionToDeletedCollection(t *testing.T) {
 		write(t, fruits, "apple", 1)
 		subscription := subscribe(t, fruits)
 		defer subscription.Unsubscribe()
-		changes := database.WatchChanges()
-		defer changes.Stop()
 		expectResult(t, subscription, "apple")
 		expectDeleted := func() {
 			t.Helper()
@@ -208,7 +181,6 @@ func TestSubscriptionToDeletedCollection(t *testing.T) {
 			restoreCollection(t, database, "Fruits")
 			expectResult(t, subscription, "apple")
 			expectNoResult(t, subscription)
-			expectNames(t, changes, "Fruits/") // Whoever copies the database must look at everything in it again.
 		}
 		write(t, fruits, "pear", 1)
 		expectResult(t, subscription, "apple", "pear")
@@ -273,50 +245,6 @@ func TestAllOfCollectionThatIsDeleted(t *testing.T) {
 			t.Errorf("%s: All ended after %d of 500 documents with %v, want ErrCollectionDeleted", name, count, last)
 		}
 		restoreCollection(t, database, "Fruits")
-	}
-}
-
-// The folder of a new replica can have the list of a database that was there before. What it calls deleted says nothing about the main copy.
-func TestNewReplicaForgetsEarlierList(t *testing.T) {
-	for name, damage := range map[string]func(t *testing.T, path string){
-		"intact": func(*testing.T, string) {},
-		"damaged": func(t *testing.T, path string) {
-			for _, number := range []string{"1", "2"} {
-				writeFile(t, "damaged", path, ".opendivdb-collections-"+number)
-			}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			config := opendivdb.Config{Path: t.TempDir()}
-			database := open(t, config)
-			write(t, database.Collection("Fruits"), "apple", 1)
-			write(t, database.Collection("Herbs"), "mint", 1)
-			deleteCollection(t, database, "Fruits")
-			closeNow(t, database)
-			for _, collection := range []string{"Fruits", "Herbs"} {
-				if err := os.RemoveAll(filepath.Join(config.Path, collection)); err != nil {
-					t.Fatal(err)
-				}
-			}
-			damage(t, config.Path)
-			replica := openReplica(t, config)
-			for _, collection := range []string{"Fruits", "Orders"} {
-				if err := replica.Store(opendivdb.Document{Collection: collection, ID: "apple", Data: []byte("1")}); err != nil {
-					t.Errorf("storing in %s: %v", collection, err)
-				}
-			}
-			// Its own list stays.
-			replica = openReplicaAgain(t, replica, config)
-			promote(t, replica, config.Path)
-			if err := os.RemoveAll(filepath.Join(config.Path, "Orders")); err != nil {
-				t.Fatal(err)
-			}
-			database = open(t, config)
-			expectMissingCollection(t, database, "Orders")
-			if states, err := database.Collections(); err != nil || len(states) != 2 || states[0].Name != "Fruits" || states[0].Err != nil {
-				t.Errorf("Collections returned %v, %v, want Fruits, and Orders with an error", states, err)
-			}
-		})
 	}
 }
 

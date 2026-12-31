@@ -9,13 +9,12 @@ import (
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
 )
 
-// RebuildList writes the list of the collections again after both of its files were lost or damaged, and returns what it found. It works for a
-// main copy and for a replica, and changes nothing else. Before that, put everything in its place, for example mount all volumes, because the
-// list gets what is there:
+// RebuildList writes the list of the collections again after both of its files were lost or damaged, and returns what it found. It changes
+// nothing else. Before that, put everything in its place, for example mount all volumes, because the list gets what is there:
 //
 //   - Collections that were deleted are in use again if their files are still there.
 //   - Collections whose folder is missing or empty are not in the list, and nobody reports them any more. So compare the names with what you
-//     expect. If a folder is lost, the collection has to come from a backup.
+//     expect.
 //   - Folders whose files belong to a collection with another name or key are left out, judged by the headers that can be read. Without
 //     encryption, nobody can tell a copied or renamed folder from the original, so it is in the list.
 //   - Folders that cannot be read, and links that lead nowhere, are left out if their name begins with a dot or ends in .tmp, because operating
@@ -26,9 +25,6 @@ import (
 // Do the same if you put a folder back, or give it its old name back, after the list was written: nothing else adds a folder to it.
 //
 // Folders without files of version 4, and those with a name that no collection can have, are neither in the list nor in LeftOut.
-//
-// Before you rebuild the list of a main copy, stop its live backup, and start it again only when no collection is missing. Otherwise, it can
-// remove documents that only it still has.
 //
 // RebuildList returns ErrInUse if somebody uses the database, and ErrListReadable if the list can be read. If one of its files cannot be
 // opened or is from a newer version, that is another error, because this file can be the later one. It returns ErrWrongKey if there are
@@ -53,7 +49,13 @@ type RebuiltList struct {
 }
 
 func rebuildList(d disk.Disk, config Config) (rebuilt RebuiltList, err error) {
-	locked, _, keysFor, err := lockDatabase(d, config, mayBeRebuilt)
+	if err := config.validate(); err != nil {
+		return RebuiltList{}, err
+	}
+	if err := mayBeRebuilt(config.Path); err != nil {
+		return RebuiltList{}, err
+	}
+	locked, keysFor, err := lockDatabase(d, config)
 	if err != nil {
 		return RebuiltList{}, err
 	}
@@ -64,16 +66,13 @@ func rebuildList(d disk.Disk, config Config) (rebuilt RebuiltList, err error) {
 	for _, state := range leftOut {
 		rebuilt.LeftOut = append(rebuilt.LeftOut, CollectionState(state))
 	}
-	return rebuilt, errors.Join(identityError(err), locked.Close())
+	return rebuilt, errors.Join(err, locked.Close())
 }
 
-// mayBeRebuilt returns an error if there is no folder, because locking it would create one, or if only a newer version can use it.
+// mayBeRebuilt returns an error if there is no folder, because locking it would create one.
 func mayBeRebuilt(path string) error {
 	if _, err := os.Stat(path); err != nil {
 		return fmt.Errorf("finding database folder: %w", err)
-	}
-	if err := isUsable(path); !errors.Is(err, ErrReplica) {
-		return err
 	}
 	return nil
 }

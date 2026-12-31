@@ -26,8 +26,8 @@ var (
 // unknownCode stands for every error that is not in knownErrors.
 const unknownCode = "unknown"
 
-// knownErrors has the errors that a client can get. The other errors of the package come from opening, copying or
-// identifying a database, or from a subscription that was ended on the same side. An error can be several of them, and the first one counts.
+// knownErrors has the errors that a client can get. The other errors of the package come from opening a database or rebuilding its list, or
+// from a subscription that was ended on the same side. An error can be several of them, and the first one counts.
 var knownErrors = []struct {
 	err    error
 	code   string
@@ -40,7 +40,6 @@ var knownErrors = []struct {
 	{opendivdb.ErrInvalidName, "invalid_name", http.StatusBadRequest},
 	{opendivdb.ErrUnreadable, "unreadable", http.StatusInternalServerError},
 	{opendivdb.ErrInvalidFilter, "invalid_filter", http.StatusBadRequest},
-	{opendivdb.ErrReadOnly, "read_only", http.StatusForbidden},
 	{opendivdb.ErrUnavailable, "unavailable", http.StatusServiceUnavailable},
 	{ErrTooLarge, "too_large", http.StatusRequestEntityTooLarge},
 	{ErrTooManySubscriptions, "too_many_subscriptions", http.StatusTooManyRequests},

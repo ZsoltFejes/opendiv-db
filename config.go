@@ -33,13 +33,13 @@ type Config struct {
 	FlushWrites bool
 	// KeepDeleted is how long a deleted collection can be restored, before its files are removed. Only the time counts in which the database is
 	// open. Zero means 90 days, the shortest time is one day, and KeepForever means that no removal ever begins. It also counts for collections
-	// that were deleted before it was changed. Only a removal that has begun is finished in any case. In a replica, it has no effect.
+	// that were deleted before it was changed. Only a removal that has begun is finished in any case.
 	KeepDeleted time.Duration
 	// CollectionChanged is called when a collection was deleted (MarkDeleted), restored (MarkLive) or removed for ever (MarkGone), and after
 	// each attempt to remove its files that failed (MarkRemoving, with the reason). If such an attempt failed before the removal began, for
 	// example because the drive is full, the collection can still be restored, and Database.DeletedCollections has it. The callback must not
 	// use the database, because the collection is locked meanwhile, and it must return soon, because Close waits for it. Several goroutines
-	// can call it at the same time. It can be nil, and a replica never calls it.
+	// can call it at the same time. It can be nil.
 	CollectionChanged func(collection string, state MarkState, reason error)
 }
 

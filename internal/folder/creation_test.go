@@ -30,7 +30,7 @@ func readListed(t testing.TB, d disk.Disk, path, name string) register.Entry {
 
 // Without the entry, nobody would know after a crash that the files are from this database.
 func TestCreationIsListedFirst(t *testing.T) {
-	gone := register.Entry{State: register.Gone, DeletedAt: first, FinalDeletedAt: first}
+	gone := register.Entry{State: register.Gone, DeletedAt: time.Date(2020, time.February, 29, 12, 30, 0, 0, time.UTC)}
 	for name, one := range map[string]struct {
 		before      register.Entry
 		hasLockFile bool
@@ -41,7 +41,7 @@ func TestCreationIsListedFirst(t *testing.T) {
 			if one.before != (register.Entry{}) {
 				testdamage.List(t, d, "db", "Fruits", one.before)
 			}
-			want := register.Entry{State: register.Live, IsNew: true, FinalDeletedAt: one.before.FinalDeletedAt}
+			want := register.Entry{State: register.Live, IsNew: true}
 			isCreating, files := false, 0
 			f := open(t, hookedDisk{d, func(operation, path string) error {
 				if (operation == "create" || operation == "lock") && isCreating && strings.HasPrefix(path, "db/Fruits/") {
@@ -145,31 +145,25 @@ func expectAfterCreation(t *testing.T, d *simulated.Disk, isWritten bool) {
 // Nobody could write to it, so nothing is missing.
 func TestUnfinishedCreationIsNotMissing(t *testing.T) {
 	for name, hasFolder := range map[string]bool{"no folder": false, "an empty folder": true} {
-		for role, openIt := range map[string]func(testing.TB, disk.Disk, string) *folder.Folder{
-			"main copy": func(t testing.TB, d disk.Disk, path string) *folder.Folder { return open(t, d, path, plain) },
-			"replica":   openReplica,
-		} {
-			t.Run(name+" in a "+role, func(t *testing.T) {
-				path := t.TempDir()
-				newDatabase(t, path)
-				testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
-				if hasFolder {
-					check(t, os.Mkdir(filepath.Join(path, "Fruits"), 0o755))
-				}
-				expectAbsent(t, path)
-				f := openIt(t, disk.System{}, path)
-				expectStates(t, f)
-				expectMissing(t, f, "Fruits")
-				if err := f.Delete("Fruits"); !errors.Is(err, shelf.ErrNotFound) {
-					t.Errorf("Delete returned %v, want ErrNotFound", err)
-				}
-				if hasFolder {
-					create(t, f, "Fruits")
-				} else {
-					create(t, f, "fruits") // Nothing can come back, so the name is not taken.
-				}
-			})
-		}
+		t.Run(name, func(t *testing.T) {
+			path := t.TempDir()
+			newDatabase(t, path)
+			testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
+			if hasFolder {
+				check(t, os.Mkdir(filepath.Join(path, "Fruits"), 0o755))
+			}
+			f := open(t, disk.System{}, path, plain)
+			expectStates(t, f)
+			expectMissing(t, f, "Fruits")
+			if err := f.Delete("Fruits"); !errors.Is(err, shelf.ErrNotFound) {
+				t.Errorf("Delete returned %v, want ErrNotFound", err)
+			}
+			if hasFolder {
+				create(t, f, "Fruits")
+			} else {
+				create(t, f, "fruits") // Nothing can come back, so the name is not taken.
+			}
+		})
 	}
 }
 
@@ -297,18 +291,4 @@ func TestUnfinishedCreationHidesNoWrongKey(t *testing.T) {
 			create(t, open(t, disk.System{}, path, withKeys(newKeys(t, "a"))), "Fruits")
 		})
 	}
-}
-
-// The main copy deletes a collection that this replica was just about to create.
-func TestDeletionAfterUnfinishedCreation(t *testing.T) {
-	path := t.TempDir()
-	newDatabase(t, path)
-	testdamage.List(t, disk.System{}, path, "Fruits", testdamage.Begun)
-	f := openReplica(t, disk.System{}, path)
-	takeOver(t, f, fruits(deletedFirst))
-	if entry := listed(t, f)["Fruits"]; entry != (register.Entry{State: register.Deleted, DeletedAt: first, IsAbsent: true}) {
-		t.Errorf("the list has %+v, want a deleted collection without files", entry)
-	}
-	takeOver(t, f, fruits(live))
-	expectError(t, f, "Fruits", folder.ErrMissing)
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 
 	opendivdb "github.com/ZsoltFejes/opendiv-db/v4"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
+	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/testdamage"
 )
 
@@ -98,6 +100,72 @@ func writeFile(t testing.TB, content string, path ...string) {
 	}
 }
 
+// copyFruits copies the folder of the collection Fruits from one database to another one. Both must be closed.
+func copyFruits(t testing.TB, from, to string) {
+	t.Helper()
+	if err := os.CopyFS(filepath.Join(to, "Fruits"), os.DirFS(filepath.Join(from, "Fruits"))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// addFruits copies the collection Fruits to a database that does not have it, and adds it to the list there. Both must be closed.
+func addFruits(t testing.TB, from, to string) {
+	t.Helper()
+	copyFruits(t, from, to)
+	testdamage.List(t, disk.System{}, to, "Fruits", testdamage.InUse)
+}
+
+// contents returns the content and time of every file and folder in folder.
+func contents(t testing.TB, folder string) map[string]string {
+	t.Helper()
+	found := make(map[string]string)
+	err := filepath.WalkDir(folder, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		content := ""
+		if info.Mode().IsRegular() {
+			read, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			content = string(read)
+		}
+		found[path] = info.ModTime().String() + content
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+func expectUnchanged(t testing.TB, folder string, before map[string]string) {
+	t.Helper()
+	if after := contents(t, folder); !maps.Equal(before, after) {
+		t.Errorf("the folder was changed, it had %d entries and has %d", len(before), len(after))
+	}
+}
+
+func expectDocument(t testing.TB, database *opendivdb.Database, want opendivdb.Document) {
+	t.Helper()
+	got := read(t, database.Collection(want.Collection), want.ID)
+	if got.ID != want.ID || got.Collection != want.Collection || !got.UpdatedAt.Equal(want.UpdatedAt) || string(got.Data) != string(want.Data) {
+		t.Errorf("the database has %+v, want %+v", got, want)
+	}
+}
+
+func expectMissing(t testing.TB, database *opendivdb.Database, collection, id string) {
+	t.Helper()
+	if document, err := database.Collection(collection).Document(id); !errors.Is(err, opendivdb.ErrNotFound) {
+		t.Errorf("Document(%s/%s) returned %+v, %v, want ErrNotFound", collection, id, document, err)
+	}
+}
+
 func ids(documents []opendivdb.Document) []string {
 	found := make([]string, 0, len(documents))
 	for _, document := range documents {
@@ -116,7 +184,7 @@ func TestOpenRejectsInvalidConfig(t *testing.T) {
 	} {
 		for kind, openFolder := range map[string]func(config opendivdb.Config) error{
 			"Open":        func(config opendivdb.Config) error { _, err := opendivdb.Open(config); return err },
-			"OpenReplica": func(config opendivdb.Config) error { _, err := opendivdb.OpenReplica(config); return err },
+			"RebuildList": func(config opendivdb.Config) error { _, err := opendivdb.RebuildList(config); return err },
 		} {
 			err := openFolder(config)
 			if err == nil {
@@ -161,14 +229,6 @@ func TestFolderIsUsedOnce(t *testing.T) {
 	}
 	write(t, database.Collection("Fruits"), "apple", 1)
 	read(t, openAgain(t, database, config).Collection("Fruits"), "apple")
-
-	replicaConfig := opendivdb.Config{Path: t.TempDir()}
-	replica := openReplica(t, replicaConfig)
-	if _, err := opendivdb.OpenReplica(replicaConfig); !errors.Is(err, opendivdb.ErrInUse) {
-		t.Errorf("OpenReplica of an open folder returned %v, want ErrInUse", err)
-	}
-	closeNow(t, replica)
-	openReplica(t, replicaConfig)
 }
 
 func TestOpenAcceptsDamagedDocument(t *testing.T) {
@@ -305,21 +365,6 @@ func TestRenamedFolderWithoutList(t *testing.T) {
 	}
 }
 
-// The main copy and its backup have the same key and the same names.
-func TestCollectionFromBackupFolder(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey, Salt: testSalt}
-	create(t, config)
-	backup := opendivdb.Config{Path: t.TempDir(), EncryptionKey: testKey, Salt: testSalt}
-	replica := openReplica(t, backup)
-	store(t, replica, newDocument("Fruits", "pear", "2"))
-	closeNow(t, replica)
-	if err := os.RemoveAll(filepath.Join(config.Path, "Fruits")); err != nil {
-		t.Fatal(err)
-	}
-	copyFruits(t, backup.Path, config.Path)
-	read(t, open(t, config).Collection("Fruits"), "pear")
-}
-
 func TestOpenIgnoresMissingPermissions(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read everything")
@@ -377,4 +422,28 @@ func TestFolderOfVersion3(t *testing.T) {
 		t.Errorf("UnlistedFolders returned %q, %v, want Fruits", folders, err)
 	}
 	expectUnchanged(t, collection, before)
+}
+
+func TestDatabaseKeepsItsFolder(t *testing.T) {
+	start := t.TempDir()
+	t.Chdir(start)
+	database := open(t, opendivdb.Config{Path: "main"})
+	t.Chdir(t.TempDir())
+	write(t, database.Collection("Fruits"), "apple", 1)
+	for _, file := range []string{"*.journal", "*.data"} {
+		if found, err := filepath.Glob(filepath.Join(start, "main", "Fruits", file)); err != nil || len(found) != 1 {
+			t.Errorf("the first folder has %v for %s, %v", found, file, err)
+		}
+	}
+}
+
+func TestNamesOfTheLibraryAreReserved(t *testing.T) {
+	database := open(t, opendivdb.Config{})
+	names := []string{".opendivdb-identity", ".OpenDivDB-Identity", ".opendivdb-database", ".opendivdb-another", register.FileNames[0], register.FileNames[1] + ".new"}
+	for _, name := range names {
+		if _, err := database.Collection(name).Write("apple", 1); !errors.Is(err, opendivdb.ErrInvalidName) {
+			t.Errorf("Write to collection %q returned %v, want ErrInvalidName", name, err)
+		}
+	}
+	write(t, database.Collection(".opendivdb"), "apple", 1)
 }

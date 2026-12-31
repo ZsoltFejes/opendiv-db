@@ -170,10 +170,8 @@ func (q remoteQuery) Documents() ([]opendivdb.Document, error) {
 type place struct {
 	anyDatabase
 	folder string
-	// replica is nil if the database can be changed.
-	replica *opendivdb.Replica
-	t       *testing.T
-	notes   []note
+	t      *testing.T
+	notes  []note
 }
 
 type note struct {
@@ -189,7 +187,6 @@ var comparedErrors = map[string]error{
 	"invalid name":       opendivdb.ErrInvalidName,
 	"unreadable":         opendivdb.ErrUnreadable,
 	"invalid filter":     opendivdb.ErrInvalidFilter,
-	"read-only":          opendivdb.ErrReadOnly,
 	"unavailable":        opendivdb.ErrUnavailable,
 	"unsubscribed":       opendivdb.ErrSubscriptionClosed,
 	"canceled":           context.Canceled,
@@ -296,8 +293,6 @@ var sameBehaviour = []struct {
 	run  func(p *place)
 	// want has one line for each note. If it is empty, only the two ways are compared.
 	want string
-	// replica says that the database is one that cannot be changed.
-	replica bool
 }{
 	{name: "add", run: func(p *place) {
 		added, err := p.Collection("Fruits").Add(map[string]int{"N": 1})
@@ -567,32 +562,6 @@ var sameBehaviour = []struct {
 		error unreadable
 		error unreadable
 		pear=2`},
-	{name: "read-only", replica: true, run: func(p *place) {
-		fruits := p.Collection("Fruits")
-		_, err := fruits.Add(1)
-		p.noteError("add", err)
-		_, err = fruits.Write("apple", 1)
-		p.noteError("write", err)
-		_, err = fruits.WriteIfUnchanged("apple", opendivdb.Document{}, 1)
-		p.noteError("write if new", err)
-		_, err = fruits.WriteIfUnchanged("apple", opendivdb.Document{ID: "apple"}, 1)
-		p.noteError("write if unchanged", err)
-		p.noteError("delete", fruits.Delete("apple"))
-		if err := p.replica.Store(opendivdb.Document{Collection: "Vegetables", ID: "carrot", Data: json.RawMessage("1")}); err != nil {
-			p.t.Fatal(err)
-		}
-		p.damage("Vegetables", "carrot")
-		_, err = p.Collection("Vegetables").WriteIfUnchanged("carrot", opendivdb.Document{ID: "carrot"}, 1)
-		p.noteError("write damaged document if unchanged", err)
-		documents, err := fruits.Documents()
-		p.noteList("documents", documents, err)
-	}, want: `error read-only
-		error read-only
-		error read-only
-		error read-only
-		error read-only
-		error read-only
-		`},
 	{name: "order of filter, sorting, start and limit", run: func(p *place) {
 		documents := p.writeJSON("Numbers", `{"N":5}`, `{"N":3}`, `{"N":4}`, `{"N":1}`, `{"N":3}`, `{"M":3}`)
 		found, err := p.Collection("Numbers").Where("N", opendivdb.Greater, 1).OrderBy("N", opendivdb.Descending).After(documents[2]).Limit(2).Documents()
@@ -949,10 +918,6 @@ var sameBehaviour = []struct {
 			p.noteError("restore", p.RestoreCollection(name))
 		}
 	}, want: strings.Repeat("error not found\n", 2) + strings.Repeat("error invalid name\n", 6)},
-	{name: "delete a collection of a replica", replica: true, run: func(p *place) {
-		p.noteError("delete", p.DeleteCollection("Fruits"))
-		p.noteError("restore", p.RestoreCollection("Fruits"))
-	}, want: "error read-only\nerror read-only"},
 	{name: "missing collection", run: func(p *place) {
 		p.write("Fruits", "apple", 1)
 		p.exchangeFolder("Fruits", "nowhere")
@@ -1094,28 +1059,18 @@ func TestSameBehaviour(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var databases [2]*opendivdb.Database
 				var folders [2]string
-				var replicas [2]*opendivdb.Replica
 				for index := range databases {
 					folders[index] = t.TempDir()
 					var err error
-					if same.replica {
-						if replicas[index], err = opendivdb.OpenReplica(opendivdb.Config{Path: folders[index]}); err == nil {
-							databases[index] = replicas[index].Database()
-							closeAtEnd(t, replicas[index])
-						}
-					} else {
-						if databases[index], err = opendivdb.Open(opendivdb.Config{Path: folders[index]}); err == nil {
-							closeAtEnd(t, databases[index])
-						}
-					}
-					if err != nil {
+					if databases[index], err = opendivdb.Open(opendivdb.Config{Path: folders[index]}); err != nil {
 						t.Fatal(err)
 					}
+					closeAtEnd(t, databases[index])
 				}
 				running := newSetup(t)
 				running.serve(t, databases[1])
-				embedded := &place{anyDatabase: embeddedDatabase{databases[0]}, folder: folders[0], replica: replicas[0], t: t}
-				remote := &place{anyDatabase: remoteDatabase{running.connect(t), t.Context()}, folder: folders[1], replica: replicas[1], t: t}
+				embedded := &place{anyDatabase: embeddedDatabase{databases[0]}, folder: folders[0], t: t}
+				remote := &place{anyDatabase: remoteDatabase{running.connect(t), t.Context()}, folder: folders[1], t: t}
 				// No time passes in between, so both use the same times.
 				same.run(embedded)
 				same.run(remote)

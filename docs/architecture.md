@@ -1,6 +1,6 @@
 # Architecture
 
-This page says which parts opendiv-db has, what each is responsible for, how a write, a read and a query go through them, and why it was built that way. The bytes on the drive are described in [storage.md](storage.md), encryption in [encryption.md](encryption.md), and the live backup in [replication.md](replication.md).
+This page says which parts opendiv-db has, what each is responsible for, how a write, a read and a query go through them, and why it was built that way. The bytes on the drive are described in [storage.md](storage.md), and encryption in [encryption.md](encryption.md).
 
 Decisions about how it behaves, and the reasons, are in [adr](adr):
 
@@ -11,11 +11,11 @@ Decisions about how it behaves, and the reasons, are in [adr](adr):
 
 ```
 cmd/opendivdb                    the program: settings, log, signals
-   │           │
-   ▼           ▼
-server      replication          a database for other programs, and a live backup of it
-   │           │
-   ▼           ▼
+   │
+   ▼
+server                           a database for other programs
+   │
+   ▼
 opendivdb                        the public API: Database, Collection, Query, Subscription
    │
    ▼
@@ -38,7 +38,7 @@ Each part knows only those below it. The packages `client` and `server` do not k
 | Part | Responsible for |
 |---|---|
 | `opendivdb` (the top folder) | Documents with JSON, queries, subscriptions, change notices, and when work in the background is done |
-| `internal/folder` | Which collections exist, opening them, similar names, volumes that come and go, deleting, restoring and removing collections, and following the deletions of a main copy |
+| `internal/folder` | Which collections exist, opening them, similar names, volumes that come and go, deleting, restoring and removing collections |
 | `internal/register` | The list of the collections, in two copies |
 | `internal/shelf` | That a confirmed write survives, recovery, splitting, cleaning, and what to do about damage |
 | `internal/datafile` | One data file: adding records, and an index that says where each document is |
@@ -48,7 +48,6 @@ Each part knows only those below it. The packages `client` and `server` do not k
 | `internal/disk` | Files, folders, locks and flushes |
 | `internal/part` | Which hash belongs to which data file |
 | `internal/names` | Which names are the same for some disks |
-| `internal/identity` | The file that says which database a folder is, and how far a backup has got |
 
 `internal/shelf` and everything below it know nothing about the content of documents or the names of collections. They store bytes with an ID and a time.
 
@@ -85,7 +84,7 @@ A subscription is a query that runs again after a change in its collection. A no
 
 `DeleteCollection` first changes the list of the collections on the drive. From then on, everybody who uses the collection gets `ErrCollectionDeleted`. It then waits for the calls that are still running and closes the files. They stay where they are, so `RestoreCollection` only has to change the list and open them again.
 
-The files are removed in the background when the time of `KeepDeleted` is over. [storage.md](storage.md#what-happens-to-a-deleted-collection) says what is checked before that. A backup never decides that by its own clock, see [replication.md](replication.md#deleted-collections).
+The files are removed in the background when the time of `KeepDeleted` is over. [storage.md](storage.md#what-happens-to-a-deleted-collection) says what is checked before that.
 
 A collection that is in the list as in use, but whose folder is not there, is missing. That is an error and not an empty collection, so a lost folder or a volume that is away is noticed.
 
@@ -119,7 +118,7 @@ If something is missing that no crash can explain, a file was damaged. Then the 
 
 **Data files are limited to about 5,000 documents or 4 MB.** They are replaced as a whole when they are split or cleaned, and small ones need little time and space for that. Damage also affects fewer documents.
 
-**A list of the collections.** The folders alone cannot say whether a collection was deleted, lost, or never there. The list can, so a backup never has to guess it from what is missing. Only the database adds a collection to it, when it creates one or when a lost list is written again. So as long as there is a list, files that somebody copied into the database, or that are left of an old collection, are not taken for one in use.
+**A list of the collections.** The folders alone cannot say whether a collection was deleted, lost, or never there. The list can, so nobody has to guess it from what is missing. Only the database adds a collection to it, when it creates one or when a lost list is written again. So as long as there is a list, files that somebody copied into the database, or that are left of an old collection, are not taken for one in use.
 
 **One program at a time.** The lock of the folder keeps others out. So everything that is in memory is right, and nobody has to look at the drive whether somebody else changed something. Several programs share a database through the server.
 
@@ -128,5 +127,5 @@ If something is missing that no crash can explain, a file was damaged. Then the 
 ## How it is tested
 
 - `internal/shelf` runs random operations on the simulated disk and stops them at random moments. After each stop, it opens the collection and compares it with what was confirmed. A failure prints a number with which it can be repeated.
-- `replication` and `client` run with their servers in one program, with a network in memory that cuts connections. Time is simulated there, so waiting takes none.
-- `test/standalone` runs the program `opendivdb` in its container image. `test/docker` runs a small program of its own, with a main copy and a backup in two containers.
+- `client` runs with its server in one program, with a network in memory that cuts connections. Time is simulated there, so waiting takes none.
+- `test/standalone` runs the program `opendivdb` in its container image.

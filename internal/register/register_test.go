@@ -89,12 +89,11 @@ func TestEntriesAreThereAgain(t *testing.T) {
 		"Fruits":                         {State: register.Live, ID: [16]byte{0, 1, 0xab, 15: 0xff}},
 		"Pêar <&> \u2028 \"\\ 果":         {State: register.Deleted, DeletedAt: deletedAt, Passed: 25*time.Hour + 1},
 		strings.Repeat("a long name", 9): {State: register.Removing, DeletedAt: deletedAt, Passed: 90 * 24 * time.Hour, ID: [16]byte{1}},
-		"Old":                            {State: register.Gone, DeletedAt: deletedAt, FinalDeletedAt: deletedAt},
-		"New with an old name":           {State: register.Live, FinalDeletedAt: deletedAt},
-		"Empty":                          {State: register.Deleted, DeletedAt: deletedAt, IsCounted: true, FinalDeletedAt: deletedAt.Add(-time.Hour)},
+		"Old":                            {State: register.Gone, DeletedAt: deletedAt},
+		"Empty":                          {State: register.Deleted, DeletedAt: deletedAt, IsCounted: true},
 		"Counted":                        {State: register.Deleted, DeletedAt: deletedAt, Documents: 7, IsCounted: true},
 		"Away":                           {State: register.Deleted, DeletedAt: deletedAt, IsAbsent: true},
-		"Begun":                          {State: register.Live, IsNew: true, FinalDeletedAt: deletedAt},
+		"Begun":                          {State: register.Live, IsNew: true},
 	}
 	for name, entry := range want {
 		set(t, list, name, entry)
@@ -158,6 +157,29 @@ func TestNothingIsWrittenWithoutAChange(t *testing.T) {
 	check(t, list.Close())
 	if count := d.Operations() - before; count != 0 {
 		t.Errorf("a change of nothing needed %d operations", count)
+	}
+}
+
+// Whoever only reads can do so while somebody else has the list, and repairs nothing.
+func TestRead(t *testing.T) {
+	d := newDisk(t, 1)
+	if entries, isThere, err := register.Read(d, folder); err != nil || isThere || len(entries) != 0 {
+		t.Errorf("without a list, Read returned %v, %t, %v", entries, isThere, err)
+	}
+	want := register.Entry{State: register.Gone, DeletedAt: deletedAt}
+	set(t, load(t, d), "Fruits", want)
+	d.SetContent(path(0), []byte("damaged"))
+	entries, isThere, err := register.Read(d, folder)
+	check(t, err)
+	if !isThere || len(entries) != 1 || entries["Fruits"] != want {
+		t.Errorf("Read returned %v, %t", entries, isThere)
+	}
+	if string(d.Content(path(0))) != "damaged" {
+		t.Error("Read changed the list")
+	}
+	d.SetContent(path(1), []byte("damaged"))
+	if entries, _, err := register.Read(d, folder); !errors.Is(err, register.ErrUnreadable) {
+		t.Errorf("Read returned %v, %v, want ErrUnreadable", entries, err)
 	}
 }
 

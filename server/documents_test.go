@@ -422,25 +422,6 @@ func TestErrorsOfTheDatabase(t *testing.T) {
 			expectProblem(t, name, received, http.StatusInternalServerError, opendivdb.ErrUnreadable)
 		}
 	})
-	synctest.Test(t, func(t *testing.T) {
-		replica, err := opendivdb.OpenReplica(opendivdb.Config{Path: t.TempDir()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		running := prepare(t, nil)
-		t.Cleanup(func() {
-			if err := replica.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-		running.server.database = replica.Database()
-		running.start(t)
-		client := running.client(t, http2)
-		for method, headers := range map[string][]string{http.MethodPut: nil, http.MethodDelete: nil, "PUT ": {"If-None-Match", "*"}, " PUT": {"If-Match", `"x"`}} {
-			received := client.ask(t, strings.TrimSpace(method), documentTarget("Fruits", "apple"), "1", headers...)
-			expectProblem(t, method, received, http.StatusForbidden, opendivdb.ErrReadOnly)
-		}
-	})
 }
 
 // A client would take ErrClosed for its own end. Usually the database is closed after the server, but nobody has to do that.

@@ -238,7 +238,7 @@ func (c condition) save(collection *opendivdb.Collection, id string, value json.
 	previous, err := collection.Document(id)
 	if err != nil || protocol.TagOf(previous) != c.tag {
 		// No document is without data. The database refuses this version for the right reason, which can be another one than
-		// that the document was changed, for example that the database is read-only.
+		// that the document was changed, for example that it cannot be read.
 		previous = opendivdb.Document{ID: id}
 	}
 	// Whatever changes the document from now on is noticed by the database.

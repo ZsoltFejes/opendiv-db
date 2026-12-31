@@ -25,7 +25,7 @@ func openInside(t testing.TB, d disk.Disk, config Config) *Database {
 	if config.Path == "" {
 		config.Path = "/db"
 	}
-	database, err := openDatabase(d, config, asMainCopy)
+	database, err := openDatabase(d, config)
 	if err != nil {
 		t.Fatalf("openDatabase: %v", err)
 	}
@@ -276,6 +276,73 @@ func TestVolumeThatHangsDoesNotDelayFlushes(t *testing.T) {
 	})
 }
 
+// hangingDisk does not answer when somebody looks into one folder, like a network volume whose server is away.
+type hangingDisk struct {
+	disk.Disk
+	place   string
+	isAway  atomic.Bool
+	waiting chan struct{}
+	back    chan struct{}
+}
+
+func (d *hangingDisk) Entries(path string) ([]disk.Entry, error) {
+	if path == d.place && d.isAway.Load() {
+		select {
+		case d.waiting <- struct{}{}:
+		default:
+		}
+		<-d.back
+	}
+	return d.Disk.Entries(path)
+}
+
+// While a volume does not answer, Close does not end, because a call is still looking into it. The other collections can be used meanwhile,
+// and a program that closes the database then loses nothing.
+func TestVolumeThatDoesNotAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDisk()
+		for _, path := range []string{"/db", "/db/Slow"} { // The empty folder can be the place of a volume.
+			if err := d.CreateFolder(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		volume := &hangingDisk{Disk: d, place: "/db/Slow", waiting: make(chan struct{}, 1), back: make(chan struct{})}
+		database := openInside(t, volume, Config{})
+		writeInside(t, database, "Herbs", "basil", 1)
+		time.Sleep(2 * time.Second) // Listing the collections looks into a folder again only after a second.
+
+		volume.isAway.Store(true)
+		listed, closed := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := database.Collections()
+			listed <- err
+		}()
+		<-volume.waiting
+		writeInside(t, database, "Fruits", "apple", 1)
+		go func() { closed <- database.Close() }()
+		select {
+		case err := <-listed:
+			t.Errorf("Collections returned %v while the disk did not answer", err)
+			listed <- err
+		case err := <-closed:
+			t.Errorf("Close returned %v while the disk did not answer", err)
+			closed <- err
+		case <-time.After(time.Minute):
+		}
+
+		close(volume.back)
+		if err := errors.Join(<-listed, <-closed); err != nil {
+			t.Errorf("after the volume was back: %v", err)
+		}
+		again := openInside(t, d, Config{})
+		for collection, id := range map[string]string{"Herbs": "basil", "Fruits": "apple"} {
+			if _, err := again.Collection(collection).Document(id); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+}
+
 func TestWorkIsTriedAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var attempts atomic.Int64
@@ -348,45 +415,37 @@ func TestPanicInBackground(t *testing.T) {
 	}
 }
 
-// The drive was full for a moment, and nothing was written since.
+// The drive was full for a moment, and nothing was written since. Nobody knows then whether the last changes are on the drive.
 func TestRefusals(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		observed := &observedDisk{Disk: disk.System{}}
-		replica, err := openReplica(observed, Config{Path: t.TempDir()})
-		if err != nil {
-			t.Fatal(err)
-		}
+		database := openInside(t, observed, Config{Path: t.TempDir()})
 		for _, collection := range []string{"Fruits", "Herbs"} {
-			if err := replica.Store(Document{Collection: collection, ID: "first", Data: []byte("1")}); err != nil {
-				t.Fatal(err)
-			}
+			writeInside(t, database, collection, "first", 1)
 		}
 		time.Sleep(5 * time.Second)
-		if refusals, err := replica.Refusals(); err != nil || len(refusals) != 0 {
-			t.Errorf("without a problem, Refusals returned %v, %v", refusals, err)
-		}
 		observed.flushing.set(func(path string) error {
 			if strings.Contains(path, "/Fruits/") {
 				return syscall.ENOSPC
 			}
 			return nil
 		})
-		if err := replica.Store(Document{Collection: "Fruits", ID: "last", Data: []byte("1")}); err != nil {
-			t.Fatal(err)
-		}
+		writeInside(t, database, "Fruits", "last", 1)
 		time.Sleep(5 * time.Second)
 		observed.flushing.set(passes)
 		time.Sleep(time.Hour)
-		refusals, err := replica.Refusals()
-		if err != nil || len(refusals) != 1 || refusals[0].Name != "Fruits" || !errors.Is(refusals[0].Err, ErrUnavailable) || !errors.Is(refusals[0].Err, syscall.ENOSPC) {
-			t.Errorf("Refusals returned %v, %v, want Fruits because the drive was full", refusals, err)
+		writeInside(t, database, "Herbs", "last", 1)
+		_, writeErr := database.Collection("Fruits").Write("next", 1)
+		for name, err := range map[string]error{"Write": writeErr, "Delete": database.Collection("Fruits").Delete("first")} {
+			if !errors.Is(err, ErrUnavailable) || !errors.Is(err, syscall.ENOSPC) {
+				t.Errorf("%s returned %v, want ErrUnavailable because the drive was full", name, err)
+			}
 		}
-		if _, err := replica.Database().Collection("Fruits").Document("last"); err != nil {
+		if _, err := database.Collection("Fruits").Document("last"); err != nil {
 			t.Errorf("reading returned %v", err)
 		}
-		_ = replica.Close() // It says that not everything was flushed.
-		if _, err := replica.Refusals(); !errors.Is(err, ErrClosed) {
-			t.Errorf("after Close, Refusals returned %v, want ErrClosed", err)
+		if err := database.Close(); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("Close returned %v, want ErrUnavailable because not everything was flushed", err)
 		}
 	})
 }
@@ -481,56 +540,6 @@ func TestCloseWaitsForBackgroundWork(t *testing.T) {
 	})
 }
 
-// Each change of the list of the collections needs several flushes, and a main copy can have deleted many collections.
-func TestCloseDuringTakeOver(t *testing.T) {
-	const count = 20
-	for name, isFinal := range map[string]bool{"deleted": false, "removed": true} {
-		observed := &observedDisk{Disk: disk.System{}}
-		replica, err := openReplica(observed, Config{Path: t.TempDir()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		deletedAt := time.Unix(1000, 0)
-		var deleted, gone []CollectionMark
-		for number := range count {
-			collection := fmt.Sprint("collection ", number)
-			if err := replica.Store(Document{Collection: collection, ID: "apple", Data: []byte("1")}); err != nil {
-				t.Fatal(err)
-			}
-			deleted = append(deleted, CollectionMark{Collection: collection, State: MarkDeleted, DeletedAt: deletedAt})
-			gone = append(gone, CollectionMark{Collection: collection, State: MarkGone, DeletedAt: deletedAt, FinalDeletedAt: deletedAt})
-		}
-		marks := deleted
-		if isFinal {
-			if _, err := replica.TakeOver(deleted); err != nil {
-				t.Fatal(err)
-			}
-			marks = gone
-		}
-		created, closed := 0, make(chan error, 1)
-		observed.creating.set(func(path string) error {
-			if !strings.HasPrefix(filepath.Base(path), ".opendivdb-collections-") {
-				return nil
-			}
-			if created++; created == 1 {
-				go func() { closed <- replica.Close() }()
-				<-replica.database.repository.lifetime.ended
-			}
-			return nil
-		})
-		taken, err := replica.TakeOver(marks)
-		if !errors.Is(err, ErrClosed) || len(taken.Blocked) != 0 {
-			t.Errorf("%s: TakeOver returned %+v, %v, want ErrClosed", name, taken, err)
-		}
-		if err := <-closed; err != nil {
-			t.Errorf("%s: Close returned %v", name, err)
-		}
-		if created != 2 {
-			t.Errorf("%s: there were %d new copies of the list, want the 2 that were begun", name, created)
-		}
-	}
-}
-
 // Reading a large collection takes longer than whoever closes the database can wait.
 func TestCloseDuringDocuments(t *testing.T) {
 	database := openInside(t, newDisk(), Config{})
@@ -555,25 +564,6 @@ func TestCloseDuringDocuments(t *testing.T) {
 	if err := <-closed; err != nil {
 		t.Error(err)
 	}
-}
-
-// Another program can do something to the folder just before it is locked.
-func TestFolderIsCheckedWithTheLock(t *testing.T) {
-	d := newDisk()
-	count := 0
-	_, err := openDatabase(d, Config{Path: "/db"}, access{check: func(path string) error {
-		if count++; count == 1 {
-			return nil
-		}
-		if lock, err := d.Lock(path + "/.opendivdb-database"); !errors.Is(err, disk.ErrInUse) {
-			t.Errorf("the folder is not locked during the second look: %v, %v", lock, err)
-		}
-		return ErrReplica
-	}})
-	if !errors.Is(err, ErrReplica) || count != 2 {
-		t.Errorf("openDatabase returned %v after %d looks at the folder, want ErrReplica after 2", err, count)
-	}
-	openInside(t, d, Config{}) // The folder is not in use any more.
 }
 
 func TestFailedWriteChangesNothing(t *testing.T) {

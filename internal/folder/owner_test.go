@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/disk"
@@ -302,27 +303,30 @@ func TestRemoveWithoutKnowingTheOthers(t *testing.T) {
 // Other files can take the place of a missing collection while the list cannot be changed. They can be used, and deleting them notes which ones
 // they are.
 func TestReplacedCollectionCannotBeListed(t *testing.T) {
-	path := t.TempDir()
-	fruits := filepath.Join(path, "Fruits")
-	f := open(t, disk.System{}, path, plain)
-	create(t, f, "Fruits")
-	check(t, f.Close())
-	check(t, os.RemoveAll(fruits))
-	isFull := false
-	f = open(t, hookedDisk{disk.System{}, func(operation, path string) error {
-		if isFull && operation == "create" && strings.Contains(path, register.FileNames[0]) {
-			return syscall.ENOSPC
-		}
-		return nil
-	}}, path, plain)
-	copyTo(t, fruits, elsewhere(t, "Fruits", plain))
-	isFull = true
-	f.LookNow()
-	expectCollection(t, f, "Fruits")
-	isFull = false
-	check(t, f.Delete("Fruits"))
-	check(t, f.Remove("Fruits", always))
-	expectMissing(t, f, "Fruits")
+	synctest.Test(t, func(t *testing.T) {
+		path := t.TempDir()
+		fruits := filepath.Join(path, "Fruits")
+		f := open(t, disk.System{}, path, plain)
+		create(t, f, "Fruits")
+		check(t, f.Close())
+		check(t, os.RemoveAll(fruits))
+		isFull := false
+		f = open(t, hookedDisk{disk.System{}, func(operation, path string) error {
+			if isFull && operation == "create" && strings.Contains(path, register.FileNames[0]) {
+				return syscall.ENOSPC
+			}
+			return nil
+		}}, path, plain)
+		copyTo(t, fruits, elsewhere(t, "Fruits", plain))
+		isFull = true
+		time.Sleep(time.Second)
+		f.LookAgain()
+		expectCollection(t, f, "Fruits")
+		isFull = false
+		check(t, f.Delete("Fruits"))
+		check(t, f.Remove("Fruits", always))
+		expectMissing(t, f, "Fruits")
+	})
 }
 
 // If no header can be read, nobody knows the ID, and that of a similar name would be wrong.
@@ -543,27 +547,22 @@ func TestDeletedCollectionWithAnotherKey(t *testing.T) {
 			}
 		}, right, false},
 	} {
-		for _, isReplica := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, replica %t", name, isReplica), func(t *testing.T) {
-				path := t.TempDir()
-				f := open(t, disk.System{}, path, withKeys(right))
-				create(t, f, "Fruits")
-				check(t, f.Close())
-				copyTo(t, filepath.Join(path, "Orders"), elsewhere(t, "Orders", withKeys(other)))
-				testdamage.List(t, disk.System{}, path, "Orders", testdamage.InUse)
-				f = open(t, disk.System{}, path, withKeys(right))
-				check(t, f.Delete("Orders"))
-				check(t, f.Close())
-				test.change(t, filepath.Join(path, "Fruits"))
-				f = lock(t, disk.System{}, path)
-				if isReplica {
-					f.SetReplica()
-				}
-				if err := f.OpenCollections(withKeys(test.keys)); errors.Is(err, record.ErrWrongKey) != test.isWrong || err != nil && !test.isWrong {
-					t.Errorf("OpenCollections returned %v, want ErrWrongKey: %t", err, test.isWrong)
-				}
-			})
-		}
+		t.Run(name, func(t *testing.T) {
+			path := t.TempDir()
+			f := open(t, disk.System{}, path, withKeys(right))
+			create(t, f, "Fruits")
+			check(t, f.Close())
+			copyTo(t, filepath.Join(path, "Orders"), elsewhere(t, "Orders", withKeys(other)))
+			testdamage.List(t, disk.System{}, path, "Orders", testdamage.InUse)
+			f = open(t, disk.System{}, path, withKeys(right))
+			check(t, f.Delete("Orders"))
+			check(t, f.Close())
+			test.change(t, filepath.Join(path, "Fruits"))
+			f = lock(t, disk.System{}, path)
+			if err := f.OpenCollections(withKeys(test.keys)); errors.Is(err, record.ErrWrongKey) != test.isWrong || err != nil && !test.isWrong {
+				t.Errorf("OpenCollections returned %v, want ErrWrongKey: %t", err, test.isWrong)
+			}
+		})
 	}
 }
 

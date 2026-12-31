@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/folder"
-	"github.com/ZsoltFejes/opendiv-db/v4/internal/identity"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/record"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/register"
 	"github.com/ZsoltFejes/opendiv-db/v4/internal/shelf"
@@ -30,8 +29,6 @@ type repository struct {
 	folder   *folder.Folder
 	changes  *changeNotices
 	lifetime *lifetime
-	// isReadOnly keeps everybody except a Replica from changing documents.
-	isReadOnly bool
 
 	// flusher brings the writes of the last second to the drive, and maintainer splits and cleans data files and removes those of deleted
 	// collections.
@@ -46,13 +43,12 @@ type repository struct {
 }
 
 // newRepository opens the collections of a locked folder. After an error, the folder must still be closed.
-func newRepository(locked *folder.Folder, keysFor func(collection string) record.Keys, config Config, isReadOnly bool) (*repository, error) {
+func newRepository(locked *folder.Folder, keysFor func(collection string) record.Keys, config Config) (*repository, error) {
 	r := &repository{
-		folder:     locked,
-		changes:    newChangeNotices(),
-		lifetime:   newLifetime(),
-		isReadOnly: isReadOnly,
-		released:   make(chan struct{}),
+		folder:   locked,
+		changes:  newChangeNotices(),
+		lifetime: newLifetime(),
+		released: make(chan struct{}),
 
 		keepDeleted: cmp.Or(config.KeepDeleted, defaultKeepDeleted),
 		timeNotedAt: time.Now(),
@@ -69,23 +65,19 @@ func newRepository(locked *folder.Folder, keysFor func(collection string) record
 		return maintain(collection)
 	}, 0, maintenanceRetry)
 	budget := shelf.NewBudget(config.MemoryLimit, 0)
-	locked.NotifyArrivals(r.changes.arrive)
-	locked.NotifyChanges(r.changes.wake)
+	locked.NotifyChanges(r.changes.announce)
 	locked.NotifyUnsettled(func() { r.maintainer.request(deletedCollections) })
 	if config.CollectionChanged != nil {
 		locked.NotifyDeletions(func(collection string, state register.State, reason error) {
 			config.CollectionChanged(collection, MarkState(state), reason)
 		})
 	}
-	if isReadOnly {
-		locked.SetReplica()
-	}
 	err := locked.OpenCollections(func(collection string) shelf.Settings {
 		return shelf.Settings{
 			Keys:        keysFor(collection),
 			FlushWrites: config.FlushWrites,
 			Budget:      budget,
-			Changed:     func(id string) { r.changes.announce(DocumentName{Collection: collection, ID: id}) },
+			Changed:     func(string) { r.changes.announce(collection) },
 			NeedsFlush:  func() { r.flusher.request(collection) },
 			NeedsWork:   func() { r.maintainer.request(collection) },
 			Stopped:     r.lifetime.ended,
@@ -101,35 +93,6 @@ func newRepository(locked *folder.Folder, keysFor func(collection string) record
 		r.workers.Go(func() { background.run(r.lifetime.ended) })
 	}
 	return r, nil
-}
-
-// checkPlace returns ErrIdentity if the folder of the database is no longer the one that was opened. A copy has the same identity file.
-func (r *repository) checkPlace() error { return identityError(r.folder.CheckPlace()) }
-
-// beginInPlace returns ErrClosed after Close, the error of checkPlace, or a function that must be called when the call ends.
-func (r *repository) beginInPlace() (end func(), err error) {
-	end, err = r.lifetime.begin()
-	if err != nil {
-		return nil, err
-	}
-	if err := r.checkPlace(); err != nil {
-		end()
-		return nil, err
-	}
-	return end, nil
-}
-
-// identityInPlace returns what load does. It returns ErrIdentity if the identity file can be that of another folder, because this one was
-// replaced.
-func (r *repository) identityInPlace(load func() (*identity.File, error)) (*identity.File, error) {
-	if err := r.checkPlace(); err != nil {
-		return nil, err
-	}
-	file, err := load()
-	if replaced := r.checkPlace(); replaced != nil {
-		return nil, replaced
-	}
-	return file, err
 }
 
 func (r *repository) inCollection(do func(opened *shelf.Shelf) error) func(collection string) error {
@@ -208,13 +171,6 @@ func checkSize(length int) error {
 	return nil
 }
 
-func (r *repository) checkWritable() error {
-	if r.isReadOnly {
-		return ErrReadOnly
-	}
-	return nil
-}
-
 func (r *repository) read(collection, id string) (Document, error) {
 	end, err := r.lifetime.begin()
 	if err != nil {
@@ -283,7 +239,7 @@ func (r *repository) change(
 		return Document{}, err
 	}
 	defer end()
-	if err := errors.Join(r.checkWritable(), checkID(id), checkSize(len(data))); err != nil {
+	if err := errors.Join(checkID(id), checkSize(len(data))); err != nil {
 		return Document{}, fmt.Errorf("writing to collection %q: %w", collection, err)
 	}
 	var document Document
@@ -305,57 +261,15 @@ func (r *repository) delete(collection, id string) error {
 		return err
 	}
 	defer end()
-	if err := errors.Join(r.checkWritable(), checkID(id)); err != nil {
+	if err := checkID(id); err != nil {
 		return fmt.Errorf("deleting from collection %q: %w", collection, err)
 	}
-	isDeleted, err := r.remove(collection, id)
-	if err == nil && !isDeleted {
-		r.changes.announce(DocumentName{Collection: collection, ID: id})
-	}
-	return err
-}
-
-// remove reports whether there was such a document.
-func (r *repository) remove(collection, id string) (isDeleted bool, err error) {
 	err = r.use(collection, r.folder.Collection, func(opened *shelf.Shelf) error { return opened.Delete(id) })
 	if errors.Is(err, ErrNotFound) {
-		return false, nil
+		r.changes.announce(collection)
+		return nil
 	}
-	return err == nil, explain(collection, err)
-}
-
-// storeCopy takes over a document of another database as it is. It is called while a call of the lifetime is running.
-func (r *repository) storeCopy(document Document) error {
-	if err := errors.Join(checkID(document.ID), checkSize(len(document.Data))); err != nil {
-		return fmt.Errorf("storing in collection %q: %w", document.Collection, err)
-	}
-	if !json.Valid(document.Data) {
-		return fmt.Errorf("storing document %s/%s: its data is not JSON", document.Collection, document.ID)
-	}
-	err := r.use(document.Collection, r.folder.CreateCollection, func(opened *shelf.Shelf) error {
-		return opened.Store(shelf.Document{ID: document.ID, Time: document.UpdatedAt, Data: document.Data})
-	})
-	return explain(document.Collection, err)
-}
-
-// removeCopy is called while a call of the lifetime is running.
-func (r *repository) removeCopy(collection, id string) error {
-	if err := checkID(id); err != nil {
-		return fmt.Errorf("removing from collection %q: %w", collection, err)
-	}
-	_, err := r.remove(collection, id)
-	return err
-}
-
-// settle ends the damage of a part of a collection. It tells the listeners, because a query that failed has a result now although no document
-// changed. It is called while a call of the lifetime is running.
-func (r *repository) settle(damage *DamageError) error {
-	err := r.use(damage.Collection, r.folder.Collection, func(opened *shelf.Shelf) error { return opened.Settle(damage.stored()) })
-	if err != nil {
-		return explain(damage.Collection, err)
-	}
-	r.changes.announce(DocumentName{Collection: damage.Collection})
-	return nil
+	return explain(collection, err)
 }
 
 // list returns all documents of a collection in the order of their IDs. It asks ended before each document, and returns its error if there

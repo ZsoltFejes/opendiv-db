@@ -368,41 +368,6 @@ func TestTimeIsNotedOnceAnHour(t *testing.T) {
 	})
 }
 
-// A backup neither counts nor removes, whatever its settings are. As the main copy, it goes on where the time was.
-func TestGracePeriodInReplica(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		d := newDisk()
-		config := Config{Path: "/db", KeepDeleted: 3 * day}
-		database := openInside(t, d, config)
-		for _, name := range []string{"Fruits", "Herbs"} {
-			writeInside(t, database, name, "apple", 1)
-			deleteInside(t, database, name)
-		}
-		time.Sleep(2 * day)
-		closeInside(t, database)
-		config.KeepDeleted = day // It would be over.
-		copied, err := openDatabase(d, config, access{isReadOnly: true, check: isUsable})
-		if err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(30 * day)
-		synctest.Wait()
-		if countDataFiles(t, d, "Fruits") == 0 {
-			t.Error("the backup removed the files")
-		}
-		if err := copied.close(); err != nil {
-			t.Fatal(err)
-		}
-		config.KeepDeleted = 3 * day
-		database = openInside(t, d, config)
-		expectLeft(t, d, database, "Fruits", day)
-		time.Sleep(day)
-		expectRemoved(t, d, database, "Fruits")
-		expectRemoved(t, d, database, "Herbs")
-		closeInside(t, database)
-	})
-}
-
 // The database can be closed or lose its power at any moment while the time ends.
 func TestEveryInterruptionOfTheEnd(t *testing.T) {
 	for _, isPowerFailure := range []bool{false, true} {
@@ -680,7 +645,7 @@ func TestCollectionClosesWhileItIsMaintained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := opened.Refusal(); err != nil {
+	if err := opened.Flush(); err != nil {
 		t.Errorf("the collection refuses changes: %v", err)
 	}
 	deleteInside(t, database, "Fruits")

@@ -17,17 +17,11 @@ func TestCloseEndsEverything(t *testing.T) {
 		write(t, fruits, "apple", 1)
 		subscription := subscribe(t, fruits)
 		expectResult(t, subscription, "apple")
-		waitingChanges, undrained := database.WatchChanges(), database.WatchChanges()
-		write(t, database.Collection("Vegetables"), "leek", 1)
-		expectNames(t, waitingChanges, "Vegetables/leek")
 
 		var waiting sync.WaitGroup
 		for name, wait := range map[string]func() error{
-			"Subscription.Next":        func() error { _, err := subscription.Next(t.Context()); return err },
-			"a second call of it":      func() error { _, err := subscription.Next(t.Context()); return err },
-			"Changes.Next":             func() error { _, err := waitingChanges.Next(t.Context()); return err },
-			"Changes.Drained":          func() error { return undrained.Drained(t.Context()) },
-			"a second one with others": func() error { return undrained.Drained(t.Context()) },
+			"Subscription.Next":   func() error { _, err := subscription.Next(t.Context()); return err },
+			"a second call of it": func() error { _, err := subscription.Next(t.Context()); return err },
 		} {
 			waiting.Go(func() {
 				if err := wait(); !errors.Is(err, opendivdb.ErrClosed) || errors.Is(err, opendivdb.ErrSubscriptionClosed) {
@@ -46,7 +40,7 @@ func TestNothingWorksAfterClose(t *testing.T) {
 	database := open(t, config)
 	fruits := database.Collection("Fruits")
 	apple := write(t, fruits, "apple", 1)
-	subscription, changes := subscribe(t, fruits), database.WatchChanges()
+	subscription := subscribe(t, fruits)
 	write(t, fruits, "pear", 1)
 	closeNow(t, database)
 	closeNow(t, database) // The second call does nothing.
@@ -66,14 +60,11 @@ func TestNothingWorksAfterClose(t *testing.T) {
 		"Check":              fruits.Check,
 		"Collections":        func() error { _, err := database.Collections(); return err },
 		"UnlistedFolders":    func() error { _, err := database.UnlistedFolders(); return err },
-		"Source":             func() error { _, err := database.Source(); return err },
 		"DeleteCollection":   func() error { return database.DeleteCollection("Fruits") },
 		"RestoreCollection":  func() error { return database.RestoreCollection("Fruits") },
 		"DeletedCollections": func() error { _, err := database.DeletedCollections(); return err },
 		"Subscribe":          func() error { _, err := fruits.Subscribe(); return err },
 		"Subscription.Next":  func() error { _, err := subscription.Next(t.Context()); return err },
-		"Changes.Next":       func() error { _, err := changes.Next(t.Context()); return err },
-		"later changes":      func() error { _, err := database.WatchChanges().Next(t.Context()); return err },
 	} {
 		if err := use(); !errors.Is(err, opendivdb.ErrClosed) || errors.Is(err, opendivdb.ErrNotFound) {
 			t.Errorf("%s returned %v, want ErrClosed", name, err)
@@ -92,36 +83,6 @@ func firstError(collection *opendivdb.Collection) error {
 		return err
 	}
 	return nil
-}
-
-func TestCloseReplica(t *testing.T) {
-	config := opendivdb.Config{Path: t.TempDir()}
-	replica := openReplica(t, config)
-	apple := newDocument("Fruits", "apple", `1`)
-	store(t, replica, apple)
-	if err := replica.Database().Close(); !errors.Is(err, opendivdb.ErrReplica) {
-		t.Errorf("Close of the database returned %v, want ErrReplica", err)
-	}
-	expectDocument(t, replica.Database(), apple)
-	closeNow(t, replica)
-	closeNow(t, replica)
-	before := contents(t, config.Path)
-	for name, use := range map[string]func() error{
-		"Store":    func() error { return replica.Store(newDocument("Fruits", "apple", `2`)) },
-		"Remove":   func() error { return replica.Remove("Fruits", "apple") },
-		"Follow":   func() error { return replica.Follow("main", opendivdb.Position{Run: "first", Count: 1}) },
-		"Keep":     func() error { return replica.Keep("Fruits") },
-		"Release":  func() error { return replica.Release("Fruits") },
-		"Settle":   func() error { return replica.Settle(&opendivdb.DamageError{Collection: "Fruits"}) },
-		"Check":    replica.Check,
-		"Document": func() error { _, err := replica.Database().Collection("Fruits").Document("apple"); return err },
-	} {
-		if err := use(); !errors.Is(err, opendivdb.ErrClosed) {
-			t.Errorf("%s returned %v, want ErrClosed", name, err)
-		}
-	}
-	expectUnchanged(t, config.Path, before)
-	expectDocument(t, openReplica(t, config).Database(), apple)
 }
 
 // All can be going on for long, for example while a server sends the documents, so Close does not wait for it. It must not look as if there

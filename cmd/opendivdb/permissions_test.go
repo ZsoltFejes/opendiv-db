@@ -10,15 +10,10 @@ import (
 // Without this, every user of the computer could read a database without encryption. The certificate is for everybody.
 func TestOnlyTheOwnerCanReadTheDatabase(t *testing.T) {
 	t.Parallel()
-	main := newSystem(t, strings.Replace(mainSettings, `"certificate"`, `"for/clients"`, 1))
+	main := newSystem(t, strings.Replace(testSettings, `"certificate"`, `"for/clients"`, 1))
 	serving := main.start("serve")
-	other := followed(t, serving)
-	copying := other.start("backup")
-	copying.waitFor("up to date for the first time")
 	main.write(main.connectWith(serving, "for/clients"), "Fruits", "apple")
 	serving.stop()
-	copying.waitFor("nothing can be copied")
-	copying.stop()
 
 	private := func(entry fs.DirEntry) fs.FileMode {
 		if entry.IsDir() {
@@ -27,7 +22,6 @@ func TestOnlyTheOwnerCanReadTheDatabase(t *testing.T) {
 		return 0o600
 	}
 	expectPermissions(t, main.data(), private, 4)
-	expectPermissions(t, other.data(), private, 4)
 	expectPermissions(t, filepath.Join(main.folder, "for"), func(entry fs.DirEntry) fs.FileMode {
 		switch {
 		case entry.IsDir():

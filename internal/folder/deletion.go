@@ -27,7 +27,7 @@ var errRestorable = fmt.Errorf("%w", ErrDeleted)
 type Deletion struct {
 	Name      string
 	DeletedAt time.Time
-	// Passed is for how long the database was open since the deletion. In a replica, and while files are being removed, it stays as it is.
+	// Passed is for how long the database was open since the deletion. While files are being removed, it stays as it is.
 	Passed time.Duration
 	// IsRemoving is true if the time is over in which the collection can be restored, and some of its files can be there.
 	IsRemoving bool
@@ -44,22 +44,22 @@ const longestCount = 5 * time.Second
 // deletion is what a collection keeps in memory while it is deleted. It is never changed.
 type deletion struct {
 	// entry is what the list had at the moment since. Because neither changes, no time counts twice, however often it is noted.
-	entry    register.Entry
-	since    time.Time
-	isPaused bool
+	entry register.Entry
+	since time.Time
 }
 
 func (d *deletion) isRemoving() bool { return d.entry.State == register.Removing }
 
+// passedNow returns how much of the time for restoring has passed. It is over when the files are being removed, so no more is counted then.
 func (d *deletion) passedNow() time.Duration {
-	if d.isPaused {
+	if d.isRemoving() {
 		return d.entry.Passed
 	}
 	return d.entry.Passed + time.Since(d.since)
 }
 
-func (f *Folder) newDeletion(entry register.Entry) *deletion {
-	return &deletion{entry: entry, since: time.Now(), isPaused: f.isReplica || entry.State == register.Removing}
+func newDeletion(entry register.Entry) *deletion {
+	return &deletion{entry: entry, since: time.Now()}
 }
 
 // deletedErrorOf returns the error for whoever uses a deleted collection.
@@ -167,7 +167,7 @@ func (d *deletion) named(name string) Deletion {
 }
 
 // NoteTime writes down for how long each collection has been deleted, because only that counts after the program has ended. Close does it
-// too. If nothing is deleted, and in a replica, it does nothing.
+// too. If nothing is deleted, it does nothing.
 func (f *Folder) NoteTime() error {
 	if !f.isOpened() || len(f.Deletions()) == 0 {
 		return nil
@@ -216,8 +216,7 @@ func (f *Folder) SettleList() error {
 	return f.list.Settle()
 }
 
-// expects reports whether there must be a collection with this name, because it was in use and nobody deleted it. That is the same
-// in a replica: copying the collection again would hide that something is missing, and maybe fill the place of a volume that is away.
+// expects reports whether there must be a collection with this name, because it was in use and nobody deleted it.
 func (f *Folder) expects(name string) bool { return f.list.Entry(name).IsExpected() }
 
 func (f *Folder) notifyChange(name string) {
@@ -248,10 +247,7 @@ func (c *collection) delete() error {
 	case !c.exists(before):
 		return missingError(c.name)
 	}
-	listed := f.list.Entry(c.name)
-	entry := register.Entry{
-		State: register.Deleted, IsNew: listed.IsNew, DeletedAt: time.Now().Round(0).UTC(), FinalDeletedAt: listed.FinalDeletedAt,
-	}
+	entry := register.Entry{State: register.Deleted, IsNew: f.list.Entry(c.name).IsNew, DeletedAt: time.Now().Round(0).UTC()}
 	c.describe(&entry)
 	if err := c.beginDeletion(entry); err != nil {
 		return fmt.Errorf("deleting collection %q: %w", c.name, err)
@@ -293,7 +289,7 @@ func (c *collection) beginDeletion(entry register.Entry) error {
 	if err := f.setEntry(c.name, entry); err != nil {
 		return err
 	}
-	deleted := f.newDeletion(entry)
+	deleted := newDeletion(entry)
 	c.latest.Store(&attempt{err: deletedErrorOf(c.name, deleted), found: c.latest.Load().found, deletion: deleted})
 	f.notifyChange(c.name)
 	return nil
@@ -334,7 +330,7 @@ func (c *collection) restore() error {
 
 // endDeletion brings a collection back that has this entry. It is called with opening held.
 func (c *collection) endDeletion(deleted register.Entry) error {
-	restored := register.Entry{State: register.Live, IsNew: deleted.IsNew, ID: deleted.ID, FinalDeletedAt: deleted.FinalDeletedAt}
+	restored := register.Entry{State: register.Live, IsNew: deleted.IsNew, ID: deleted.ID}
 	if err := c.folder.setEntry(c.name, restored); err != nil {
 		return err
 	}
@@ -366,20 +362,20 @@ func (c *collection) remove(isOver func(deleted Deletion) bool) error {
 	return nil
 }
 
-// removeFiles removes the files of a deleted collection, which makes its deletion final. It is called with opening held. Until it is done, the
-// collection stays deleted for everybody, so nobody creates another one in the same folder.
+// removeFiles removes the files of a deleted collection for ever. It is called with opening held. Until it is done, the collection stays deleted
+// for everybody, so nobody creates another one in the same folder.
 func (c *collection) removeFiles(deleted *deletion) error {
 	f, entry := c.folder, deleted.entry
-	entry.State, entry.Passed, entry.FinalDeletedAt = register.Removing, deleted.passedNow(), entry.DeletedAt
+	entry.State, entry.Passed = register.Removing, deleted.passedNow()
 	if err := f.setEntry(c.name, entry); err != nil {
 		return err
 	}
 	setRemoving := func(reason error) {
-		c.latest.Store(&attempt{err: deletedError(c.name, reason), deletion: f.newDeletion(entry)})
+		c.latest.Store(&attempt{err: deletedError(c.name, reason), deletion: newDeletion(entry)})
 	}
 	setRemoving(nil)
 	setGone := func() error {
-		return f.setEntry(c.name, register.Entry{State: register.Gone, DeletedAt: entry.DeletedAt, FinalDeletedAt: entry.DeletedAt})
+		return f.setEntry(c.name, register.Entry{State: register.Gone, DeletedAt: entry.DeletedAt})
 	}
 	err := withoutPanic(func() error {
 		if f.isGone(c.name) { // Its path can lead to a collection with a similar name.
