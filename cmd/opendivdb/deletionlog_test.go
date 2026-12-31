@@ -82,7 +82,7 @@ func (s *system) changeDeleted(change func(name string, entry *register.Entry)) 
 
 func TestDeletionsAreLogged(t *testing.T) {
 	t.Parallel()
-	main := newSystem(t, withoutBackup)
+	main := newSystem(t, testSettings)
 	serving := main.serve()
 	database := main.connect(serving)
 	for _, collection := range []string{"Fruits", "Herbs"} {

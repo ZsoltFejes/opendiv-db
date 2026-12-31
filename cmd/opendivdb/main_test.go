@@ -27,18 +27,26 @@ func TestWrongCommand(t *testing.T) {
 			t.Errorf("%q printed %q", arguments, output.String())
 		}
 	}
+	for _, command := range []string{"start", "backup", "promote"} {
+		checkError(t, run([]string{command, "--config", "a.yml"}, io.Discard), "this command does not exist")
+	}
 }
 
 func TestUsage(t *testing.T) {
-	for _, arguments := range [][]string{{"help"}, {"--help"}, {"-h"}, {"serve", "--help"}, {"backup", "-h"}, {"promote", "--config", "x", "-help"}, {"delete-collection", "-h"}} {
+	for _, arguments := range [][]string{{"help"}, {"--help"}, {"-h"}, {"serve", "--help"}, {"rebuild-list", "--config", "x", "-help"}, {"delete-collection", "-h"}} {
 		var output strings.Builder
 		if err := run(arguments, &output); err != nil {
 			t.Errorf("%q returned %v", arguments, err)
 		}
-		for _, command := range []string{"serve", "backup", "promote", "rebuild-list", "collections", "delete-collection", "restore-collection", "version"} {
+		for _, command := range []string{"serve", "rebuild-list", "collections", "delete-collection", "restore-collection", "version"} {
 			if !strings.Contains(output.String(), "opendivdb "+command) {
 				t.Errorf("%q does not explain %s: %s", arguments, command, output.String())
 			}
+		}
+	}
+	for _, word := range []string{"backup", "promote"} {
+		if strings.Contains(usage, word) {
+			t.Errorf("the usage has the word %q", word)
 		}
 	}
 }
@@ -52,8 +60,8 @@ func TestWrongArguments(t *testing.T) {
 		{nil, "command"},
 		{[]string{secret}, "command"},
 		{[]string{"serve"}, "--config"},
-		{[]string{"backup"}, "--config"},
-		{[]string{"promote", "--config"}, "--config"},
+		{[]string{"rebuild-list"}, "--config"},
+		{[]string{"rebuild-list", "--config"}, "--config"},
 		{[]string{"serve", "--config", ""}, "--config"},
 		{[]string{"serve", "--config", "a.yml", secret}, "--config"},
 		{[]string{"serve", secret}, "--config"},
@@ -74,7 +82,7 @@ func TestWrongArguments(t *testing.T) {
 			t.Errorf("%q printed %q", wrong.arguments, output.String())
 		}
 	}
-	for _, command := range []string{"serve", "backup", "promote", "rebuild-list", "collections"} {
+	for _, command := range []string{"serve", "rebuild-list", "collections"} {
 		checkError(t, run([]string{command, "--config", "missing.yml"}, io.Discard), "missing.yml")
 	}
 	for _, command := range []string{"delete-collection", "restore-collection"} {

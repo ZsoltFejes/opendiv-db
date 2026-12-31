@@ -74,22 +74,14 @@ func sameFolder(a, b string) bool {
 // folderProblem explains why the folder of a database cannot be opened. It shows neither a path that does not exist, because
 // that is a value from the settings, nor the error of a document, because that can have a part of its content in it.
 func folderProblem(err error) error {
-	const folder = "the folder in database.path "
 	switch {
 	case errors.Is(err, opendivdb.ErrInUse):
-		return fmt.Errorf(folder+`is used by another program, for example "opendivdb serve" or "opendivdb backup". Stop that first: %w`, opendivdb.ErrInUse)
+		return fmt.Errorf(`the folder in database.path is used by another program, for example "opendivdb serve". Stop that first: %w`, opendivdb.ErrInUse)
 	case errors.Is(err, opendivdb.ErrWrongKey):
 		return wrongKeyProblem(opendivdb.ErrWrongKey)
-	case errors.Is(err, opendivdb.ErrReplica):
-		return fmt.Errorf(folder+`belongs to a backup. If this system should take over, stop the backup and use "opendivdb promote" first: %w`, opendivdb.ErrReplica)
-	case errors.Is(err, opendivdb.ErrNotReplica):
-		return fmt.Errorf(folder+"cannot be used for a backup. It must be empty, or have been used for a backup before: %w", opendivdb.ErrNotReplica)
-	// Before ErrIdentity, because both are true if another folder is in the place of the database, and then no file is damaged. Only the text
-	// around the reason names the collection that is in the way.
+	// Only the text around the reason names the collection that is in the way.
 	case errors.Is(err, opendivdb.ErrUnavailable):
 		return unusableFolder(errors.New(textWithoutPaths(err)))
-	case errors.Is(err, opendivdb.ErrIdentity):
-		return fmt.Errorf(folder+"cannot be used, because its file .opendivdb-identity is damaged or from another version of the program: %w", opendivdb.ErrIdentity)
 	}
 	return unusableFolder(withoutPath(err))
 }

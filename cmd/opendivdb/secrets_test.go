@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,5 +120,21 @@ func TestSecretInsteadOfFile(t *testing.T) {
 	_, err := testSecret.read(filepath.Join(t.TempDir(), testPassword), environment())
 	if !errors.Is(err, fs.ErrNotExist) || strings.Contains(err.Error(), "horse") {
 		t.Errorf("reading returned %v", err)
+	}
+}
+
+// The place of the database is a value from the settings, which nothing shows. An error can have several paths in it.
+func TestTextWithoutPaths(t *testing.T) {
+	renaming := &os.LinkError{Op: "rename", Old: "/secret/a", New: "/secret/ab", Err: fs.ErrPermission}
+	opening, closing := &fs.PathError{Op: "open", Path: "/secret/a", Err: fs.ErrPermission}, &fs.PathError{Op: "close", Path: "/secret/b", Err: fs.ErrClosed}
+	for want, err := range map[string]error{
+		"not on the disk": errors.New("not on the disk"),
+		"reading the list: open: permission denied":           fmt.Errorf("reading the list: %w", opening),
+		"setting a file aside: rename: permission denied":     fmt.Errorf("setting a file aside: %w", renaming),
+		"open: permission denied\nclose: file already closed": errors.Join(opening, closing),
+	} {
+		if text := textWithoutPaths(err); text != want {
+			t.Errorf("%q is shown as %q, want %q", err, text, want)
+		}
 	}
 }

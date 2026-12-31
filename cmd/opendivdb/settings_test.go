@@ -35,11 +35,6 @@ database:
   flush_writes: true
   memory_limit: 40
   keep_deleted: 30
-
-backup:
-  listen: ":7400"
-  main: "db.example:7400"
-  key_file: "secrets/backup_key"
 `
 
 func writeFile(t testing.TB, content string, path ...string) string {
@@ -100,11 +95,6 @@ func TestAllSettings(t *testing.T) {
 			memoryLimit:       40 << 20,
 			keepDeleted:       30 * 24 * time.Hour,
 		},
-		backup: backupSettings{
-			listen:  ":7400",
-			main:    "db.example:7400",
-			keyFile: filepath.Join(folder, "config", "secrets", "backup_key"),
-		},
 	}
 	if loaded := mustLoad(t, file); !reflect.DeepEqual(loaded, want) {
 		t.Errorf("loadSettings returned\n%+v, want\n%+v", loaded, want)
@@ -127,7 +117,7 @@ func TestNoSettings(t *testing.T) {
 		"empty file":     "",
 		"only a comment": "# address: \":7500\"\n",
 		"only a start":   "---\n",
-		"empty sections": "database:\nbackup:\n  # listen: \":7400\"\n",
+		"empty section":  "database:\n  # path: \"data\"\n",
 	} {
 		file := writeFile(t, content, t.TempDir(), "opendivdb.yml")
 		want := settings{file: file, database: databaseSettings{encrypted: true}}
@@ -139,19 +129,8 @@ func TestNoSettings(t *testing.T) {
 
 func TestAddressForListening(t *testing.T) {
 	for _, address := range []string{":7500", "localhost:7500", "0.0.0.0:7500", "127.0.0.1:0", "[::]:7500", "[fe80::1%en0]:7500", "my_host.example:7500"} {
-		content := fmt.Sprintf("address: %q\nbackup:\n  listen: %q\n", address, address)
-		loaded := mustLoad(t, writeFile(t, content, t.TempDir(), "opendivdb.yml"))
-		if loaded.address != address || loaded.backup.listen != address {
-			t.Errorf("%s is read as %s and %s", address, loaded.address, loaded.backup.listen)
-		}
-	}
-}
-
-func TestAddressOfTheMainCopy(t *testing.T) {
-	for _, address := range []string{"db.example:7400", "127.0.0.1:7400", "[::1]:7400", "[fe80::1%25en0]:7400", "bücher.example:7400"} {
-		loaded := mustLoad(t, writeFile(t, fmt.Sprintf("backup:\n  main: %q\n", address), t.TempDir(), "opendivdb.yml"))
-		if loaded.backup.main != address {
-			t.Errorf("%s is read as %s", address, loaded.backup.main)
+		if loaded, _ := loadText(t, fmt.Sprintf("address: %q\n", address)); loaded.address != address {
+			t.Errorf("%s is read as %s", address, loaded.address)
 		}
 	}
 }
@@ -197,66 +176,57 @@ func TestWrongSettings(t *testing.T) {
 	for content, wanted := range map[string][]string{
 		"\nadress: x":                {"line 2", `"adress"`},
 		"database:\n  pth: x":        {"line 2", `"database.pth"`},
-		"backup:\n  database: {}":    {"line 2", `"backup.database"`},
+		"database:\n  address: x":    {"line 2", `"database.address"`},
 		"path: x":                    {"line 1", `"path"`},
+		"backup:\n  listen: hunter2": {"line 1", `"backup"`},
 		"address: a:1\naddress: b:1": {"line 2", `"address"`, "twice"},
 		"database: {}\ndatabase: {}": {"line 2", `"database"`, "twice"},
-		"backup:\n  main: a:1\n  listen: b:1\n  main: c:1": {"line 4", `"backup.main"`, "twice"},
-		"address: a:1\n---\naddress: b:1":                  {"more than one"},
-		"address: a:1\n---\n[":                             {"not valid YAML", "line 3"},
-		"address: a:1\n]":                                  {"not valid YAML", "line"},
-		"- address":                                        {"line 1"},
-		"address":                                          {"line 1"},
-		"address: 7500":                                    {"line 1", "address", "\":7500\""},
-		"address: [a]":                                     {"address", "\":7500\""},
-		"address: !secret a":                               {"address", "\":7500\""},
-		"address:":                                         {"address", "no value"},
-		`password_file: ""`:                                {"password_file", "no value"},
-		"database:\n  path: ~":                             {"line 2", "database.path", "no value"},
-		"database: data":                                   {"database"},
-		"server_names: db.example":                         {"server_names", "list"},
-		"server_names: [a, [b]]":                           {"server_names", "text"},
-		`server_names: [a, ""]`:                            {"server_names", "no value"},
-		"server_names:":                                    {"server_names", "no value"},
-		"max_document_size: -1":                            {"max_document_size", "whole number"},
-		"max_connections: -1":                              {"max_connections", "whole number"},
-		"max_connections: 1.5":                             {"max_connections", "whole number"},
-		"max_connections: 99999999999999999999":            {"max_connections", "whole number"},
-		"max_subscriptions: many":                          {"max_subscriptions", "whole number"},
-		"max_subscriptions:":                               {"max_subscriptions", "no value"},
-		"database:\n  memory_limit: -1":                    {"database.memory_limit", "whole number"},
-		"database:\n  memory_limit: 1.5":                   {"database.memory_limit", "whole number"},
-		"database:\n  memory_limit: 8796093022208":         {"database.memory_limit", "too large"},
-		"database:\n  keep_deleted:":                       {"line 2", "database.keep_deleted", "no value"},
-		"database:\n  keep_deleted: 0":                     {"line 2", "database.keep_deleted", "from 1", "never"},
-		"database:\n  keep_deleted: -1":                    {"database.keep_deleted", "from 1", "never"},
-		"database:\n  keep_deleted: 1.5":                   {"database.keep_deleted", "from 1", "never"},
-		"database:\n  keep_deleted: 106752":                {"database.keep_deleted", "from 1 to 106751", "never"},
-		"database:\n  keep_deleted: [never]":               {"database.keep_deleted", "from 1", "never"},
-		"database:\n  encrypted: 0":                        {"database.encrypted", "true or false"},
-		"database:\n  encrypted: \"false\"":                {"database.encrypted", "true or false"},
-		"database:\n  flush_writes: maybe":                 {"database.flush_writes", "true or false"},
-		"backup: &a\n  backup: *a":                         {`"backup.backup"`},
-		"server_names: &a [*a]":                            {"server_names", "text"},
+		"database:\n  path: a\n  encrypted: true\n  path: b": {"line 4", `"database.path"`, "twice"},
+		"address: a:1\n---\naddress: b:1":                    {"more than one"},
+		"address: a:1\n---\n[":                               {"not valid YAML", "line 3"},
+		"address: a:1\n]":                                    {"not valid YAML", "line"},
+		"- address":                                          {"line 1"},
+		"address":                                            {"line 1"},
+		"address: 7500":                                      {"line 1", "address", "\":7500\""},
+		"address: [a]":                                       {"address", "\":7500\""},
+		"address: !secret a":                                 {"address", "\":7500\""},
+		"address:":                                           {"address", "no value"},
+		`password_file: ""`:                                  {"password_file", "no value"},
+		"database:\n  path: ~":                               {"line 2", "database.path", "no value"},
+		"database: data":                                     {"database"},
+		"server_names: db.example":                           {"server_names", "list"},
+		"server_names: [a, [b]]":                             {"server_names", "text"},
+		`server_names: [a, ""]`:                              {"server_names", "no value"},
+		"server_names:":                                      {"server_names", "no value"},
+		"max_document_size: -1":                              {"max_document_size", "whole number"},
+		"max_connections: -1":                                {"max_connections", "whole number"},
+		"max_connections: 1.5":                               {"max_connections", "whole number"},
+		"max_connections: 99999999999999999999":              {"max_connections", "whole number"},
+		"max_subscriptions: many":                            {"max_subscriptions", "whole number"},
+		"max_subscriptions:":                                 {"max_subscriptions", "no value"},
+		"database:\n  memory_limit: -1":                      {"database.memory_limit", "whole number"},
+		"database:\n  memory_limit: 1.5":                     {"database.memory_limit", "whole number"},
+		"database:\n  memory_limit: 8796093022208":           {"database.memory_limit", "too large"},
+		"database:\n  keep_deleted:":                         {"line 2", "database.keep_deleted", "no value"},
+		"database:\n  keep_deleted: 0":                       {"line 2", "database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: -1":                      {"database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: 1.5":                     {"database.keep_deleted", "from 1", "never"},
+		"database:\n  keep_deleted: 106752":                  {"database.keep_deleted", "from 1 to 106751", "never"},
+		"database:\n  keep_deleted: [never]":                 {"database.keep_deleted", "from 1", "never"},
+		"database:\n  encrypted: 0":                          {"database.encrypted", "true or false"},
+		"database:\n  encrypted: \"false\"":                  {"database.encrypted", "true or false"},
+		"database:\n  flush_writes: maybe":                   {"database.flush_writes", "true or false"},
+		"database: &a\n  database: *a":                       {`"database.database"`},
+		"server_names: &a [*a]":                              {"server_names", "text"},
 
-		"address: \"7500\"":                   {"line 1", "address", "\":7500\""},
-		"address: localhost":                  {"address", "port"},
-		"address: \"localhost:\"":             {"address", "port"},
-		"address: a:https":                    {"address", "port"},
-		"address: a:65536":                    {"address", "port"},
-		"address: \"*:7500\"":                 {"address"},
-		"address: 192.168.1.300:7500":         {"address"},
-		"address: a b:7500":                   {"address"},
-		"backup:\n  listen: 7400":             {"backup.listen", "\":7400\""},
-		"backup:\n  main: db.example":         {"line 2", "backup.main", "\"db.example:7400\""},
-		"backup:\n  main: \":7400\"":          {"backup.main", "\"db.example:7400\""},
-		"backup:\n  main: https://a:1":        {"backup.main"},
-		"backup:\n  main: a@b:1":              {"backup.main"},
-		"backup:\n  main: a b:1":              {"backup.main"},
-		"backup:\n  main: a:x":                {"backup.main"},
-		"backup:\n  main: 192.168.1.300:7400": {"backup.main"},
-		"backup:\n  main: a:1/b":              {"backup.main"},
-		"backup:\n  main: ::1:7400":           {"backup.main"},
+		"address: \"7500\"":           {"line 1", "address", "\":7500\""},
+		"address: localhost":          {"address", "port"},
+		"address: \"localhost:\"":     {"address", "port"},
+		"address: a:https":            {"address", "port"},
+		"address: a:65536":            {"address", "port"},
+		"address: \"*:7500\"":         {"address"},
+		"address: 192.168.1.300:7500": {"address"},
+		"address: a b:7500":           {"address"},
 
 		// Zero would silently mean the default, although it looks like none, or like no limit.
 		"max_document_size: 0":         {"line 1", "max_document_size", "at least 1", "default"},
@@ -280,7 +250,6 @@ func TestWrongSettings(t *testing.T) {
 		"database:\n  path: ~somebody/data":     {"line 2", "database.path", "~"},
 		"database:\n  encryption_key_file: ~/a": {"database.encryption_key_file", "~"},
 		"database:\n  salt_file: ~/a":           {"database.salt_file", "~"},
-		"backup:\n  key_file: ~/a":              {"backup.key_file", "~"},
 	} {
 		file := writeFile(t, content, t.TempDir(), "opendivdb.yml")
 		_, err := loadSettings(file)
@@ -305,11 +274,7 @@ func TestWrongSettingsDoNotShowSecrets(t *testing.T) {
 		"address: hunter2 hunter2:7500",
 		"address: a:hunter2",
 		"address: \"hunter2:\"",
-		"backup: {listen: hunter2}",
-		"backup: {main: hunter2}",
-		"backup: {main: hunter2 x:7400}",
-		"backup: {main: \"%hunter2:7400\"}",
-		"backup: {main: hunter2@a:7400}",
+		"backup:\n  listen: hunter2",
 		"password_file: ~hunter2",
 		"password: *hunter2",
 		"password: !hunter2 x",
@@ -335,7 +300,7 @@ func TestWrongSettingsDoNotShowSecrets(t *testing.T) {
 		"database: {memory_limit: !hunter2 5}",
 		"database: {keep_deleted: hunter2}",
 		"server_names: hunter2",
-		"backup:\n  key: hunter2",
+		"database:\n  key: hunter2",
 		"address: a\n---\npassword: *hunter2",
 	} {
 		_, err := loadSettings(writeFile(t, content, t.TempDir(), "opendivdb.yml"))

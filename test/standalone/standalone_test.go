@@ -78,7 +78,7 @@ func runTests(m *testing.M) int {
 		fmt.Printf("removing the image: %v\n%s\n", err, output)
 		code = 1
 	}
-	for _, list := range [][]string{{"container", "ls", "--all"}, {"volume", "ls"}, {"network", "ls"}} {
+	for _, list := range [][]string{{"container", "ls", "--all"}, {"volume", "ls"}} {
 		left, err := tryDocker(longestWait, append(list, "--quiet", "--filter", "label="+label)...)
 		if err != nil || left != "" {
 			fmt.Printf("docker %s: the tests left these behind: %s %v\n", strings.Join(list, " "), left, err)
@@ -101,7 +101,7 @@ func tryDocker(limit time.Duration, arguments ...string) (string, error) {
 	return strings.TrimSpace(string(output)), err
 }
 
-// environment is a network with the containers and volumes of one test.
+// environment has the containers and volumes of one test.
 type environment struct {
 	*testing.T
 	prefix string
@@ -119,12 +119,11 @@ type environment struct {
 func newEnvironment(t *testing.T) *environment {
 	t.Helper()
 	e := &environment{T: t, prefix: run + "-" + strings.ToLower(rand.Text()[:6]) + "-", secrets: make(map[string]string), secretsFolder: t.TempDir(), started: make(map[string]bool)}
-	for _, name := range []string{"password", "encryption_key", "salt", "backup_key"} {
+	for _, name := range []string{"password", "encryption_key", "salt"} {
 		e.secrets[name] = rand.Text()
 		e.writeFile(filepath.Join(e.secretsFolder, name), e.secrets[name]+"\n")
 	}
 	t.Cleanup(e.cleanUp)
-	e.docker("network", "create", "--label", label, e.prefix+"network")
 	return e
 }
 
@@ -145,9 +144,6 @@ func (e *environment) cleanUp() {
 		if output, err := tryDocker(longestWait, "volume", "rm", "--force", volume); err != nil {
 			e.Errorf("removing the volume %s: %v\n%s", volume, err, output)
 		}
-	}
-	if output, err := tryDocker(longestWait, "network", "rm", "--force", e.prefix+"network"); err != nil {
-		e.Errorf("removing the network: %v\n%s", err, output)
 	}
 	if e.Failed() {
 		e.Logf("the logs of the containers:\n%s", e.logs.String())
@@ -172,8 +168,7 @@ func (e *environment) withoutSecrets(text string) string {
 	return text
 }
 
-// system is a computer for the program: its volume, and its settings, which are the same for all commands. If volume is empty,
-// containers are started without one.
+// system is a computer for the program: its volume and its settings. If volume is empty, containers are started without one.
 type system struct {
 	volume         string
 	settingsFolder string
@@ -188,10 +183,6 @@ database:
   encryption_key_file: "/run/secrets/encryption_key"
   salt_file: "/run/secrets/salt"
   flush_writes: true
-backup:
-  listen: ":7400"
-  main: "main:7400"
-  key_file: "/run/secrets/backup_key"
 `
 
 func (e *environment) newSystemWithoutVolume() system {
@@ -210,22 +201,22 @@ func (e *environment) newSystem(name string) system {
 	return created
 }
 
-// start runs a command of the program in a container, which others reach under its name. Only the volume can be written, so a
-// file in another place would be an error. options are for docker run.
-func (e *environment) start(name string, on system, command string, options ...string) {
+// serve runs the database in a container, waits until clients can connect, and returns the address for them. publish is where
+// Docker offers the port on this computer. Only the volume can be written, so a file in another place would be an error.
+func (e *environment) serve(name string, on system, publish string) (address string) {
 	e.Helper()
 	e.containers = append(e.containers, name)
-	arguments := []string{"run", "--detach", "--name", e.prefix + name, "--label", label,
-		"--network", e.prefix + "network", "--network-alias", name,
+	arguments := []string{"run", "--detach", "--name", e.prefix + name, "--label", label, "--publish", publish + ":7500",
 		"--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--stop-timeout", secondsToStop,
 		"--volume", on.settingsFolder + ":/etc/opendivdb:ro",
 		"--volume", e.secretsFolder + ":/run/secrets:ro"}
 	if on.volume != "" {
 		arguments = append(arguments, "--volume", on.volume+":/data")
 	}
-	arguments = append(arguments, options...)
-	e.docker(append(arguments, run, command, "--config", "/etc/opendivdb/opendivdb.yml")...)
+	e.docker(append(arguments, run, "serve", "--config", "/etc/opendivdb/opendivdb.yml")...)
 	e.started[name] = true
+	e.waitFor(name, `msg="clients can connect"`)
+	return e.address(name)
 }
 
 // dataVolume returns the volume of a container, which Docker created if the test did not. It then belongs to the test too.
@@ -235,15 +226,6 @@ func (e *environment) dataVolume(name string) (string, error) {
 		e.volumes = append(e.volumes, volume)
 	}
 	return volume, err
-}
-
-// serve runs the database, waits until clients can connect, and returns the address for them. publish is where Docker offers
-// the port on this computer.
-func (e *environment) serve(name string, on system, publish string) (address string) {
-	e.Helper()
-	e.start(name, on, "serve", "--publish", publish+":7500")
-	e.waitFor(name, `msg="clients can connect"`)
-	return e.address(name)
 }
 
 // address returns where clients outside of Docker reach a container.
@@ -312,8 +294,8 @@ func (e *environment) exitCode(name string) string {
 }
 
 // stop ends the program with docker stop, which kills it after a while. It expects that the program ends by itself and
-// without an error, and that its last line has all the texts.
-func (e *environment) stop(name string, lastLine ...string) {
+// without an error. The container stays.
+func (e *environment) stop(name string) {
 	e.Helper()
 	started := time.Now()
 	e.docker("stop", e.prefix+name)
@@ -321,13 +303,6 @@ func (e *environment) stop(name string, lastLine ...string) {
 	if code := e.exitCode(name); code != "0" {
 		e.Errorf("%s ended with exit code %s", name, code)
 	}
-	last := e.docker("logs", "--tail", "1", e.prefix+name)
-	for _, text := range lastLine {
-		if !strings.Contains(last, text) {
-			e.Errorf("the last line of %s is %q, want %q in it", name, e.withoutSecrets(last), text)
-		}
-	}
-	e.remove(name)
 }
 
 // kill ends the program without giving it a chance to do anything. The container stays.
@@ -337,18 +312,6 @@ func (e *environment) kill(name string) {
 	if code := e.exitCode(name); code != "137" {
 		e.Errorf("%s ended with exit code %s instead of being killed", name, code)
 	}
-}
-
-// promote makes the backup on a system an ordinary database, in a container only for this.
-func (e *environment) promote(on system) {
-	e.Helper()
-	const name = "promote"
-	e.start(name, on, "promote")
-	e.waitFor(name, "The backup is an ordinary database now.")
-	if code := e.docker("wait", e.prefix+name); code != "0" {
-		e.Errorf("promote ended with exit code %s", code)
-	}
-	e.remove(name)
 }
 
 // certificate copies the certificate out of a container that serves, and returns the file for the clients.
@@ -490,8 +453,10 @@ func TestClientsSeeChangesOfEachOther(t *testing.T) {
 	for _, subscription := range subscriptions {
 		e.waitForResult(subscription, map[string]string{"second": testContent})
 	}
-	// This takes 4 seconds, because the program waits for a backup that never comes.
-	e.stop("main", "could not confirm that a backup has every change")
+	e.stop("main")
+	if log := e.docker("logs", e.prefix+"main"); strings.Contains(log, "backup") {
+		t.Errorf("the log speaks of a backup:\n%s", e.withoutSecrets(log))
+	}
 }
 
 // The second container has another name of its machine and only the volume in common with the first one. The clients still accept
@@ -555,40 +520,6 @@ func TestContainerIsRestarted(t *testing.T) {
 	e.expectDocument(e.connect(e.address("main"), certificateFile)[0], "Room", "first", testContent)
 }
 
-// The backup compares both copies after each start, so it must have everything that was confirmed before when it is up to date
-// for the first time after it.
-func TestBackupIsKilledAndStartedAgain(t *testing.T) {
-	e := newEnvironment(t)
-	main, other := e.newSystem("main"), e.newSystem("other")
-	database := e.connect(e.serve("main", main, anyPort), e.certificate("main"))[0]
-	changes := make(histories)
-	write := func(number int, value string) {
-		e.write(database, "Room", fmt.Sprint(number), value)
-		changes.record("Room", fmt.Sprint(number), `"`+value+`"`, nil)
-	}
-	for number := range 30 {
-		write(number, testContent)
-	}
-	e.start("backup", other, "backup")
-	e.waitFor("backup", "up to date for the first time since the start", "not_copied=0")
-
-	e.kill("backup")
-	for number := range 10 {
-		write(number, testContent+" changed")
-		e.delete(database, "Room", fmt.Sprint(10+number))
-		changes.record("Room", fmt.Sprint(10+number), "", nil)
-		write(30+number, testContent)
-	}
-	e.docker("start", e.prefix+"backup")
-	e.waitForLines("backup", 2, "up to date for the first time since the start", "not_copied=0")
-	e.kill("main")
-	e.stop("backup", "msg=stopping")
-
-	e.promote(other)
-	promoted := e.connect(e.serve("promoted", other, anyPort), e.certificate("promoted"))
-	e.expectDocuments(promoted[0], changes, (*history).possible)
-}
-
 // history has all values that a document had or can have had, from first to last. "" means that there was none.
 type history struct {
 	values []string
@@ -620,9 +551,8 @@ func (h histories) record(collection, id, value string, err error) {
 	document.isConfirmed = err == nil
 }
 
-// changeUntilFailure adds, replaces and deletes documents in a collection that nobody else uses, until a change fails. It
-// pauses in between, because a backup cannot keep up with clients that never do. confirmed is called for each change that
-// succeeded.
+// changeUntilFailure adds, replaces and deletes documents in a collection that nobody else uses, until a change fails. confirmed
+// is called for each change that succeeded.
 func changeUntilFailure(ctx context.Context, database *client.Database, collection string, confirmed func()) histories {
 	changes := make(histories)
 	documents := database.Collection(collection)
@@ -645,7 +575,6 @@ func changeUntilFailure(ctx context.Context, database *client.Database, collecti
 			return changes
 		}
 		confirmed()
-		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -693,9 +622,9 @@ func (e *environment) startChanging(clients [2]*client.Database) (wait func() hi
 	}
 }
 
-// expectDocuments compares the documents of the collections in expected with the values that allowed returns for each. It returns
-// how many have another value than the last one.
-func (e *environment) expectDocuments(database *client.Database, expected histories, allowed func(*history) []string) (outdated int) {
+// expectDocuments expects exactly the documents in expected, each with the last value that was confirmed, or with that of a later change
+// that failed.
+func (e *environment) expectDocuments(database *client.Database, expected histories) {
 	e.Helper()
 	ctx, cancel := context.WithTimeout(e.Context(), longestWait)
 	defer cancel()
@@ -708,72 +637,28 @@ func (e *environment) expectDocuments(database *client.Database, expected histor
 		for id, document := range documents {
 			value := found[id]
 			delete(found, id)
-			if !slices.Contains(allowed(document), value) {
-				e.Errorf("%s/%s is %q, want one of %q", collection, id, value, allowed(document))
-			}
-			if value != document.values[len(document.values)-1] {
-				outdated++
+			if !slices.Contains(document.possible(), value) {
+				e.Errorf("%s/%s is %q, want one of %q", collection, id, value, document.possible())
 			}
 		}
 		if len(found) > 0 {
 			e.Errorf("nobody wrote these documents in %s: %v", collection, found)
 		}
 	}
-	return outdated
 }
 
-// The backup compares both copies after it has started, so it has every document from before when it is up to date for the first
-// time. Those must all be there. Of what the clients change afterwards until the main copy is killed, the backup can have any
-// state that there was, because nobody waited for it.
-func TestMainCopyIsLost(t *testing.T) {
+// Every change that a client got confirmed must be there after the next start, although the clients go on until the server stops.
+func TestConfirmedChangesSurviveStop(t *testing.T) {
 	e := newEnvironment(t)
-	main, other := e.newSystem("main"), e.newSystem("other")
-	address := e.serve("main", main, anyPort)
-	clients := e.connect(address, e.certificate("main"))
-	before := make(histories)
-	for number := range 100 {
-		id, value := fmt.Sprint(number), fmt.Sprintf("%s %d", testContent, number)
-		e.write(clients[number%2], "Before", id, value)
-		before.record("Before", id, `"`+value+`"`, nil)
-	}
-	e.start("backup", other, "backup")
-	e.waitFor("backup", "up to date for the first time since the start", "not_copied=0")
-
-	wait := e.startChanging(clients)
-	e.kill("main")
-	e.remove("main")
+	address := e.serve("main", e.newSystem("main"), anyPort)
+	certificateFile := e.certificate("main")
+	wait := e.startChanging(e.connect(address, certificateFile))
+	e.stop("main")
 	changes := wait()
-	e.docker("volume", "rm", main.volume)
-	e.waitFor("backup", "nothing can be copied at the moment")
-	e.stop("backup", "msg=stopping")
 
-	e.promote(other)
-	promoted := e.connect(e.serve("promoted", other, anyPort), e.certificate("promoted"))
-	e.expectDocuments(promoted[0], before, (*history).possible)
-	outdated := e.expectDocuments(promoted[1], changes, func(document *history) []string { return document.values })
-	t.Logf("%d documents did not have their last state", outdated)
-
-	subscription := e.subscribe(promoted[1], "Afterwards")
-	e.write(promoted[0], "Afterwards", "first", testContent)
-	e.waitForResult(subscription, map[string]string{"first": testContent})
-}
-
-// Every change that a client got confirmed must be in the promoted backup, although the clients go on until the main copy stops.
-func TestPlannedSwitchOver(t *testing.T) {
-	e := newEnvironment(t)
-	main, other := e.newSystem("main"), e.newSystem("other")
-	address := e.serve("main", main, anyPort)
-	clients := e.connect(address, e.certificate("main"))
-	e.start("backup", other, "backup")
-	e.waitFor("backup", "up to date for the first time since the start", "not_copied=0")
-
-	wait := e.startChanging(clients)
-	e.stop("main", "a connected backup has every change that could be copied")
-	changes := wait()
-	e.stop("backup", "msg=stopping", "not_copied=0")
-
-	e.promote(other)
-	promoted := e.connect(e.serve("promoted", other, anyPort), e.certificate("promoted"))
-	e.expectDocuments(promoted[0], changes, (*history).possible)
-	e.write(promoted[1], "Afterwards", "first", testContent)
+	e.docker("start", e.prefix+"main")
+	e.waitForLines("main", 2, `msg="clients can connect"`)
+	// Docker can have chosen another port.
+	database := e.connect(e.address("main"), certificateFile)[0]
+	e.expectDocuments(database, changes)
 }

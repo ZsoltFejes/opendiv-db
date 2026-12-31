@@ -25,7 +25,6 @@ var (
 	passwordSource      = secretSource{name: "the password", setting: "password_file", variable: "OPENDIVDB_PASSWORD"}
 	encryptionKeySource = secretSource{name: "the encryption key", setting: "database.encryption_key_file", variable: "OPENDIVDB_ENCRYPTION_KEY"}
 	saltSource          = secretSource{name: "the salt", setting: "database.salt_file", variable: "OPENDIVDB_SALT"}
-	backupKeySource     = secretSource{name: "the key of the backup", setting: "backup.key_file", variable: "OPENDIVDB_BACKUP_KEY"}
 )
 
 // origin names the places where the secret can come from, for errors about its value.

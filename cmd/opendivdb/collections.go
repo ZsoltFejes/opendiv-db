@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -47,6 +48,24 @@ func collectionsCommand(file string, output io.Writer) error {
 		return printTo(output, strings.TrimPrefix(listing("Collections:", inUse)+listing("Deleted collections:", restorable), "\n"))
 	})
 }
+
+// listing returns a paragraph with a line for each entry, or nothing if there are none.
+func listing(heading string, entries []string) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	return "\n" + heading + "\n- " + strings.Join(entries, "\n- ") + "\n"
+}
+
+func quoted(names []string) []string {
+	texts := make([]string, 0, len(names))
+	for _, name := range names {
+		texts = append(texts, strconv.Quote(name))
+	}
+	return texts
+}
+
+func shownTime(moment time.Time) string { return moment.UTC().Format("2006-01-02 15:04 UTC") }
 
 // shownDuration leaves out a part of an hour, so that nobody expects too much of the time that is left.
 func shownDuration(left time.Duration) string {

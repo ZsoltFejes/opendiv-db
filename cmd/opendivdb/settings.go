@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -36,7 +35,6 @@ type settings struct {
 	maxConnections   int
 	maxSubscriptions int
 	database         databaseSettings
-	backup           backupSettings
 }
 
 type databaseSettings struct {
@@ -50,14 +48,6 @@ type databaseSettings struct {
 	memoryLimit int64
 	// keepDeleted is zero if it is not in the file.
 	keepDeleted time.Duration
-}
-
-type backupSettings struct {
-	// listen is where the main copy waits for backups.
-	listen string
-	// main is where a backup finds the main copy.
-	main    string
-	keyFile string
 }
 
 // loadSettings reads a settings file. It returns an error for everything in it that has no meaning. What is missing is
@@ -121,7 +111,7 @@ type reader func(key string, value *yaml.Node) error
 
 func (s *settings) readers() reader {
 	return section(map[string]reader{
-		"address":            address(&s.address, canListen, `a port such as ":7500", or an address of this computer with a port such as "localhost:7500"`),
+		"address":            address(&s.address),
 		"password_file":      s.path(&s.passwordFile),
 		"certificate":        s.path(&s.certificate),
 		"certificate_key":    s.path(&s.certificateKey),
@@ -138,11 +128,6 @@ func (s *settings) readers() reader {
 			"flush_writes":        yesOrNo(&s.database.flushWrites),
 			"memory_limit":        megabytes(&s.database.memoryLimit),
 			"keep_deleted":        daysOrNever(&s.database.keepDeleted),
-		}),
-		"backup": section(map[string]reader{
-			"listen":   address(&s.backup.listen, canListen, `a port such as ":7400", or an address of this computer with a port such as "localhost:7400"`),
-			"main":     address(&s.backup.main, canConnect, `the name or IP address of the main copy with a port, such as "db.example:7400"`),
-			"key_file": s.path(&s.backup.keyFile),
 		}),
 	})
 }
@@ -219,15 +204,15 @@ func text(destination *string) reader {
 	}
 }
 
-// address reads a text that valid accepts. The packages would notice a wrong one too, but show it in their errors.
-func address(destination *string, valid func(address string) bool, description string) reader {
+// address reads where to listen. net.Listen would notice a wrong address too, but show it in its error.
+func address(destination *string) reader {
 	return func(key string, value *yaml.Node) error {
 		value = target(value)
 		if isNull(value) {
 			return noValue(key, value)
 		}
-		if !isText(value) || !valid(value.Value) {
-			return wrongValue(key, value, "must be "+description+", in quotes")
+		if !isText(value) || !canListen(value.Value) {
+			return wrongValue(key, value, `must be a port such as ":7500", or an address of this computer with a port such as "localhost:7500", in quotes`)
 		}
 		*destination = value.Value
 		return nil
@@ -238,20 +223,6 @@ func address(destination *string, valid func(address string) bool, description s
 func canListen(address string) bool {
 	host, port, err := net.SplitHostPort(address)
 	return err == nil && isPort(port) && (host == "" || isIPAddress(host) || isHostName(host))
-}
-
-// canConnect accepts what the package replication can connect to. It puts the address into a URL.
-func canConnect(address string) bool {
-	if strings.ContainsAny(address, "/?#@") {
-		return false
-	}
-	_, _, err := net.SplitHostPort(address)
-	parsed, urlErr := url.Parse("https://" + address)
-	if err != nil || urlErr != nil {
-		return false
-	}
-	host := parsed.Hostname()
-	return isPort(parsed.Port()) && host != "" && (isIPAddress(host) || !endsWithNumber(host))
 }
 
 func isPort(text string) bool {

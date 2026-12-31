@@ -27,11 +27,9 @@ What to check before you start the database:
 - Collections that were deleted are in use again if their files are still there.
 - If you put a folder back, gave one its old name, made one readable, or corrected the key or the salt, move .opendivdb-collections-1 and
   .opendivdb-collections-2 away, and run "opendivdb rebuild-list" again.
-- On the main copy, start the live backup again only when no collection is missing. In the folder of a backup, a collection can be missing:
-  "opendivdb backup" copies it again.
 `
 
-// rebuildListCommand works for the folder of a main copy and for that of a backup.
+// rebuildListCommand writes the list of the collections again, and prints what is in it and what to check.
 func rebuildListCommand(file string, output io.Writer) error {
 	loaded, err := loadSettings(file)
 	if err != nil {
