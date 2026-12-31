@@ -459,7 +459,7 @@ Compare with `errors.Is` and not with the text. The errors of the program are in
 | `no connection to the server within 1m0s` | The server cannot be reached. The error has the reason of the last attempt |
 | `opendivdb.ErrNotFound` | There is no document with this ID, or no such collection |
 | `opendivdb.ErrChanged` | Somebody changed, created or deleted the document. Read it again and repeat |
-| `opendivdb.ErrInvalidName` | See the [README](../README.md#usage) for the names that are allowed |
+| `opendivdb.ErrInvalidName` | See the [README](../README.md#names-and-ids) for the names that are allowed |
 | `opendivdb.ErrInvalidFilter` | The text names the document that has another type in the field, or what is wrong with the query |
 | `opendivdb.ErrUnreadable` | Documents are damaged. The text says which. **Do not delete the file**, see [Damaged documents](operations.md#damaged-documents). The collection cannot be queried as long as anything in it is damaged, but its other documents can be read one by one |
 | `opendivdb.ErrCollectionDeleted` | Somebody deleted the collection. [Restore it](#deleting-and-restoring-collections), or correct the program |
